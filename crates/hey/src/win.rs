@@ -142,6 +142,58 @@ pub fn ram() -> (u64, u64) {
     (m.ullTotalPhys, free)
 }
 
+/// The program that listens on this port (IPv4), for example "chrome". For a message only.
+pub fn port_user(port: u16) -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    const AF_INET: u32 = 2;
+    let mut t = vec![0u32; 16 * 1024];
+    let mut size = (t.len() * 4) as u32;
+    // The table: the number of rows, then rows of 6 numbers (1 = address, 2 = port, 5 = process).
+    let pid = unsafe {
+        if GetExtendedTcpTable(
+            t.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        t[1..]
+            .chunks_exact(6)
+            .take(t[0] as usize)
+            .find(|r| u16::from_be(r[2] as u16) == port)?[5]
+    };
+    let mut name = [0u16; 1024];
+    let mut len = name.len() as u32;
+    let ok = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(h, 0, name.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        ok
+    };
+    if ok == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&name[..len as usize]);
+    Some(
+        std::path::Path::new(&path)
+            .file_stem()?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 /// RAM (working set, bytes) of all processes started by `pid`, also by its children. Not `pid` itself.
 pub fn children_ram(pid: u32) -> u64 {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;

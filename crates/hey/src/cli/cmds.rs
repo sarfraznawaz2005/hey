@@ -43,6 +43,12 @@ pub async fn status(s: &Settings) -> i32 {
         v["pid"],
         c.base
     );
+    if let Some(who) = v["port_user"].as_str() {
+        println!(
+            "Port {} is used by {who}. Other apps must call the address above.",
+            v["wanted_port"]
+        );
+    }
     println!(
         "llama-server: {}",
         if v["llama"]["running"] == true {

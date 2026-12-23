@@ -44,6 +44,8 @@ pub struct Engine {
     pub runs: Mutex<HashMap<String, Runs>>,
     pub preset_path: PathBuf,
     pub port: u16,
+    /// The app that has `api_port`, when Hey had to take another port.
+    pub port_user: Option<String>,
     pub started: Instant,
     pub shutdown: tokio::sync::Notify,
     pub stopping: AtomicBool,
@@ -142,6 +144,7 @@ impl Engine {
             ),
             preset_path: paths::runtime_dir().join("models-preset.ini"),
             port,
+            port_user: None,
             started: Instant::now(),
             shutdown: tokio::sync::Notify::new(),
             stopping: AtomicBool::new(false),
@@ -519,6 +522,35 @@ pub fn read_engine_file() -> Option<EngineFile> {
     serde_json::from_str(&std::fs::read_to_string(paths::engine_file()).ok()?).ok()
 }
 
+/// Tried in this order when another app has `api_port`: always the same order, so the address
+/// mostly stays the same. Rarely used, and below the range (49152 and up) that Windows gives to apps.
+const SPARE_PORTS: [u16; 10] = [
+    14747, 17474, 18747, 21747, 24747, 27474, 31747, 34747, 37474, 41747,
+];
+
+/// The first free port: `want`, the spare ones, then any that Windows gives. One try takes well
+/// below 1 ms. Every error counts as taken: Windows also reserves ports for itself.
+async fn listen(want: u16, lan: bool, spare: &[u16]) -> std::io::Result<tokio::net::TcpListener> {
+    let mut last = None;
+    for p in [want].iter().chain(spare).chain(&[0]) {
+        // For 0.0.0.0 Windows gives no error when another app has the port on 127.0.0.1 only,
+        // and that app would get our calls. So this address must be free in both cases.
+        let r = match tokio::net::TcpListener::bind(("127.0.0.1", *p)).await {
+            Ok(l) if lan => {
+                let port = l.local_addr()?.port();
+                drop(l);
+                tokio::net::TcpListener::bind(("0.0.0.0", port)).await
+            }
+            r => r,
+        };
+        match r {
+            Ok(l) => return Ok(l),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
 /// `hey serve`. Returns the exit code.
 pub async fn serve(auto_exit: bool) -> i32 {
     let settings = match Settings::load() {
@@ -540,23 +572,27 @@ pub async fn serve(auto_exit: bool) -> i32 {
     // First start: also makes the runtime folder for the preset and engine.json.
     let _ = std::fs::create_dir_all(paths::logs_dir());
     crate::logs::panic_to("engine.log");
-    let port = settings.api_port;
-    let host = if settings.lan_access {
-        "0.0.0.0"
-    } else {
-        "127.0.0.1"
-    };
-    let listener = match tokio::net::TcpListener::bind((host, port)).await {
-        Ok(l) => l,
+    let want = settings.api_port;
+    let bound = listen(want, settings.lan_access, &SPARE_PORTS).await;
+    let (listener, port) = match bound.and_then(|l| l.local_addr().map(|a| (l, a.port()))) {
+        Ok(x) => x,
         Err(e) => {
-            log(&format!(
-                "Port {port} is in use by another app ({e}). Pick another port: hey config set api_port <1024-65535>"
-            ));
+            log(&format!("Windows gives Hey no port for the API: {e}"));
             return 1;
         }
     };
+    let mut port_user = None;
+    if port != want {
+        let who = crate::win::port_user(want).unwrap_or_else(|| "another app".into());
+        log(&format!(
+            "Port {want} is used by {who}. Hey uses port {port} now."
+        ));
+        port_user = Some(who);
+    }
     update::drop_old_builds(&paths::engines_dir());
-    let e = Arc::new(Engine::new(settings, String::new(), random_key(), port));
+    let mut e = Engine::new(settings, String::new(), random_key(), port);
+    e.port_user = port_user;
+    let e = Arc::new(e);
     let mut started = supervisor::Supervisor::start(e.clone()).await;
     if let Err(msg) = &started
         && let Some(old) = update::back_to_bundled(&e.settings(), "llama")
@@ -614,4 +650,27 @@ pub async fn serve(auto_exit: bool) -> i32 {
     let _ = std::fs::remove_file(paths::engine_file());
     log("Engine stopped");
     if served.is_err() { 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::listen;
+
+    #[tokio::test]
+    async fn a_taken_port_gives_the_next_free_one() {
+        let hold = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+        let (a, b, c) = (hold(), hold(), hold());
+        let (pa, pb, pc) = (port(&a), port(&b), port(&c));
+        assert!(crate::win::port_user(pa).is_some_and(|n| n.starts_with("hey")));
+        drop(c);
+        assert_eq!(crate::win::port_user(pc), None);
+        // The wanted and the first spare port are taken, the second spare one is free.
+        let got = listen(pa, false, &[pb, pc]).await.unwrap();
+        assert_eq!(got.local_addr().unwrap().port(), pc);
+        // All are taken: any port of Windows.
+        let any = listen(pa, false, &[pb, pc]).await.unwrap();
+        let any = any.local_addr().unwrap().port();
+        assert!(any != 0 && ![pa, pb, pc].contains(&any));
+    }
 }

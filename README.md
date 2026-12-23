@@ -50,6 +50,7 @@ hey --help                             everything else
 ### API for other apps
 
 - Address: `http://127.0.0.1:4747/v1`. Most apps with an "OpenAI compatible" or "custom provider" setting work.
+- If another app already uses port 4747, Hey takes a free one and tells you the new address. Settings > API and `hey status` always show the real one.
 - Model: a name from `hey models`. API key: none on this PC, if you did not make one. If an app wants one, type any word.
 - Example code for curl, Python and JavaScript: Settings > API.
 

@@ -82,7 +82,8 @@ export const prefs = {
   cleanup: (deleteData: boolean) => invoke<void>("cleanup", { delete: deleteData }),
   newKey: () => invoke<string>("api_key_new"),
   hfToken: (token: string | null) => invoke<void>("hf_token_set", { token }),
-  restartEngine: () => invoke<void>("restart_engine"),
+  /** The port can be another one after it. */
+  restartEngine: () => invoke<void>("restart_engine").then(connect),
   openDir: (which: "logs" | "data" | "images" | "image_models" | "voice_models") => invoke<void>("open_dir", { which }),
   pickFolder: () => invoke<string | null>("pick_folder"),
   pcInfo: () => invoke<{ cpu: string; threads: number; ram_total: number; ram_free: number; disk_free: number | null; models_dir: string }>("pc_info"),
@@ -119,20 +120,20 @@ export class ApiError extends Error {
   }
 }
 
-type EngineInfo = { base: string; key: string | null; started: boolean };
+type EngineInfo = { base: string; key: string | null; ready: boolean };
 let engine: EngineInfo | null = null;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Finds the engine, starting it if needed, and waits for /health. Called before each send. */
-export async function connect(): Promise<EngineInfo> {
-  const info = await invoke<EngineInfo>("engine_info");
+let connecting: Promise<EngineInfo> | null = null;
+/** Finds the engine, starting it if needed, and waits for it. Called before each send. All callers
+ *  share one search: the pages ask again every few seconds. */
+export const connect = () => (connecting ??= find().finally(() => { connecting = null; }));
+
+async function find(): Promise<EngineInfo> {
   const until = Date.now() + 30_000;
   while (Date.now() < until) {
-    try {
-      if ((await fetch(`${info.base}/health`)).ok) return (engine = info);
-    } catch {
-      /* not up yet */
-    }
+    const info = await invoke<EngineInfo>("engine_info");
+    if (info.ready) return (engine = info);
     await sleep(250);
   }
   throw new ApiError("The Hey engine did not start in 30 s. See the engine log in %LOCALAPPDATA%\\Hey\\logs.");
@@ -208,7 +209,7 @@ export const images = {
     return pictures.get(file)!;
   },
 };
-export const engineStatus = () => get<{ loaded: string[]; loading: string[]; models_dir: string; gpu?: string | null; ram: { total_bytes: number; free_bytes: number; models_bytes: number } }>("/hey/status");
+export const engineStatus = () => get<{ port: number; wanted_port: number; port_user: string | null; loaded: string[]; loading: string[]; models_dir: string; gpu?: string | null; ram: { total_bytes: number; free_bytes: number; models_bytes: number } }>("/hey/status");
 
 /** Models page and downloads (PLAN 7.4-7.6). */
 export const models = {

@@ -64,6 +64,8 @@ Thinking: "Think" under the message box is Off, Low, Medium or High. Longer is b
 hard questions, but slower. In the terminal: --think, or --effort low|medium|high.
 
 API for other apps (OpenAI format): http://127.0.0.1:4747/v1
+If another app already uses port 4747, Hey takes a free one and tells you the new address.
+Settings > API always shows the real one.
 Any app with an "OpenAI compatible" or "custom provider" setting can use it. On this PC it
 needs no key, if you did not make one. Example code: Settings > API.
 

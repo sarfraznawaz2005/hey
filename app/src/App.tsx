@@ -76,6 +76,8 @@ export default function App() {
   const [error, setError] = useState<ErrorCard | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [banner, setBanner] = useState<string | null>(null);
+  /** Another app has the API port, so Hey took a different one. */
+  const [ported, setPorted] = useState<{ port: number; wanted: number; user: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toDelete, setToDelete] = useState<Chat | null>(null);
   const [msgToDelete, setMsgToDelete] = useState<Message | null>(null);
@@ -154,6 +156,7 @@ export default function App() {
   };
   const busy = live !== null;
 
+  const portSeen = () => { if (ported) localStorage.setItem("hey.portSeen", String(ported.port)); setPorted(null); };
   const show = (t: string) => { setToast(t); setTimeout(() => setToast(null), 2500); };
   const refreshChats = useCallback((q = query) => db.listChats(q).then(setChats).catch((e) => show(String(e))), [query]);
 
@@ -198,6 +201,7 @@ export default function App() {
       engineStatus()
         .then((s) => {
           setRam(`${s.loaded.length ? `Model uses ${gb(s.ram.models_bytes)} RAM` : "No model in RAM"} · ${gb(s.ram.free_bytes)} free`);
+          setPorted(s.port_user && localStorage.getItem("hey.portSeen") !== String(s.port) ? { port: s.port, wanted: s.wanted_port, user: s.port_user } : null);
           if (busy || !cur.chat.model) return;
           const other = lastUsed.current === cur.chat.model && s.loaded.find((id) => id !== cur.chat.model);
           const name = (id: string) => models.find((m) => m.id === id)?.display_name ?? id;
@@ -758,6 +762,14 @@ export default function App() {
               <Info size={15} /> <span className="flex-1">The Hey folder moved. PATH or start at login still points at the old folder.</span>
               <Button onClick={() => prefs.systemFix().then(loadPrefs).catch((e) => show(String(e)))}>Fix it</Button>
               <button aria-label="Hide" onClick={() => setMoved(false)}><X size={14} /></button>
+            </div>
+          )}
+          {ported && !quick && (
+            <div role="status" className="flex items-center gap-2 border-b border-line bg-warn-soft px-4 py-2 text-sm text-warn">
+              <Info size={15} className="shrink-0" />
+              <span className="min-w-0 flex-1">Port {ported.wanted} is used by {ported.user}, so Hey uses port {ported.port} now. Chats work as normal. If other apps use Hey, give them the new address: http://127.0.0.1:{ported.port}/v1</span>
+              <Button onClick={() => prefs.set("api_port", String(ported.port)).then(() => { portSeen(); show(`Hey always uses port ${ported.port} now`); }, (e) => show(String(e)))}>Always use {ported.port}</Button>
+              <button aria-label="Hide" onClick={portSeen}><X size={14} /></button>
             </div>
           )}
           {banner && (

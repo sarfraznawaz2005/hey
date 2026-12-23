@@ -291,6 +291,9 @@ async fn status(State(e): E) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "port": e.port,
+        // Other than `port` when another app has it.
+        "wanted_port": s.api_port,
+        "port_user": e.port_user,
         "uptime_s": e.started.elapsed().as_secs(),
         "models_dir": s.models_dir(),
         "llama": {"running": !e.llama_down.load(Ordering::SeqCst), "restarts": e.restarts.load(Ordering::SeqCst)},

@@ -56,8 +56,9 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
   const [vinfo, setVinfo] = useState<VoiceInfo | null>(null);
   const [vsizes, setVsizes] = useState<Record<string, number>>({});
   const [cleaning, setCleaning] = useState(false);
-  const [gpu, setGpu] = useState<string | null>(null);
-  useEffect(() => { if (page === "Engine") engineStatus().then((s) => setGpu(s.gpu ?? null), () => {}); }, [page, restart]);
+  const [eng, setEng] = useState<Awaited<ReturnType<typeof engineStatus>> | null>(null);
+  const gpu = eng?.gpu ?? null;
+  useEffect(() => { if (page === "Engine" || page === "API") engineStatus().then(setEng, () => {}); }, [page, restart]);
   /** A saved key to remove, after the question. */
   const [removing, setRemoving] = useState<{ name: string; text: string; run: () => void } | null>(null);
   const [wipe, setWipe] = useState(false);
@@ -108,7 +109,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
   const t = (k: string) => (typeof p[k] === "string" || typeof p[k] === "number" ? String(p[k]) : "");
   const moved = (s: string) => s === "moved" && <span className="text-xs text-warn">Points to an old Hey folder. Turn it off and on to fix.</span>;
   const params = (p.params ?? {}) as Record<string, number>;
-  const port = Number(p.api_port);
+  const port = eng?.port ?? Number(p.api_port); // the real one: another app may have api_port
   const key = typeof p.api_key === "string" ? p.api_key : "";
   const auth = key ? ` -H "Authorization: Bearer ${key}"` : "";
   const base = `http://127.0.0.1:${port}/v1`;
@@ -176,7 +177,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
         )}
         {page === "API" && (
           <>
-            <Row label="API port" hint={`Apps call ${base}. 1024–65535.`}><Field label="API port" width="w-24" value={t("api_port")} onSave={(v) => set("api_port", v)} /></Row>
+            <Row label="API port" hint={`${eng?.port_user ? `Port ${eng.wanted_port} is used by ${eng.port_user}, so Hey uses ${port} now. ` : ""}Apps call ${base}. 1024–65535.`}><Field label="API port" width="w-24" value={t("api_port")} onSave={(v) => set("api_port", v)} /></Row>
             <Row label="Other PCs on the network" hint="Off: only this PC. On: other PCs need the API key, and Windows Firewall asks once to allow Hey.">
               <Switch label="Other PCs on the network" on={b("lan_access")} onChange={async (on) => { if (on && !key) await prefs.newKey(); set("lan_access", on); }} />
             </Row>

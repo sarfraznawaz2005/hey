@@ -37,7 +37,8 @@ fn db<T, E: std::fmt::Display>(
 struct EngineInfo {
     base: String,
     key: Option<String>,
-    started: bool,
+    /// Hey answers at `base`. False: it is starting, ask again.
+    ready: bool,
 }
 
 /// `cli\hey.exe` in the portable folder; next to this exe in dev (`target\debug\hey.exe`).
@@ -54,9 +55,10 @@ fn engine_exe() -> Option<PathBuf> {
     .find(|p| p.is_file() && !same(p))
 }
 
-/// Where the engine listens. Starts it hidden when nothing listens. The UI waits for /health.
+/// Where the engine listens. Starts it hidden when it does not run; the UI then asks again until
+/// it is ready, because the engine takes another port when api_port is in use.
 /// The UI calls this before each send, so an engine that exited on idle comes back.
-#[tauri::command]
+#[tauri::command(async)]
 fn engine_info() -> Res<EngineInfo> {
     let s = Settings::load().map_err(|e| e.to_string())?;
     let key = s.api_key.clone().filter(|k| !k.is_empty());
@@ -67,24 +69,24 @@ fn engine_info() -> Res<EngineInfo> {
         return Ok(EngineInfo {
             base: base(f.port),
             key,
-            started: false,
+            ready: true,
         });
     }
     if is_hey(s.api_port) {
         return Ok(EngineInfo {
             base: base(s.api_port),
             key,
-            started: false,
+            ready: true,
         });
     }
-    // Both windows ask at start-up: only the first starts the engine; the UI then waits for /health.
+    // Both windows ask at start-up: only the first starts the engine.
     static SPAWNED: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = SPAWNED.lock().map_err(|e| e.to_string())?;
     if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
         return Ok(EngineInfo {
             base: base(s.api_port),
             key,
-            started: false,
+            ready: false,
         });
     }
     *last = Some(Instant::now());
@@ -92,7 +94,7 @@ fn engine_info() -> Res<EngineInfo> {
     Ok(EngineInfo {
         base: base(s.api_port),
         key,
-        started: true,
+        ready: false,
     })
 }
 

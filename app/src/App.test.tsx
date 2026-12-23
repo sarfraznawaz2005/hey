@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "ok" | "slow" | "ram" | "crash", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ portUser: null as string | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "ok" | "slow" | "ram" | "crash", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -184,7 +184,7 @@ vi.mock("./lib/api", async () => {
     check: async () => { store.calls.push("app check"); if (store.updateErr) throw store.updateErr; return store.update; },
     install: async () => { store.calls.push("app install"); return (store.update = { ...store.update, state: "downloading", done: 35e6 }); },
   };
-  return { ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
+  return { ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ port: store.portUser ? 14747 : 4747, wanted_port: 4747, port_user: store.portUser, loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
 });
 
 import App from "./App";
@@ -193,7 +193,7 @@ import { pickOffers } from "./components/Onboarding";
 import { CATALOG } from "./lib/catalog";
 
 beforeEach(() => {
-  Object.assign(store, { chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, long: false, halt: () => {}, gate: null, ahead: [], builds: { llama: { now: "b13526", before: null, custom: null, newest: null, newer: false }, sd: { now: "master-1282-96eeca1", before: null, custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { portUser: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, long: false, halt: () => {}, gate: null, ahead: [], builds: { llama: { now: "b13526", before: null, custom: null, newest: null, newer: false }, sd: { now: "master-1282-96eeca1", before: null, custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -974,6 +974,15 @@ describe("desktop chat", () => {
     expect(store.saved!.text).toContain("## You\n\nexport me");
     expect(store.saved!.text).toContain("## Assistant\n\nAnswer number 1");
     expect(await screen.findByText("Saved C:\\x\\export me.md")).toBeTruthy();
+  });
+
+  it("says when another app has the API port, and can keep the new one", async () => {
+    store.portUser = "misterdownloadmanager";
+    render(<App />);
+    expect(await screen.findByText(/Port 4747 is used by misterdownloadmanager, so Hey uses port 14747 now/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Always use 14747" }));
+    await waitFor(() => expect(screen.queryByText(/is used by misterdownloadmanager/)).toBeNull());
+    expect(store.prefs.api_port).toBe(14747);
   });
 
   it("shows a banner only when another app switched the model after this window used it", async () => {

@@ -105,16 +105,12 @@ pub async fn ensure(s: &Settings, quiet: bool) -> Result<Client, String> {
     let _ = std::fs::create_dir_all(&log);
     crate::win::spawn_detached(&exe, &["serve", super::args::AUTO_SERVE_FLAG])
         .map_err(|e| format!("Could not start the engine ({}): {e}", exe.display()))?;
-    let http = reqwest::Client::new();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if healthy(&http, &base(s.api_port)).await {
-            return Ok(Client {
-                base: base(s.api_port),
-                http,
-                key: s.api_key.clone(),
-            });
+        // Asks engine.json each time: the engine takes another port when api_port is in use.
+        if let Some(c) = running(s).await {
+            return Ok(c);
         }
     }
     Err(format!(
