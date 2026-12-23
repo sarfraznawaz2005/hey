@@ -1,0 +1,23 @@
+{
+ "cancel_requested": false,
+ "completed": null,
+ "created": 1797947194132,
+ "error": null,
+ "id": "job_1a29e00fb17_00000000",
+ "kind": "img_gen",
+ "progress": {
+  "completed": null,
+  "detail": "",
+  "elapsed_ms": 26180,
+  "pass": 1,
+  "rate": null,
+  "stage": "vae_decode",
+  "stage_elapsed_ms": 198,
+  "total": null,
+  "unit": null
+ },
+ "queue_position": 0,
+ "result": null,
+ "started": 1797947194135,
+ "status": "generating"
+}

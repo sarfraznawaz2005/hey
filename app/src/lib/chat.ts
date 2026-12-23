@@ -1,0 +1,113 @@
+import { forModel } from "./images";
+import { paramFields } from "./params";
+import type { Chat, Message, ModelInfo, Stats } from "./types";
+
+/** A user message split for display: attached files (CLI and desktop format) and the typed text. */
+export function splitAttachments(content: string): { files: { name: string; image: boolean }[]; text: string } {
+  const files: { name: string; image: boolean }[] = [];
+  const text = content
+    .replace(/^File (.+?):\n```\n[\s\S]*?\n```(?=\n\n|$)/gm, (_, name: string) => (files.push({ name, image: false }), ""))
+    .replace(/!\[([^\]\n]*)\]\(hey-attachment:[\w.]+\)/g, (_, name: string) => (files.push({ name, image: true }), ""))
+    .trim();
+  return { files, text };
+}
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const pad = (n: number) => String(n).padStart(2, "0");
+
+/** Start of every system message (PLAN 24): who the model is, and where the answer shows. Nothing in it changes from
+ *  day to day, or the model would read it and the tool lists again. Like the CLI's `base_note`.
+ *  `tools` = tools are in this request; the tools note then says what they can do. */
+export const baseNote = (tools = false) =>
+  "You are Hey, an assistant running offline on the user's Windows PC." +
+  (tools ? "" : " You have no internet access in this chat, so say so when asked for live information.") +
+  " Your answer is shown with Markdown and math (LaTeX) support.";
+
+/** Models do not know the date. A question and its answer before the first message of each day tell it (PLAN 39), like
+ *  `add_date` in the CLI. The day comes from the time the message was sent, so old messages never change and are not
+ *  read again. */
+const dateTurn = (d: Date) => [
+  { role: "user", content: "What is the date today?" },
+  { role: "assistant", content: `Today is ${DAYS[d.getDay()]}, ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.` },
+];
+
+/** The thought of the answer itself: `reasoning` starts with the thoughts of the tool steps (same rule in the CLI).
+ *  The engine gives old thoughts only to a model that needs them (validate.rs `old_thoughts`). */
+function lastThought(reasoning: string | null, steps: Record<string, unknown>[]): string {
+  const before = steps.map((s) => s.reasoning_content ?? "").join("");
+  const all = reasoning ?? "";
+  return all.startsWith(before) ? all.slice(before.length) : all;
+}
+
+export type ThinkLevel = "off" | "low" | "medium" | "high";
+/** How long the model may think in this chat. null = it has no thinking mode. Only a model with a switch can be off. */
+export const thinkLevel = (chat: Chat, kind: ModelInfo["capabilities"]["thinking"]): ThinkLevel | null =>
+  kind === "none" ? null : kind === "toggle" && !chat.thinking ? "off" : (chat.params.reasoning_effort ?? "medium");
+
+/** OpenAI request body for this chat. `history` ends with the message to answer (or to continue).
+ *  `steps` = the request has tools: the tool calls of earlier answers go in too. */
+export function buildBody(chat: Chat, history: Message[], model: ModelInfo | undefined, loadAnyway = false, now = new Date(), tools = false, steps = tools): Record<string, unknown> {
+  const messages: Record<string, unknown>[] = [];
+  messages.push({ role: "system", content: [baseNote(tools), chat.system_prompt?.trim()].filter(Boolean).join("\n\n") });
+  let day = "";
+  for (const [i, m] of history.entries()) {
+    if (m.role === "system") continue;
+    const d = i === history.length - 1 || !m.created_at ? now : new Date(m.created_at);
+    if (m.role === "user" && d.toDateString() !== day) {
+      day = d.toDateString();
+      messages.push(...dateTurn(d));
+    }
+    const old = (m.stats?.history ?? []) as Record<string, unknown>[];
+    const thought = m.role === "assistant" && i < history.length - 1 ? lastThought(m.reasoning, old) : "";
+    messages.push(...(steps ? old : []), { role: m.role, content: m.role === "assistant" ? forModel(m.content) : m.content, ...(thought && { reasoning_content: thought }) });
+  }
+  const body: Record<string, unknown> = { model: chat.model ?? model?.id, messages, ...paramFields(chat.params) };
+  const kind = model?.capabilities.thinking;
+  const think = kind && thinkLevel(chat, kind);
+  if (think === "off") body.chat_template_kwargs = { enable_thinking: false };
+  else if (think) body.reasoning_effort = think; // the engine turns it into a token limit (validate.rs)
+  if (loadAnyway) body.hey_load_anyway = true;
+  return body;
+}
+
+/** The stats line values, taken from llama-server `timings` and `usage` (PLAN 8.3). */
+export function statsFrom(timings: Record<string, number> | null, usage: Record<string, number> | null, thinkingMs: number | null, finish: string | null): Stats {
+  const s: Stats = {};
+  if (timings) {
+    s.tps = timings.predicted_per_second;
+    s.tokens = timings.predicted_n;
+    s.seconds = ((timings.prompt_ms ?? 0) + (timings.predicted_ms ?? 0)) / 1000;
+    s.prompt_tps = timings.prompt_per_second;
+    s.prompt_tokens = timings.prompt_n;
+  }
+  if (usage?.total_tokens) s.ctx_used = usage.total_tokens;
+  if (thinkingMs != null) s.thinking_s = thinkingMs / 1000;
+  if (finish) s.finish = finish;
+  return s;
+}
+
+export function statsLine(s: Stats | null): string {
+  if (!s || s.tps == null) return "";
+  const parts = [`Wrote ${s.tokens} tokens (${s.tps.toFixed(1)}/s)`];
+  if (s.prompt_tps) parts.push(`read ${s.prompt_tokens ?? "?"} (${s.prompt_tps.toFixed(1)}/s)`);
+  return [...parts, `${(s.seconds ?? 0).toFixed(1)} s in total`].join(" · ");
+}
+
+export const STATS_HELP = "A token is a piece of a word. Wrote = the answer. Read = the new part of your message and the chat that the model read first. /s = tokens per second.";
+
+/** Chat title from the first words of the first message (PLAN 8.3). */
+export function titleFrom(content: string): string {
+  // The typed text, not an attached file's text; only files: their names.
+  const { files, text: typed } = splitAttachments(content);
+  const text = typed || files.map((f) => f.name).join(", ");
+  const words = text.replace(/\s+/g, " ").trim().split(" ").slice(0, 8).join(" ");
+  return (words.length > 60 ? words.slice(0, 57) + "..." : words) || "New chat";
+}
+
+export function dayGroup(ms: number, now = Date.now()): "Today" | "Yesterday" | "Earlier" {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  if (ms >= start.getTime()) return "Today";
+  if (ms >= start.getTime() - 86_400_000) return "Yesterday";
+  return "Earlier";
+}

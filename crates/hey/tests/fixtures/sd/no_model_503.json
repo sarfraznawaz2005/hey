@@ -1,0 +1,7 @@
+{
+ "status": 503,
+ "body": {
+  "error": "No current model is configured",
+  "code": "model_not_loaded"
+ }
+}

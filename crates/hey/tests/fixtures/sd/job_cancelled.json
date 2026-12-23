@@ -1,0 +1,26 @@
+{
+ "cancel_requested": true,
+ "completed": 1797947601300,
+ "created": 1797947583114,
+ "error": {
+  "code": "cancelled",
+  "message": "job cancelled by client"
+ },
+ "id": "job_1a29e06ea8c_00000003",
+ "kind": "img_gen",
+ "progress": {
+  "completed": null,
+  "detail": "",
+  "elapsed_ms": 18184,
+  "pass": 1,
+  "rate": null,
+  "stage": "preparing",
+  "stage_elapsed_ms": 17557,
+  "total": null,
+  "unit": null
+ },
+ "queue_position": 0,
+ "result": null,
+ "started": 1797947583116,
+ "status": "cancelled"
+}

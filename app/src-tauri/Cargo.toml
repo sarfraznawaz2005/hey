@@ -1,0 +1,23 @@
+[package]
+name = "hey-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+cpal = "0.18.2"
+# Text from images (PLAN 33). No default features: they download programs during the build. onnxruntime.dll comes from scripts/common.ps1.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+hey-core = { path = "../../crates/hey-core" }
+hey = { path = "../../crates/hey" }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true

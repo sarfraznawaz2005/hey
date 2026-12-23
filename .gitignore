@@ -1,0 +1,32 @@
+# Build output, downloaded engines, packages
+/target
+/dist
+/engine
+node_modules
+
+# Models (GB in size)
+/models
+/image-models
+/voice-models
+*.gguf
+*.safetensors
+*.part
+*.part.json
+
+# Work notes and agent files
+/PLAN.md
+/QA-REPORT.md
+CLAUDE.md
+.aitasks/
+.claude/
+
+# Only for this PC
+/dev-models.txt
+/workspace
+.idea/
+.vscode/
+.env
+.env.*
+*.pem
+*.key
+*.log

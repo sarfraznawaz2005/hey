@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main and quick windows: core events only. Hey's own commands need no permission.",
+  "windows": ["main", "quick"],
+  "permissions": ["core:default"]
+}

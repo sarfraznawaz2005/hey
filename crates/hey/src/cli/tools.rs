@@ -1,0 +1,2015 @@
+//! OS tools for `hey -x` (PLAN 4.4). The CLI runs them on this PC; the engine never does.
+//! Safety (PLAN 22): inside the work folder, reading and simple changes (write, edit, make folder, move)
+//! run without a question; an overwrite or edit first puts the old file in the Recycle Bin.
+//! `run_shell` and `delete_path` show what they will do and ask `Run? [y/N/a]`.
+//! A path outside the work folder always asks, even with --yes. Protected Windows folders and
+//! dangerous shell commands are refused before any question.
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub const MAX_STEPS: usize = 20;
+/// Every tool result is cut to this size, so one big file cannot fill the context.
+const CAP: usize = 20 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Read,
+    /// Changes files, but can be undone (the old file goes to the Recycle Bin first).
+    Act,
+    /// Cannot be checked or undone by Hey: always asks.
+    Danger,
+}
+
+struct Param {
+    name: &'static str,
+    ty: &'static str,
+    required: bool,
+    desc: &'static str,
+    /// Allowed values. In the schema as `enum`, so llama.cpp's grammar lets the model write only these.
+    one_of: &'static [&'static str],
+}
+
+struct Spec {
+    name: &'static str,
+    kind: Kind,
+    desc: &'static str,
+    params: &'static [Param],
+    /// The params that hold paths: each is checked against the work folder.
+    paths: &'static [&'static str],
+}
+
+const fn p(name: &'static str, ty: &'static str, required: bool, desc: &'static str) -> Param {
+    Param {
+        name,
+        ty,
+        required,
+        desc,
+        one_of: &[],
+    }
+}
+
+const SPECS: &[Spec] = &[
+    Spec {
+        name: "run_shell",
+        kind: Kind::Danger,
+        desc: "Run a PowerShell command on the user's Windows PC, in the work folder. Returns the exit code and output (max 20 KB).",
+        params: &[
+            p("command", "string", true, "The PowerShell command"),
+            p(
+                "timeout_s",
+                "integer",
+                false,
+                "Seconds before it is stopped. Default 60, max 600.",
+            ),
+        ],
+        paths: &[],
+    },
+    Spec {
+        name: "read_file",
+        kind: Kind::Read,
+        desc: "Read a text file.",
+        params: &[
+            p("path", "string", true, "File path"),
+            p("offset", "integer", false, "First line to read, 1-based"),
+            p("limit", "integer", false, "Number of lines"),
+        ],
+        paths: &["path"],
+    },
+    Spec {
+        name: "write_file",
+        kind: Kind::Act,
+        desc: "Create a text file, or replace all of its text. The folder must exist.",
+        params: &[
+            p("path", "string", true, "File path"),
+            p("content", "string", true, "The full new text"),
+        ],
+        paths: &["path"],
+    },
+    Spec {
+        name: "edit_file",
+        kind: Kind::Act,
+        desc: "Replace one exact piece of text in a file. old_text must appear exactly once.",
+        params: &[
+            p("path", "string", true, "File path"),
+            p("old_text", "string", true, "The exact text to replace"),
+            p("new_text", "string", true, "The new text"),
+        ],
+        paths: &["path"],
+    },
+    Spec {
+        name: "list_dir",
+        kind: Kind::Read,
+        desc: "List the files and folders in one folder, with sizes and dates.",
+        params: &[p("path", "string", true, "Folder path")],
+        paths: &["path"],
+    },
+    Spec {
+        name: "find_files",
+        kind: Kind::Read,
+        desc: "Find files in a folder and all folders below it by name pattern (* and ? wildcards). Can sort by size or date, so it also finds the biggest or newest files.",
+        params: &[
+            p(
+                "pattern",
+                "string",
+                true,
+                "Name pattern, for example *.pdf or report*. Use * for all files.",
+            ),
+            // Required: with an optional folder, small models left it out and searched the current folder.
+            p("path", "string", true, "Full path of the folder to search"),
+            Param {
+                one_of: &["name", "size", "modified"],
+                ..p(
+                    "sort_by",
+                    "string",
+                    false,
+                    "size = biggest first, modified = newest first",
+                )
+            },
+            p(
+                "limit",
+                "integer",
+                false,
+                "Maximum results. Default 50, max 500.",
+            ),
+        ],
+        paths: &["path"],
+    },
+    Spec {
+        name: "search_text",
+        kind: Kind::Read,
+        desc: "Find the lines that contain a text (not case sensitive) in the text files of a folder and all folders below it.",
+        params: &[
+            p("text", "string", true, "The text to find"),
+            // Required: with an optional folder, small models left it out and searched the current folder.
+            p("path", "string", true, "Full path of the folder to search"),
+            p(
+                "pattern",
+                "string",
+                false,
+                "File name pattern, for example *.txt. Default: all files.",
+            ),
+        ],
+        paths: &["path"],
+    },
+    Spec {
+        name: "make_dir",
+        kind: Kind::Act,
+        desc: "Make a folder (and its parent folders).",
+        params: &[p("path", "string", true, "Folder path")],
+        paths: &["path"],
+    },
+    Spec {
+        name: "move_path",
+        kind: Kind::Act,
+        desc: "Move or rename a file or folder. The target must not exist.",
+        params: &[
+            p("from", "string", true, "Current path"),
+            p("to", "string", true, "New path"),
+        ],
+        paths: &["from", "to"],
+    },
+    Spec {
+        name: "delete_path",
+        kind: Kind::Danger,
+        desc: "Move files or folders to the Recycle Bin. Give all of them in one call.",
+        params: &[p(
+            "paths",
+            "array",
+            true,
+            "Full paths of the files or folders",
+        )],
+        paths: &["paths"],
+    },
+    Spec {
+        name: "get_system_info",
+        kind: Kind::Read,
+        desc: "Facts about this PC: Windows version, user, CPU, RAM, free disk space, and the real Desktop, Documents and Downloads folders.",
+        params: &[],
+        paths: &[],
+    },
+    Spec {
+        name: "web_search",
+        kind: Kind::Read,
+        desc: "Search the web. Returns titles, addresses and short text. Use web_fetch to read a result.",
+        params: &[
+            p("query", "string", true, "What to search for"),
+            p("max_results", "integer", false, "Default 5, max 10"),
+        ],
+        paths: &[],
+    },
+    Spec {
+        name: "web_fetch",
+        kind: Kind::Read,
+        desc: "Read a public web page (http or https) as plain text. A long page is shortened to the parts about `about`.",
+        params: &[
+            p(
+                "url",
+                "string",
+                true,
+                "The full address, for example https://example.com/page",
+            ),
+            p(
+                "about",
+                "string",
+                false,
+                "What you want to know from the page",
+            ),
+        ],
+        paths: &[],
+    },
+];
+
+/// The start of every CLI system message (PLAN 24). Same words as the desktop's `baseNote` (chat.ts).
+/// Nothing in it changes from day to day: the model would read it and the tool lists again. The date is in the messages (`dated`).
+/// `tools` = tools are in this request; the tools note then says what they can do.
+pub fn base_note(tools: bool) -> String {
+    let net = if tools {
+        ""
+    } else {
+        " You have no internet access in this chat, so say so when asked for live information."
+    };
+    format!(
+        "You are Hey, an assistant running offline on the user's Windows PC.{net} \
+         Your answer is shown as plain text in a terminal: write normal sentences and lists, and use code blocks only for code."
+    )
+}
+
+/// Models do not know the date. A question and its answer before the first message of each day tell it (PLAN 39, same
+/// as `buildBody` in chat.ts). A line inside the user's message did not work: Granite repeated it in its answers.
+pub const DATE_Q: &str = "What is the date today?";
+
+/// Adds that question and answer, if the messages do not have this day yet.
+pub fn add_date(messages: &mut Vec<Value>, day: &str) {
+    let answer = format!("Today is {day}.");
+    let last = (0..messages.len()).rev().find(|&i| is_date(messages, i));
+    if last.is_none_or(|i| messages[i + 1]["content"] != answer) {
+        messages.push(json!({"role": "user", "content": DATE_Q}));
+        messages.push(json!({"role": "assistant", "content": answer}));
+    }
+}
+
+/// The date question is at `i`, and its answer is the next message.
+pub fn is_date(messages: &[Value], i: usize) -> bool {
+    messages[i]["content"] == DATE_Q
+        && messages.get(i + 1).is_some_and(|m| {
+            m["role"] == "assistant"
+                && (m["content"].as_str()).is_some_and(|c| c.starts_with("Today is "))
+        })
+}
+
+/// The two tools that are on by default (setting web_tools, PLAN 23): they read no local data.
+pub const WEB_TOOLS: &[&str] = &["web_search", "web_fetch"];
+
+/// The OpenAI `tools` array for the request: all tools.
+pub fn schemas() -> Value {
+    schemas_for(false)
+}
+
+/// All tools, or only the web tools.
+pub fn schemas_for(web_only: bool) -> Value {
+    SPECS
+        .iter()
+        .filter(|s| !web_only || WEB_TOOLS.contains(&s.name))
+        .map(|s| {
+            let props: serde_json::Map<String, Value> = s
+                .params
+                .iter()
+                .map(|p| {
+                    (p.name.to_string(), {
+                        let mut v = json!({"type": p.ty, "description": p.desc});
+                        if p.ty == "array" {
+                            v["items"] = json!({"type": "string"});
+                        }
+                        if !p.one_of.is_empty() {
+                            v["enum"] = json!(p.one_of);
+                        }
+                        v
+                    })
+                })
+                .collect();
+            let required: Vec<&str> = s
+                .params
+                .iter()
+                .filter(|p| p.required)
+                .map(|p| p.name)
+                .collect();
+            json!({"type": "function", "function": {"name": s.name, "description": s.desc,
+                "parameters": {"type": "object", "properties": props, "required": required}}})
+        })
+        .collect()
+}
+
+/// Checks the arguments against the schema (PLAN 4.4, TASK-038). Numbers sent as text ("5") are accepted.
+fn validate(spec: &Spec, args: &mut Value) -> Result<(), String> {
+    let Some(obj) = args.as_object_mut() else {
+        return Err("the arguments must be a JSON object".into());
+    };
+    if let Some(k) = obj
+        .keys()
+        .find(|k| !spec.params.iter().any(|p| p.name == k.as_str()))
+    {
+        let known: Vec<&str> = spec.params.iter().map(|p| p.name).collect();
+        return Err(format!(
+            "unknown argument '{k}'. Arguments: {}",
+            if known.is_empty() {
+                "none".into()
+            } else {
+                known.join(", ")
+            }
+        ));
+    }
+    for p in spec.params {
+        match obj.get_mut(p.name) {
+            None | Some(Value::Null) if p.required => {
+                return Err(format!("'{}' is required ({})", p.name, p.ty));
+            }
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                if p.ty == "integer" {
+                    if let Some(n) = v.as_str().and_then(|t| t.trim().parse::<u64>().ok()) {
+                        *v = n.into();
+                    }
+                }
+                // Small models often send one path as a plain string.
+                if p.ty == "array" && v.is_string() {
+                    *v = json!([v.take()]);
+                }
+                let ok = match p.ty {
+                    "string" => v.is_string(),
+                    "integer" => v.is_u64(),
+                    "array" => v
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
+                    _ => true,
+                };
+                if !ok {
+                    let ty = if p.ty == "array" {
+                        "list of strings (not empty)"
+                    } else {
+                        p.ty
+                    };
+                    return Err(format!("'{}' must be a {ty}, got {v}", p.name));
+                }
+                if !p.one_of.is_empty() && !v.as_str().is_some_and(|x| p.one_of.contains(&x)) {
+                    return Err(format!(
+                        "'{}' must be one of {}, got {v}",
+                        p.name,
+                        p.one_of.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub enum Answer {
+    Yes,
+    No,
+    Always,
+}
+
+/// One question to the user.
+pub struct Ask {
+    /// What will happen: the command, the change, or the paths.
+    pub text: String,
+    /// "Run?" or "Allow?"
+    pub question: &'static str,
+    /// What "always" means here, if it is allowed.
+    pub always: Option<&'static str>,
+}
+
+impl Ask {
+    /// The terminal form: text, then `Run? [y/N/a=...] `.
+    pub fn line(&self) -> String {
+        let a = self.always.map(|a| format!("/a={a}")).unwrap_or_default();
+        format!("{}\n{} [y/N{a}] ", self.text, self.question)
+    }
+}
+
+/// The question to the user. Tests pass a fake; the CLI reads the terminal; the desktop shows a card.
+pub type Asker = Box<dyn FnMut(&Ask) -> Answer + Send>;
+
+pub struct Tools {
+    /// The work folder. Tools stay inside it unless the user approves a path.
+    pub root: PathBuf,
+    pub yes: bool,
+    trust: BTreeMap<String, String>,
+    /// Tools the user answered "a" for in this session.
+    always: HashSet<&'static str>,
+    /// Folders outside the root the user allowed to read in this session.
+    extra_read: Vec<PathBuf>,
+    ask: Asker,
+    /// Bad tool arguments so far. The second one stops the loop (one retry, TASK-038).
+    pub bad_args: u32,
+    /// Search keys for web_search. The caller sets them from the settings.
+    pub web: super::web::Web,
+    /// Only web_search and web_fetch (no -x / wrench off, setting web_tools on).
+    pub web_only: bool,
+    last_search: String,
+}
+
+pub struct Outcome {
+    pub text: String,
+    pub bad_args: bool,
+}
+
+impl Tools {
+    pub fn new(root: PathBuf, yes: bool, trust: BTreeMap<String, String>, ask: Asker) -> Tools {
+        let root = real(&std::path::absolute(&root).unwrap_or(root));
+        Tools {
+            root,
+            yes,
+            trust,
+            always: HashSet::new(),
+            extra_read: vec![],
+            ask,
+            bad_args: 0,
+            web: Default::default(),
+            web_only: false,
+            last_search: String::new(),
+        }
+    }
+
+    /// The system message for a tool run: the facts small models get wrong if they guess.
+    pub fn system_note(&self) -> String {
+        if self.web_only {
+            return "You can search the web (web_search) and read web pages (web_fetch). \
+                 Use them for recent events, new versions, prices and other facts that may have changed since your training. \
+                 Do not use them for greetings, general knowledge or writing tasks. Say which sources you used."
+                .to_string();
+        }
+        format!(
+            "You can use tools on the user's Windows PC and the web. Folders: current folder (also called \"this folder\"): {}. \
+             Downloads: {}. Desktop: {}. Documents: {}. When the user names one of these folders, pass its full path. \
+             A file or folder name without a folder is in the current folder: pass only the name. \
+             Use the tools to get facts; do not guess file names or sizes. When the task is done, answer in plain text.",
+            self.root.display(),
+            known_folder("{374DE290-123F-4565-9164-39C4925E467B}")
+                .unwrap_or_else(|| "unknown".into()),
+            known_folder("Desktop").unwrap_or_else(|| "unknown".into()),
+            known_folder("Personal").unwrap_or_else(|| "unknown".into()),
+        )
+    }
+
+    /// Runs one tool call and returns the text for the model.
+    pub async fn call(
+        &mut self,
+        name: &str,
+        args: &str,
+        note: &mut (dyn FnMut(&str) + Send),
+    ) -> Outcome {
+        let bad = |msg: String| Outcome {
+            text: format!(
+                "Error: bad arguments for {name}: {msg}. Fix the arguments and call the tool again."
+            ),
+            bad_args: true,
+        };
+        let on = |s: &&Spec| !self.web_only || WEB_TOOLS.contains(&s.name);
+        let Some(spec) = SPECS.iter().filter(on).find(|s| s.name == name) else {
+            let names: Vec<&str> = SPECS.iter().filter(on).map(|s| s.name).collect();
+            return bad(format!(
+                "there is no tool '{name}'. Tools: {}",
+                names.join(", ")
+            ));
+        };
+        let mut v: Value =
+            match serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }) {
+                Ok(v) => v,
+                Err(e) => return bad(format!("the arguments are not valid JSON ({e})")),
+            };
+        if let Err(e) = validate(spec, &mut v) {
+            return bad(e);
+        }
+        let paths: Vec<PathBuf> = spec
+            .paths
+            .iter()
+            .flat_map(|k| match &v[*k] {
+                Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+                x => x.as_str().into_iter().collect::<Vec<_>>(),
+            })
+            .map(|s| resolve(&self.root, s))
+            .collect();
+        let target = paths.first().cloned().unwrap_or_else(|| self.root.clone());
+        note(&format!("{name} {}", summary(spec, &v, &paths)));
+        if let Err(e) = self.gate(spec, &paths, &v) {
+            return Outcome {
+                text: e,
+                bad_args: false,
+            };
+        }
+        // The desktop work folder is made on first use (PLAN 22).
+        if !matches!(spec.name, "get_system_info" | "web_search" | "web_fetch") {
+            let _ = std::fs::create_dir_all(&self.root);
+        }
+        let text = match spec.name {
+            "run_shell" => {
+                run_shell(
+                    v["command"].as_str().unwrap_or(""),
+                    v["timeout_s"].as_u64().unwrap_or(60).clamp(1, 600),
+                    &self.root,
+                )
+                .await
+            }
+            "read_file" => read_file(&target, v["offset"].as_u64(), v["limit"].as_u64()),
+            "write_file" => backup(&target).and_then(|b| {
+                std::fs::write(&target, v["content"].as_str().unwrap_or(""))
+                    .map(|_| {
+                        format!(
+                            "Wrote {} ({} bytes).{b}",
+                            target.display(),
+                            v["content"].as_str().unwrap_or("").len()
+                        )
+                    })
+                    .map_err(|e| format!("Error: cannot write {}: {e}.{b}", target.display()))
+            }),
+            "edit_file" => edit_file(
+                &target,
+                v["old_text"].as_str().unwrap_or(""),
+                v["new_text"].as_str().unwrap_or(""),
+            ),
+            "list_dir" => list_dir(&target),
+            "find_files" => find_files(
+                &target,
+                v["pattern"].as_str().unwrap_or("*"),
+                v["sort_by"].as_str().unwrap_or("name"),
+                v["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize,
+            ),
+            "search_text" => search_text(
+                &target,
+                v["text"].as_str().unwrap_or(""),
+                v["pattern"].as_str().unwrap_or("*"),
+            ),
+            "make_dir" => std::fs::create_dir_all(&target)
+                .map(|_| format!("Made folder {}.", target.display()))
+                .map_err(|e| format!("Error: cannot make {}: {e}", target.display())),
+            "move_path" => move_path(&paths[0], &paths[1]),
+            "delete_path" => Ok(paths
+                .iter()
+                .map(|p| delete_path(p, &self.root).unwrap_or_else(|e| e))
+                .collect::<Vec<_>>()
+                .join("\n")),
+            "get_system_info" => Ok(system_info(&self.root)),
+            "web_search" => {
+                self.last_search = v["query"].as_str().unwrap_or("").to_string();
+                self.web
+                    .search(
+                        v["query"].as_str().unwrap_or(""),
+                        v["max_results"].as_u64().unwrap_or(5) as usize,
+                    )
+                    .await
+            }
+            "web_fetch" => {
+                // Small models often leave `about` out: the last search says what the user wants.
+                let about = v["about"].as_str().unwrap_or(&self.last_search);
+                self.web.fetch(v["url"].as_str().unwrap_or(""), about).await
+            }
+            _ => unreachable!(),
+        };
+        Outcome {
+            text: cap(text.unwrap_or_else(|e| e)),
+            bad_args: false,
+        }
+    }
+
+    /// The safety check (TASK-037, PLAN 22). Err = the text the model gets instead of a result.
+    fn gate(&mut self, spec: &Spec, paths: &[PathBuf], v: &Value) -> Result<(), String> {
+        let trust = self
+            .trust
+            .get(spec.name)
+            .map(String::as_str)
+            .unwrap_or(match spec.kind {
+                Kind::Danger => "ask",
+                _ => "allow",
+            });
+        if trust == "deny" {
+            return Err(format!(
+                "The user turned off the {} tool (hey config set tool_trust.{} ...). Do not use it.",
+                spec.name, spec.name
+            ));
+        }
+        if spec.kind != Kind::Read {
+            if let Some(p) = paths.iter().find(|p| protected(p)) {
+                return Err(format!(
+                    "Refused: Hey never changes {} (a drive, a Windows folder, or the user's home, Desktop, Documents or Downloads folder itself). Tell the user to do it in Explorer if it is really needed.",
+                    p.display()
+                ));
+            }
+        }
+        if spec.name == "run_shell" {
+            if let Some(b) = blocked(v["command"].as_str().unwrap_or("")) {
+                return Err(format!(
+                    "Refused: Hey does not run this command ({b}). It can damage Windows or delete too much. Tell the user to run it themselves if it is really needed."
+                ));
+            }
+        }
+        let no = || {
+            Err(
+                "The user said no. Do not do this again; ask the user what to do instead."
+                    .to_string(),
+            )
+        };
+        let outside: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| {
+                !inside(&self.root, p)
+                    && !(spec.kind == Kind::Read && self.extra_read.iter().any(|r| inside(r, p)))
+            })
+            .collect();
+        if !outside.is_empty() {
+            // --yes never reaches outside the work folder: the user must see each such path.
+            let list: Vec<String> = outside
+                .iter()
+                .map(|p| format!("  {}", p.display()))
+                .collect();
+            if spec.kind == Kind::Read {
+                let ask = Ask {
+                    text: format!(
+                        "{} wants to read outside the work folder {}:\n{}",
+                        spec.name,
+                        self.root.display(),
+                        list.join("\n")
+                    ),
+                    question: "Allow?",
+                    always: Some("always for this folder"),
+                };
+                return match (self.ask)(&ask) {
+                    Answer::Yes => Ok(()),
+                    Answer::Always => {
+                        let p = outside[0];
+                        self.extra_read.push(if p.is_dir() {
+                            p.clone()
+                        } else {
+                            p.parent().unwrap_or(p).to_path_buf()
+                        });
+                        Ok(())
+                    }
+                    Answer::No => no(),
+                };
+            }
+            let ask = Ask {
+                text: format!(
+                    "{}\nThis is outside the work folder {}:\n{}",
+                    preview(spec, v, paths),
+                    self.root.display(),
+                    list.join("\n")
+                ),
+                question: "Run?",
+                always: None,
+            };
+            return match (self.ask)(&ask) {
+                Answer::Yes => Ok(()),
+                _ => no(),
+            };
+        }
+        // An overwrite that cannot be undone (too big for the Recycle Bin) asks like a danger.
+        let lossy = matches!(spec.name, "write_file" | "edit_file")
+            && paths.first().is_some_and(|p| p.is_file() && !fits_bin(p));
+        let danger = spec.kind == Kind::Danger || lossy;
+        let skip = if danger {
+            trust == "allow" || self.yes || self.always.contains(spec.name)
+        } else {
+            trust != "ask" || self.always.contains(spec.name)
+        };
+        if spec.kind == Kind::Read || skip {
+            return Ok(());
+        }
+        let mut text = preview(spec, v, paths);
+        if lossy {
+            text += "\nThe old file is too big for the Recycle Bin: this change cannot be undone.";
+        }
+        match (self.ask)(&Ask {
+            text,
+            question: "Run?",
+            always: Some("always this session"),
+        }) {
+            Answer::Yes => Ok(()),
+            Answer::Always => {
+                self.always.insert(spec.name);
+                Ok(())
+            }
+            Answer::No => no(),
+        }
+    }
+}
+
+/// One line for the user: which tool runs on what.
+fn summary(spec: &Spec, v: &Value, paths: &[PathBuf]) -> String {
+    match spec.name {
+        "run_shell" => v["command"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect(),
+        "web_search" => v["query"].as_str().unwrap_or("").to_string(),
+        "web_fetch" => v["url"].as_str().unwrap_or("").to_string(),
+        "find_files" | "search_text" => format!(
+            "{} in {}",
+            v["pattern"].as_str().or(v["text"].as_str()).unwrap_or("*"),
+            paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "the work folder".into())
+        ),
+        "delete_path" => paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" -> "),
+    }
+}
+
+/// What the user sees before an action: the exact command, or the change.
+fn preview(spec: &Spec, v: &Value, paths: &[PathBuf]) -> String {
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let p0 = paths
+        .first()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let head = |t: &str, prefix: &str| {
+        let lines: Vec<&str> = t.lines().collect();
+        let mut out: Vec<String> = lines
+            .iter()
+            .take(30)
+            .map(|l| format!("{prefix}{l}"))
+            .collect();
+        if lines.len() > 30 {
+            out.push(format!("{prefix}... ({} more lines)", lines.len() - 30));
+        }
+        out.join("\n")
+    };
+    match spec.name {
+        "run_shell" => format!("PowerShell command:\n{}", head(&s("command"), "  ")),
+        "write_file" => {
+            let old = std::fs::metadata(&paths[0])
+                .ok()
+                .map(|m| format!("replaces the old file of {} bytes", m.len()))
+                .unwrap_or_else(|| "new file".into());
+            format!(
+                "Write {p0} ({} bytes, {old}):\n{}",
+                s("content").len(),
+                head(&s("content"), "  | ")
+            )
+        }
+        "edit_file" => format!(
+            "Edit {p0}:\n{}\n{}",
+            head(&s("old_text"), "  - "),
+            head(&s("new_text"), "  + ")
+        ),
+        "make_dir" => format!("Make folder {p0}"),
+        "move_path" => format!("Move {p0}\n  to {}", paths[1].display()),
+        "delete_path" => format!(
+            "Move to the Recycle Bin:\n{}",
+            paths
+                .iter()
+                .map(|p| format!("  {} ({})", p.display(), gb(tree_size(p))))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        _ => format!("{} {p0}", spec.name),
+    }
+}
+
+// ---------- paths ----------
+
+/// The full, real path: `..` removed, junctions and links followed (for the part that exists), no `\\?\`.
+pub fn resolve(base: &Path, p: &str) -> PathBuf {
+    let raw = Path::new(p.trim());
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    real(&std::path::absolute(&joined).unwrap_or(joined))
+}
+
+fn real(p: &Path) -> PathBuf {
+    let mut tail = vec![];
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            let mut r = strip_verbatim(&c);
+            for t in tail.iter().rev() {
+                r.push(t);
+            }
+            return r;
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+            (Some(n), Some(parent)) => {
+                tail.push(n);
+                cur = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// `p` is `root` or below it. Windows paths: letter case does not matter.
+pub fn inside(root: &Path, p: &Path) -> bool {
+    let low = |x: &Path| {
+        x.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let (r, q) = (low(root), low(p));
+    q.len() >= r.len() && q[..r.len()] == r[..]
+}
+
+// ---------- the tools ----------
+
+fn cap(mut s: String) -> String {
+    if s.len() <= CAP {
+        return s;
+    }
+    let cut = |n: usize, s: &str| (0..=n).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    let head = cut(14 * 1024, &s);
+    let tail_start = (s.len() - 6 * 1024..s.len())
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(s.len());
+    let removed = tail_start - head;
+    let tail = s.split_off(tail_start);
+    s.truncate(head);
+    format!("{s}\n... ({removed} bytes cut) ...\n{tail}")
+}
+
+fn gb(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.1} KB", n as f64 / 1024.0),
+        n => format!("{n} bytes"),
+    }
+}
+
+/// "2026-12-22 14:05 UTC". No date crate: days to a civil date (Howard Hinnant's algorithm).
+fn date(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|&b| b == 0)
+}
+
+fn read_file(p: &Path, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
+    let bytes = std::fs::read(p).map_err(|e| format!("Error: cannot read {}: {e}", p.display()))?;
+    if is_binary(&bytes) {
+        return Err(format!(
+            "{} is a binary file ({}), not text.",
+            p.display(),
+            gb(bytes.len() as u64)
+        ));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if offset.is_none() && limit.is_none() {
+        return Ok(text.into_owned());
+    }
+    let start = offset.unwrap_or(1).max(1) as usize - 1;
+    let lines: Vec<&str> = text
+        .lines()
+        .skip(start)
+        .take(limit.unwrap_or(u64::MAX) as usize)
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+fn edit_file(p: &Path, old: &str, new: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(p)
+        .map_err(|e| format!("Error: cannot read {}: {e}", p.display()))?;
+    match text.matches(old).count() {
+        _ if old.is_empty() => Err("Error: old_text is empty.".into()),
+        0 => Err(format!(
+            "Error: old_text was not found in {}. Read the file first and copy the text exactly.",
+            p.display()
+        )),
+        1 => {
+            let b = backup(p)?;
+            std::fs::write(p, text.replacen(old, new, 1))
+                .map(|_| format!("Edited {}.{b}", p.display()))
+                .map_err(|e| format!("Error: cannot write {}: {e}.{b}", p.display()))
+        }
+        n => Err(format!(
+            "Error: old_text appears {n} times in {}. Give a longer, unique piece of text.",
+            p.display()
+        )),
+    }
+}
+
+fn list_dir(p: &Path) -> Result<String, String> {
+    let rd =
+        std::fs::read_dir(p).map_err(|e| format!("Error: cannot list {}: {e}", p.display()))?;
+    let mut rows: Vec<(bool, String, u64, Option<SystemTime>)> = rd
+        .flatten()
+        .map(|e| {
+            let m = e.metadata().ok();
+            let dir = m.as_ref().is_some_and(|m| m.is_dir());
+            (
+                dir,
+                e.file_name().to_string_lossy().into_owned(),
+                m.as_ref().map_or(0, |m| m.len()),
+                m.and_then(|m| m.modified().ok()),
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+    let total = rows.len();
+    let mut out = vec![format!("{} ({total} items)", p.display())];
+    for (dir, name, size, t) in rows.into_iter().take(500) {
+        let when = t.map(date).unwrap_or_default();
+        out.push(if dir {
+            format!("dir   {name}\\  {when}")
+        } else {
+            format!("file  {name}  {}  {when}", gb(size))
+        });
+    }
+    if total > 500 {
+        out.push(format!("... and {} more", total - 500));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Wildcards, not case sensitive: `*` any text, `?` one character.
+fn glob(pat: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (
+        pat.to_lowercase().chars().collect(),
+        text.to_lowercase().chars().collect(),
+    );
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < t.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(s) = star {
+            i = s + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|&c| c == '*')
+}
+
+/// Every file below `root`, links and junctions not followed (no loops). Stops after `max` entries.
+fn walk(root: &Path, max: usize, mut f: impl FnMut(&Path, &std::fs::Metadata)) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > max {
+                return false;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if let Ok(m) = e.metadata() {
+                f(&e.path(), &m);
+            }
+        }
+    }
+    true
+}
+
+fn find_files(dir: &Path, pattern: &str, sort_by: &str, limit: usize) -> Result<String, String> {
+    if !dir.is_dir() {
+        return Err(format!("Error: {} is not a folder.", dir.display()));
+    }
+    if !matches!(sort_by, "name" | "size" | "modified") {
+        return Err(format!(
+            "Error: sort_by must be name, size or modified, got '{sort_by}'."
+        ));
+    }
+    let mut hits: Vec<(PathBuf, u64, SystemTime)> = vec![];
+    let complete = walk(dir, 300_000, |p, m| {
+        if glob(
+            pattern,
+            &p.file_name().unwrap_or_default().to_string_lossy(),
+        ) {
+            hits.push((
+                p.to_path_buf(),
+                m.len(),
+                m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            ));
+        }
+    });
+    match sort_by {
+        "size" => hits.sort_by(|a, b| b.1.cmp(&a.1)),
+        "modified" => hits.sort_by(|a, b| b.2.cmp(&a.2)),
+        _ => hits.sort_by(|a, b| a.0.cmp(&b.0)),
+    }
+    let total = hits.len();
+    let mut out = vec![format!(
+        "{total} files match {pattern} in {} (sorted by {sort_by})",
+        dir.display()
+    )];
+    out.extend(
+        hits.into_iter()
+            .take(limit)
+            .map(|(p, size, t)| format!("{}  {}  {}", p.display(), gb(size), date(t))),
+    );
+    if total > limit {
+        out.push(format!("... {} more not shown", total - limit));
+    }
+    if !complete {
+        out.push("Note: the folder is very big; the search stopped after 300,000 entries.".into());
+    }
+    Ok(out.join("\n"))
+}
+
+fn search_text(dir: &Path, text: &str, pattern: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err("Error: text is empty.".into());
+    }
+    if !dir.is_dir() {
+        return Err(format!("Error: {} is not a folder.", dir.display()));
+    }
+    match on_path("rg.exe").and_then(|rg| search_rg(&rg, dir, text, pattern)) {
+        Some(r) => Ok(r),
+        None => search_builtin(dir, text, pattern),
+    }
+}
+
+/// ripgrep, much faster on big folders. Same rules as the built-in search: plain text, any case,
+/// hidden and git-ignored files too, files up to 5 MB, 100 matches. None = rg failed: use the built-in one.
+fn search_rg(rg: &Path, dir: &Path, text: &str, pattern: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(rg)
+        .args([
+            "--fixed-strings",
+            "--ignore-case",
+            "--hidden",
+            "--no-ignore",
+            "--line-number",
+        ])
+        .args([
+            "--with-filename",
+            "--no-heading",
+            "--color",
+            "never",
+            "--max-filesize",
+            "5M",
+        ])
+        .args([
+            "--no-messages",
+            "--glob-case-insensitive",
+            "--field-match-separator",
+            "\t",
+        ])
+        .args(["--glob", pattern, "--", text])
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    // Exit code 1 = no match, 2 = some files could not be read (matches still count).
+    if out.status.code() == Some(1) && out.stdout.is_empty() {
+        return Some(format!("No lines with '{text}' in {}.", dir.display()));
+    }
+    if out.stdout.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            // Windows names cannot hold a tab, so it splits path, line number and text safely.
+            let mut f = l.splitn(3, '\t');
+            let (p, n, t) = (f.next()?, f.next()?, f.next()?);
+            Some(format!(
+                "{p}:{n}: {}",
+                t.trim().chars().take(200).collect::<String>()
+            ))
+        })
+        .collect();
+    lines.sort();
+    if lines.len() > 100 {
+        lines.truncate(100);
+        lines.push("... stopped at 100 matches".into());
+    }
+    Some(lines.join("\n"))
+}
+
+fn search_builtin(dir: &Path, text: &str, pattern: &str) -> Result<String, String> {
+    let needle = text.to_lowercase();
+    let (mut out, mut files) = (vec![], 0);
+    walk(dir, 100_000, |p, m| {
+        if out.len() >= 100
+            || files >= 20_000
+            || m.len() > 5 << 20
+            || !glob(
+                pattern,
+                &p.file_name().unwrap_or_default().to_string_lossy(),
+            )
+        {
+            return;
+        }
+        files += 1;
+        let Ok(bytes) = std::fs::read(p) else { return };
+        if is_binary(&bytes) {
+            return;
+        }
+        for (n, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+            if line.to_lowercase().contains(&needle) && out.len() < 100 {
+                out.push(format!(
+                    "{}:{}: {}",
+                    p.display(),
+                    n + 1,
+                    line.trim().chars().take(200).collect::<String>()
+                ));
+            }
+        }
+    });
+    if out.is_empty() {
+        return Ok(format!(
+            "No lines with '{text}' in {} ({files} files searched).",
+            dir.display()
+        ));
+    }
+    if out.len() >= 100 {
+        out.push("... stopped at 100 matches".into());
+    }
+    Ok(out.join("\n"))
+}
+
+fn move_path(from: &Path, to: &Path) -> Result<String, String> {
+    if !from.exists() {
+        return Err(format!("Error: {} does not exist.", from.display()));
+    }
+    if to.exists() {
+        return Err(format!(
+            "Error: {} already exists. Pick another name.",
+            to.display()
+        ));
+    }
+    std::fs::rename(from, to)
+        .map(|_| format!("Moved {} to {}.", from.display(), to.display()))
+        .map_err(|e| format!("Error: cannot move: {e}"))
+}
+
+fn tree_size(p: &Path) -> u64 {
+    if p.is_file() {
+        return std::fs::metadata(p).map_or(0, |m| m.len());
+    }
+    let mut n = 0;
+    walk(p, 200_000, |_, m| n += m.len());
+    n
+}
+
+fn delete_path(p: &Path, root: &Path) -> Result<String, String> {
+    if !p.exists() {
+        return Err(format!("Error: {} does not exist.", p.display()));
+    }
+    if p.parent().is_none() || inside(p, root) {
+        return Err(format!(
+            "Error: Hey does not delete {} (a drive or the work folder itself).",
+            p.display()
+        ));
+    }
+    // Windows deletes for good, with no question, what does not fit in the Recycle Bin.
+    let size = tree_size(p);
+    if crate::win::recycle_capacity(p).is_some_and(|cap| size > cap) {
+        return Err(format!(
+            "Error: {} is {}, bigger than the Recycle Bin of its drive, so Windows would delete it for good. Tell the user to delete it in Explorer.",
+            p.display(),
+            gb(size)
+        ));
+    }
+    crate::win::recycle(p)
+        .map(|_| format!("Moved {} to the Recycle Bin.", p.display()))
+        .map_err(|e| format!("Error: {e}"))
+}
+
+/// Before an overwrite or edit: the old file goes to the Recycle Bin, so the user can undo it.
+/// A file too big for the bin was approved in `gate` and is overwritten without a copy.
+fn backup(p: &Path) -> Result<&'static str, String> {
+    if !p.is_file() || !fits_bin(p) {
+        return Ok("");
+    }
+    crate::win::recycle(p)
+        .map(|_| " The old version is in the Recycle Bin.")
+        .map_err(|e| {
+            format!(
+                "Error: cannot put the old {} in the Recycle Bin, so it was not changed: {e}",
+                p.display()
+            )
+        })
+}
+
+fn fits_bin(p: &Path) -> bool {
+    crate::win::recycle_capacity(p).is_none_or(|cap| tree_size(p) <= cap)
+}
+
+/// Folders Hey never changes: drive roots, Windows, Program Files, ProgramData, and the user's
+/// home, Desktop, Documents and Downloads folders themselves (or a folder that holds them).
+/// Files inside home/Desktop/Documents/Downloads are fine. Idea from AgentDesk; no code copied.
+fn protected(p: &Path) -> bool {
+    if p.parent().is_none() {
+        return true;
+    }
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let system = [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ];
+    if system
+        .iter()
+        .filter_map(|k| env(k))
+        .any(|base| inside(&base, p))
+    {
+        return true;
+    }
+    let mut homes: Vec<PathBuf> = env("USERPROFILE").into_iter().collect();
+    homes.extend(
+        [
+            "Desktop",
+            "Personal",
+            "{374DE290-123F-4565-9164-39C4925E467B}",
+        ]
+        .iter()
+        .filter_map(|n| known_folder(n).map(PathBuf::from)),
+    );
+    homes.iter().any(|h| inside(p, h))
+}
+
+/// Shell commands refused before the question: they can wreck Windows or wipe a drive or folder tree.
+/// shortcut: word matching, not a PowerShell parser; a reworded command gets through, so run_shell
+/// still always asks. Idea from AgentDesk; no code copied.
+fn blocked(command: &str) -> Option<&'static str> {
+    let c = command.to_lowercase();
+    const BAD: &[&str] = &[
+        "format-volume",
+        "clear-disk",
+        "initialize-disk",
+        "remove-partition",
+        "diskpart",
+        "bcdedit",
+        "vssadmin delete",
+        "wbadmin delete",
+        "cipher /w",
+        "stop-computer",
+        "restart-computer",
+        "shutdown",
+        "reg delete hklm",
+        "remove-item hklm:",
+        "takeown",
+    ];
+    if let Some(b) = BAD.iter().find(|b| c.contains(*b)) {
+        return Some(b);
+    }
+    let words: Vec<String> = c
+        .split(|ch: char| {
+            ch.is_whitespace() || ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')'
+        })
+        .map(|w| {
+            w.trim_matches(|ch| ch == '"' || ch == '\'' || ch == ',')
+                .to_string()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let drive = |w: &str| {
+        let w = w.trim_end_matches(['\\', '/']);
+        w.len() == 2 && w.ends_with(':') && w.as_bytes()[0].is_ascii_alphabetic()
+    };
+    if words.windows(2).any(|w| w[0] == "format" && drive(&w[1])) {
+        return Some("format");
+    }
+    let delete = ["remove-item", "rm", "rmdir", "rd", "del", "erase", "ri"];
+    let recursive = ["-recurse", "-r", "-rf", "/s"];
+    if words.iter().any(|w| delete.contains(&w.as_str()))
+        && words
+            .iter()
+            .any(|w| recursive.contains(&w.as_str()) || w.starts_with("-rec"))
+    {
+        let env = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
+        let homes = [
+            env("USERPROFILE"),
+            env("SystemRoot"),
+            env("ProgramFiles"),
+            "c:\\users".into(),
+            "c:\\windows".into(),
+        ];
+        let special = [
+            "~",
+            "$home",
+            "$env:userprofile",
+            "%userprofile%",
+            "$env:systemroot",
+            "$env:windir",
+        ];
+        let hit = words.iter().any(|w| {
+            let t = w.trim_end_matches(['\\', '/']);
+            drive(w)
+                || special.contains(&t)
+                || homes
+                    .iter()
+                    .any(|h| !h.is_empty() && t == h.trim_end_matches('\\'))
+        });
+        if hit {
+            return Some("a recursive delete of a drive, Windows or the home folder");
+        }
+    }
+    None
+}
+
+/// Explorer's real path for a known folder ("Shell Folders" has it expanded), for example Downloads.
+fn known_folder(name: &str) -> Option<String> {
+    crate::win::reg_text(
+        false,
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+        name,
+    )
+}
+
+fn system_info(root: &Path) -> String {
+    let nt = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let build: u32 = crate::win::reg_text(true, nt, "CurrentBuild")
+        .and_then(|b| b.parse().ok())
+        .unwrap_or(0);
+    // ProductName still says "Windows 10" on Windows 11; the build number tells them apart.
+    let product = crate::win::reg_text(true, nt, "ProductName").unwrap_or_else(|| "Windows".into());
+    let product = if build >= 22000 {
+        product.replace("Windows 10", "Windows 11")
+    } else {
+        product
+    };
+    let version = crate::win::reg_text(true, nt, "DisplayVersion").unwrap_or_default();
+    let cpu = crate::win::reg_text(
+        true,
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "ProcessorNameString",
+    )
+    .unwrap_or_default();
+    let (total, free) = crate::win::ram();
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let drives: Vec<String> = ('C'..='Z')
+        .filter_map(|d| {
+            let p = PathBuf::from(format!("{d}:\\"));
+            crate::win::free_bytes(&p).map(|f| format!("{d}: {} free", gb(f)))
+        })
+        .collect();
+    let folder = |n: &str| known_folder(n).unwrap_or_else(|| "unknown".into());
+    [
+        format!("Windows: {product} {version} (build {build})"),
+        format!(
+            "Computer: {}, user: {}",
+            env("COMPUTERNAME"),
+            env("USERNAME")
+        ),
+        format!(
+            "CPU: {} ({} logical cores)",
+            cpu.trim(),
+            std::thread::available_parallelism().map_or(0, |n| n.get())
+        ),
+        format!("RAM: {} total, {} free", gb(total), gb(free)),
+        format!("Drives: {}", drives.join(", ")),
+        format!("Home folder: {}", env("USERPROFILE")),
+        format!("Desktop: {}", folder("Desktop")),
+        format!("Documents: {}", folder("Personal")),
+        format!(
+            "Downloads: {}",
+            folder("{374DE290-123F-4565-9164-39C4925E467B}")
+        ),
+        format!("Work folder: {}", root.display()),
+        format!("Shell for run_shell: {}", shell().display()),
+    ]
+    .join("\n")
+}
+
+fn on_path(exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
+}
+
+/// PowerShell 7 if it is on PATH, else Windows PowerShell 5.1.
+fn shell() -> PathBuf {
+    on_path("pwsh.exe").unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+async fn run_shell(command: &str, timeout_s: u64, dir: &Path) -> Result<String, String> {
+    // -EncodedCommand: the command reaches PowerShell as it is, with no quoting rules in between.
+    let script = format!(
+        "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n{command}"
+    );
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut cmd = tokio::process::Command::new(shell());
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &base64(&utf16),
+    ])
+    .current_dir(dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: no console, so Ctrl+C in hey does not reach it twice
+    .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Error: cannot start PowerShell: {e}"))?;
+    // A job that kills PowerShell and everything it started when hey stops waiting (timeout, Ctrl+C).
+    let job = crate::win::Job::new();
+    if let (Some(j), Some(h)) = (&job, child.raw_handle()) {
+        unsafe { j.assign(h as _) };
+    }
+    let out = match tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output())
+        .await
+    {
+        Ok(r) => r.map_err(|e| format!("Error: {e}"))?,
+        Err(_) => {
+            return Err(format!(
+                "Error: the command did not finish in {timeout_s} s and was stopped."
+            ));
+        }
+    };
+    drop(job);
+    let mut text = format!(
+        "exit code {}\n{}",
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).trim_end()
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        text += &format!("\nerrors:\n{}", err.trim_end());
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hey-tools-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        real(&d)
+    }
+
+    /// Tools with scripted answers; `asked` records every question.
+    fn tools(root: &Path, yes: bool, answers: &str) -> (Tools, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(vec![]));
+        let (a, mut it) = (
+            asked.clone(),
+            answers.chars().collect::<Vec<_>>().into_iter(),
+        );
+        let ask: Asker = Box::new(move |q: &Ask| {
+            a.lock().unwrap().push(q.line());
+            match it.next() {
+                Some('y') => Answer::Yes,
+                Some('a') => Answer::Always,
+                _ => Answer::No,
+            }
+        });
+        (
+            Tools::new(root.to_path_buf(), yes, BTreeMap::new(), ask),
+            asked,
+        )
+    }
+
+    async fn call(t: &mut Tools, name: &str, args: Value) -> Outcome {
+        t.call(name, &args.to_string(), &mut |_| {}).await
+    }
+
+    #[test]
+    fn schemas_cover_every_tool_name() {
+        let names: Vec<String> = schemas()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, hey_core::settings::TOOL_NAMES);
+    }
+
+    #[test]
+    fn paths_resolve_and_stay_inside() {
+        let root = tmp("paths");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        assert!(inside(&root, &resolve(&root, "a\\new.txt")));
+        assert!(inside(
+            &root,
+            &resolve(&root, &root.join("A").display().to_string().to_uppercase())
+        ));
+        assert!(!inside(&root, &resolve(&root, "a\\..\\..\\x.txt")));
+        assert!(!inside(&root, &resolve(&root, "C:\\Windows")));
+        // A sibling with the same start is not inside ("root2" vs "root").
+        assert!(!inside(
+            &root,
+            &PathBuf::from(format!("{}2\\x", root.display()))
+        ));
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\C:\x")),
+            PathBuf::from(r"C:\x")
+        );
+    }
+
+    #[test]
+    fn glob_and_base64_and_cap() {
+        assert!(glob("*.PDF", "report.pdf") && glob("rep?rt*", "Report-1.txt") && glob("*", "x"));
+        assert!(!glob("*.pdf", "report.pdf.txt") && !glob("a?c", "ac"));
+        assert_eq!(base64(b"hi!"), "aGkh");
+        assert_eq!(base64(b"hi"), "aGk=");
+        let big = "é".repeat(20_000);
+        let c = cap(big.clone());
+        assert!(c.len() < big.len() && c.contains("bytes cut"));
+        assert_eq!(
+            date(SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_934_098)),
+            "2026-12-22 10:08 UTC"
+        );
+    }
+
+    #[test]
+    fn bad_arguments_are_named() {
+        let s = SPECS.iter().find(|s| s.name == "find_files").unwrap();
+        assert!(validate(s, &mut json!({"pattern": "*", "path": ".", "limit": "5"})).is_ok()); // "5" is accepted as 5
+        assert!(
+            validate(
+                s,
+                &mut json!({"pattern": "*", "path": ".", "sort_by": "size (biggest first)"})
+            )
+            .unwrap_err()
+            .contains("one of name, size, modified")
+        );
+        assert_eq!(
+            schemas()[5]["function"]["parameters"]["properties"]["sort_by"]["enum"],
+            json!(["name", "size", "modified"])
+        );
+        assert!(
+            validate(s, &mut json!({"limit": 5}))
+                .unwrap_err()
+                .contains("'pattern' is required")
+        );
+        assert!(
+            validate(s, &mut json!({"pattern": 7}))
+                .unwrap_err()
+                .contains("must be a string")
+        );
+        assert!(
+            validate(s, &mut json!({"pattern": "*", "dir": "x"}))
+                .unwrap_err()
+                .contains("unknown argument 'dir'")
+        );
+        assert!(validate(s, &mut json!([1])).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_tools_run_without_a_question_inside_the_root() {
+        let root = tmp("read");
+        std::fs::write(root.join("big.bin"), vec![1u8; 3000]).unwrap();
+        std::fs::write(root.join("small.txt"), "one\ntwo\nthree TARGET\n").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("mid.txt"), "x".repeat(1000)).unwrap();
+        let (mut t, asked) = tools(&root, false, "");
+        let r = call(
+            &mut t,
+            "find_files",
+            json!({"pattern": "*", "path": ".", "sort_by": "size", "limit": 2}),
+        )
+        .await
+        .text;
+        let lines: Vec<&str> = r.lines().collect();
+        assert!(lines[0].starts_with("3 files match"), "{r}");
+        assert!(
+            lines[1].contains("big.bin")
+                && lines[2].contains("mid.txt")
+                && r.contains("1 more not shown"),
+            "{r}"
+        );
+        assert!(
+            call(&mut t, "list_dir", json!({"path": "."}))
+                .await
+                .text
+                .contains("dir   sub\\")
+        );
+        assert_eq!(
+            call(
+                &mut t,
+                "read_file",
+                json!({"path": "small.txt", "offset": 2, "limit": 1})
+            )
+            .await
+            .text,
+            "two"
+        );
+        assert!(
+            call(
+                &mut t,
+                "search_text",
+                json!({"text": "target", "path": "."})
+            )
+            .await
+            .text
+            .contains("small.txt:3: three TARGET")
+        );
+        let info = call(&mut t, "get_system_info", json!({})).await.text;
+        assert!(
+            info.contains("Downloads: ")
+                && info.contains("RAM: ")
+                && !info.contains("Downloads: unknown"),
+            "{info}"
+        );
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn simple_changes_run_free_with_a_backup_and_dangers_ask() {
+        let root = tmp("act");
+        let f = root.join("hey-test-backup.txt");
+        let (mut t, asked) = tools(&root, false, "nny");
+        // Write, overwrite, edit, make folder and move: no question inside the work folder.
+        let r = call(
+            &mut t,
+            "write_file",
+            json!({"path": "hey-test-backup.txt", "content": "hello world"}),
+        )
+        .await
+        .text;
+        assert!(r.starts_with("Wrote") && !r.contains("Recycle Bin"), "{r}");
+        let r = call(
+            &mut t,
+            "edit_file",
+            json!({"path": "hey-test-backup.txt", "old_text": "world", "new_text": "there"}),
+        )
+        .await
+        .text;
+        assert!(
+            r.starts_with("Edited") && r.contains("old version is in the Recycle Bin"),
+            "{r}"
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello there");
+        let r = call(
+            &mut t,
+            "write_file",
+            json!({"path": "hey-test-backup.txt", "content": "new"}),
+        )
+        .await
+        .text;
+        assert!(r.contains("old version is in the Recycle Bin"), "{r}");
+        call(&mut t, "make_dir", json!({"path": "d1"})).await;
+        let r = call(
+            &mut t,
+            "move_path",
+            json!({"from": "hey-test-backup.txt", "to": "d1\\b.txt"}),
+        )
+        .await
+        .text;
+        assert!(
+            r.starts_with("Moved") && root.join("d1").join("b.txt").exists(),
+            "{r}"
+        );
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "no question for simple changes"
+        );
+        // move never overwrites.
+        call(&mut t, "make_dir", json!({"path": "d2"})).await;
+        assert!(
+            call(
+                &mut t,
+                "move_path",
+                json!({"from": "d1\\b.txt", "to": "d2"})
+            )
+            .await
+            .text
+            .contains("already exists")
+        );
+        // delete asks and shows every path; "n" keeps the files.
+        std::fs::write(root.join("x1.txt"), "1").unwrap();
+        let r = call(
+            &mut t,
+            "delete_path",
+            json!({"paths": ["x1.txt", "d1\\b.txt"]}),
+        )
+        .await
+        .text;
+        assert!(r.contains("said no") && root.join("x1.txt").exists());
+        let q = asked.lock().unwrap()[0].clone();
+        assert!(
+            q.contains("x1.txt") && q.contains("b.txt") && q.contains("Recycle Bin"),
+            "{q}"
+        );
+        // One plain string is taken as a list of one.
+        let r = call(&mut t, "delete_path", json!({"paths": "x1.txt"}))
+            .await
+            .text;
+        assert!(r.contains("said no"), "{r}");
+        // The work folder itself is never deleted (y = approved, still refused).
+        let r = call(&mut t, "delete_path", json!({"paths": ["."]}))
+            .await
+            .text;
+        assert!(r.contains("does not delete"), "{r}");
+        // tool_trust ask makes a simple change ask again.
+        let trust: BTreeMap<String, String> =
+            [("write_file".to_string(), "ask".to_string())].into();
+        let mut t = Tools::new(root.clone(), true, trust, Box::new(|_| Answer::No));
+        assert!(
+            call(
+                &mut t,
+                "write_file",
+                json!({"path": "y.txt", "content": "y"})
+            )
+            .await
+            .text
+            .contains("said no")
+        );
+    }
+
+    #[tokio::test]
+    async fn web_only_mode_offers_and_runs_only_the_web_tools() {
+        let names = |v: Value| {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["function"]["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(schemas_for(true)), WEB_TOOLS);
+        assert_eq!(names(schemas_for(false)).len(), SPECS.len());
+        let root = tmp("webonly");
+        let (mut t, asked) = tools(&root, true, "");
+        t.web_only = true;
+        let o = call(&mut t, "list_dir", json!({"path": "."})).await;
+        assert!(
+            o.bad_args
+                && o.text
+                    .contains("there is no tool 'list_dir'. Tools: web_search, web_fetch"),
+            "{}",
+            o.text
+        );
+        assert!(t.system_note().contains("web_search") && !t.system_note().contains("Folders"));
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ripgrep_and_builtin_search_find_the_same_lines() {
+        let root = tmp("rg");
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(root.join("a.txt"), "one Apple\ntwo\napple pie\n").unwrap();
+        std::fs::write(root.join("b.log"), "apple log\n").unwrap();
+        std::fs::write(root.join(".hidden").join("c.txt"), "APPLE hidden\n").unwrap();
+        std::fs::write(root.join("d.bin"), b"apple\0\x01binary").unwrap();
+        let built = search_builtin(&root, "apple", "*").unwrap();
+        assert_eq!(built.lines().count(), 4, "{built}");
+        let Some(rg) = on_path("rg.exe") else {
+            eprintln!("rg.exe not on PATH: only the built-in search was tested");
+            return;
+        };
+        let mut a: Vec<&str> = built.lines().collect();
+        a.sort();
+        assert_eq!(search_rg(&rg, &root, "apple", "*").unwrap(), a.join("\n"));
+        assert_eq!(
+            search_rg(&rg, &root, "apple", "*.TXT")
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        assert!(
+            search_rg(&rg, &root, "pear", "*")
+                .unwrap()
+                .starts_with("No lines")
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_folders_and_blocked_commands_are_refused() {
+        let root = tmp("guard");
+        let (mut t, asked) = tools(&root, true, "yyyyyy");
+        let win = std::env::var("SystemRoot").unwrap();
+        for (tool, args) in [
+            (
+                "write_file",
+                json!({"path": format!("{win}\\hey.txt"), "content": "x"}),
+            ),
+            ("delete_path", json!({"paths": ["C:\\"]})),
+            (
+                "delete_path",
+                json!({"paths": [std::env::var("USERPROFILE").unwrap()]}),
+            ),
+            ("make_dir", json!({"path": "C:\\Program Files\\Hey-test"})),
+        ] {
+            let r = call(&mut t, tool, args).await.text;
+            assert!(r.starts_with("Refused: Hey never changes"), "{tool}: {r}");
+        }
+        for cmd in [
+            "Format-Volume -DriveLetter D",
+            "format d:",
+            "Remove-Item -Recurse -Force C:\\",
+            "rm -r ~",
+            "rd /s /q \"%USERPROFILE%\"",
+            "Stop-Computer",
+        ] {
+            let r = call(&mut t, "run_shell", json!({"command": cmd}))
+                .await
+                .text;
+            assert!(r.starts_with("Refused: Hey does not run"), "{cmd}: {r}");
+        }
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "refused before any question"
+        );
+        // Normal commands and deletes inside a folder are not blocked.
+        assert!(blocked("Remove-Item -Recurse .\\build").is_none());
+        assert!(blocked("Get-ChildItem | Sort-Object Length").is_none());
+        assert!(blocked("Write-Output 'format is fine'").is_none());
+        // Files inside home/Downloads are fine; only the folder itself is protected.
+        assert!(!protected(&root.join("a.txt")));
+        assert!(!protected(
+            &PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("a.txt")
+        ));
+    }
+
+    #[tokio::test]
+    async fn outside_the_root_always_asks_even_with_yes() {
+        let root = tmp("root");
+        let other = tmp("other");
+        let target = other.join("x.txt");
+        let (mut t, asked) = tools(&root, true, "n");
+        let r = call(
+            &mut t,
+            "write_file",
+            json!({"path": target.display().to_string(), "content": "x"}),
+        )
+        .await
+        .text;
+        assert!(r.contains("The user said no") && !target.exists(), "{r}");
+        assert!(asked.lock().unwrap()[0].contains("outside the work folder"));
+        // move_path checks both paths: the target outside the root asks too.
+        std::fs::write(root.join("in.txt"), "x").unwrap();
+        let (mut t, asked) = tools(&root, true, "n");
+        call(
+            &mut t,
+            "move_path",
+            json!({"from": "in.txt", "to": target.display().to_string()}),
+        )
+        .await;
+        assert!(root.join("in.txt").exists() && asked.lock().unwrap().len() == 1);
+        // Reads outside: "a" allows that folder for the session.
+        std::fs::write(other.join("r.txt"), "secret").unwrap();
+        let (mut t, asked) = tools(&root, false, "a");
+        assert_eq!(
+            call(
+                &mut t,
+                "read_file",
+                json!({"path": other.join("r.txt").display().to_string()})
+            )
+            .await
+            .text,
+            "secret"
+        );
+        assert!(
+            call(
+                &mut t,
+                "list_dir",
+                json!({"path": other.display().to_string()})
+            )
+            .await
+            .text
+            .contains("r.txt")
+        );
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        // ".." cannot leave the root without a question.
+        let (mut t, asked) = tools(&root, false, "n");
+        assert!(
+            call(&mut t, "read_file", json!({"path": "..\\x.txt"}))
+                .await
+                .text
+                .contains("said no")
+        );
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shell_shows_the_command_and_does_not_run_on_no() {
+        let root = tmp("shell");
+        let (mut t, asked) = tools(&root, false, "ny");
+        let cmd = "Set-Content -Path made.txt -Value 'ran'; 'done ü'";
+        let r = call(&mut t, "run_shell", json!({"command": cmd}))
+            .await
+            .text;
+        assert!(r.contains("said no") && !root.join("made.txt").exists());
+        assert!(
+            asked.lock().unwrap()[0].contains(cmd),
+            "the exact command is shown"
+        );
+        let r = call(&mut t, "run_shell", json!({"command": cmd}))
+            .await
+            .text;
+        assert!(
+            r.starts_with("exit code 0") && r.contains("done ü") && root.join("made.txt").exists(),
+            "{r}"
+        );
+        let (mut t, _) = tools(&root, true, "");
+        let r = call(
+            &mut t,
+            "run_shell",
+            json!({"command": "Start-Sleep 30", "timeout_s": 1}),
+        )
+        .await
+        .text;
+        assert!(r.contains("did not finish in 1 s"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn trust_settings_and_unknown_tools() {
+        let root = tmp("trust");
+        let trust: BTreeMap<String, String> = [
+            ("make_dir".to_string(), "allow".to_string()),
+            ("list_dir".to_string(), "deny".to_string()),
+        ]
+        .into();
+        let mut t = Tools::new(root.clone(), false, trust, Box::new(|_| Answer::No));
+        assert!(
+            call(&mut t, "make_dir", json!({"path": "ok"}))
+                .await
+                .text
+                .starts_with("Made folder")
+        );
+        assert!(
+            call(&mut t, "list_dir", json!({"path": "."}))
+                .await
+                .text
+                .contains("turned off")
+        );
+        let o = call(&mut t, "format_disk", json!({})).await;
+        assert!(o.bad_args && o.text.contains("there is no tool"));
+        let o = t.call("read_file", "{not json", &mut |_| {}).await;
+        assert!(o.bad_args && o.text.contains("not valid JSON"));
+    }
+}

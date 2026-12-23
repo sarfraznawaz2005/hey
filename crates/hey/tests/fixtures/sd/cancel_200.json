@@ -1,0 +1,23 @@
+{
+ "cancel_requested": true,
+ "completed": null,
+ "created": 1797947583114,
+ "error": null,
+ "id": "job_1a29e06ea8c_00000003",
+ "kind": "img_gen",
+ "progress": {
+  "completed": null,
+  "detail": "",
+  "elapsed_ms": 2019,
+  "pass": 1,
+  "rate": null,
+  "stage": "preparing",
+  "stage_elapsed_ms": 1392,
+  "total": null,
+  "unit": null
+ },
+ "queue_position": 0,
+ "result": null,
+ "started": 1797947583116,
+ "status": "generating"
+}

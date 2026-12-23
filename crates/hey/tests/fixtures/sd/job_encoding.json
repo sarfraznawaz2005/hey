@@ -1,0 +1,23 @@
+{
+ "cancel_requested": false,
+ "completed": null,
+ "created": 1797947194132,
+ "error": null,
+ "id": "job_1a29e00fb17_00000000",
+ "kind": "img_gen",
+ "progress": {
+  "completed": 0,
+  "detail": "image",
+  "elapsed_ms": 131943,
+  "pass": 1,
+  "rate": null,
+  "stage": "encoding",
+  "stage_elapsed_ms": 12,
+  "total": 1,
+  "unit": "images"
+ },
+ "queue_position": 0,
+ "result": null,
+ "started": 1797947194135,
+ "status": "generating"
+}

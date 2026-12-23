@@ -1,0 +1,227 @@
+import { callMessage, shortSteps } from "./tools";
+import { describe, expect, it } from "vitest";
+import { SseParser } from "./sse";
+import { STEPS, counted, verdict } from "./modeltest";
+import { checkParam, paramFields } from "./params";
+import { buildBody, dayGroup, splitAttachments, statsFrom, statsLine, titleFrom } from "./chat";
+import { parseImport, plainText, toJson, toMarkdown } from "./exporters";
+import type { Chat, Message, ModelInfo } from "./types";
+
+const chat: Chat = { id: 1, title: "Rain", model: "moe", system_prompt: "Be short", params: { temperature: 0.5, top_k: 3.5 }, thinking: true, pinned: false, created_at: 1, updated_at: 1 };
+const msg = (seq: number, role: Message["role"], content: string): Message => ({ id: seq, chat_id: 1, seq, role, content, reasoning: null, stats: null, versions: [], active: 0, created_at: 1 });
+const model = (thinking: ModelInfo["capabilities"]["thinking"]) => ({ id: "moe", capabilities: { thinking } }) as ModelInfo;
+
+describe("SSE parser", () => {
+  it("splits events across chunk borders, keeps comments, joins data lines", () => {
+    const p = new SseParser();
+    expect(p.push(": loading model x, about 40 s\n\ndata: {\"a\"")).toEqual([{ type: "comment", text: "loading model x, about 40 s" }]);
+    expect(p.push(":1}\r\n\r\ndata: one\ndata: two\n\ndata: [DONE]\n\n")).toEqual([
+      { type: "data", data: '{"a":1}' },
+      { type: "data", data: "one\ntwo" },
+      { type: "data", data: "[DONE]" },
+    ]);
+    expect(p.push("data: partial")).toEqual([]);
+  });
+});
+
+describe("params", () => {
+  it("accepts empty and in-range values, rejects others with the range", () => {
+    expect(checkParam("temperature", "")).toBeNull();
+    expect(checkParam("temperature", "2")).toBeNull();
+    expect(checkParam("temperature", "2.1")).toBe("Use 0 to 2.");
+    expect(checkParam("repeat_penalty", "0.9")).toBe("Use 1 to 2.");
+    expect(checkParam("top_k", "3.5")).toBe("Type a whole number.");
+    expect(checkParam("top_p", "abc")).toBe("Type a number.");
+  });
+  it("sends only valid values", () => {
+    expect(paramFields({ temperature: 0.5, top_k: 3.5, max_tokens: 0 })).toEqual({ temperature: 0.5 });
+  });
+});
+
+describe("request body", () => {
+  const h = [msg(1, "user", "hi"), msg(2, "assistant", "hello"), msg(3, "user", "why?")];
+  it("a chat that goes on the next day sends the same start, so the model does not read it again", () => {
+    const at = (m: Message, d: Date) => ({ ...m, created_at: d.getTime() });
+    const mon = new Date(2026, 11, 21, 10), tue = new Date(2026, 11, 22, 9);
+    const day1 = [at(h[0], mon)];
+    const day2 = [at(h[0], mon), at(h[1], mon), at(h[2], mon), at(msg(4, "assistant", "so"), mon), at(msg(5, "user", "and now?"), tue)];
+    const one = buildBody(chat, day1, model("none"), false, mon).messages as { content: string }[];
+    const two = buildBody(chat, day2, model("none"), false, tue).messages as { content: string }[];
+    expect(two.slice(0, 4)).toEqual(one);
+    expect(two.map((m) => m.content).slice(1)).toEqual(["What is the date today?", "Today is Monday, 2026-12-21.", "hi", "hello", "why?", "so", "What is the date today?", "Today is Tuesday, 2026-12-22.", "and now?"]);
+  });
+  it("puts the system prompt first and maps thinking per model kind", () => {
+    const b = buildBody(chat, h, model("toggle"), false, new Date(2026, 11, 22, 23, 59));
+    const base = "You are Hey, an assistant running offline on the user's Windows PC. You have no internet access in this chat, so say so when asked for live information. Your answer is shown with Markdown and math (LaTeX) support.";
+    expect(b.messages).toEqual([{ role: "system", content: `${base}\n\nBe short` }, { role: "user", content: "What is the date today?" }, { role: "assistant", content: expect.stringMatching(/^Today is .*\d\.$/) }, { role: "user", content: "hi" }, { role: "assistant", content: "hello" }, { role: "user", content: "What is the date today?" }, { role: "assistant", content: "Today is Tuesday, 2026-12-22." }, { role: "user", content: "why?" }]);
+    // Old thoughts go along: the tool step has its own, the answer the rest.
+    const step = { role: "assistant", content: "", reasoning_content: "I search.", tool_calls: [] };
+    const past = [{ ...h[0] }, { ...h[1], reasoning: "I search.Now I know.", stats: { history: [step] } }, { ...h[2] }];
+    const sent = buildBody(chat, past, model("toggle"), false, new Date(2026, 11, 22), true).messages as Record<string, unknown>[];
+    expect(sent.filter((m) => m.reasoning_content).map((m) => m.reasoning_content)).toEqual(["I search.", "Now I know."]);
+    expect(b.reasoning_effort).toBe("medium"); // thinking on, no level chosen
+    expect(b.chat_template_kwargs).toBeUndefined();
+    expect(buildBody({ ...chat, params: { reasoning_effort: "low" } }, h, model("toggle")).reasoning_effort).toBe("low");
+    const off = buildBody({ ...chat, thinking: null, params: { reasoning_effort: "low" } }, h, model("toggle"));
+    expect(off.chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(off.reasoning_effort).toBeUndefined();
+    expect(buildBody(chat, h, model("none")).reasoning_effort).toBeUndefined();
+    expect(b.temperature).toBe(0.5);
+    expect(b.top_k).toBeUndefined();
+    expect(buildBody(chat, h, model("none")).chat_template_kwargs).toBeUndefined();
+    expect(buildBody(chat, h, model("effort")).reasoning_effort).toBe("medium");
+    expect(buildBody(chat, h, model("none"), true).hey_load_anyway).toBe(true);
+    // No custom prompt: the base note alone. With tools, no "no internet" line (the tools note covers it).
+    // Tool calls of an earlier answer go back only when the request has tools.
+    const steps = [callMessage("", [{ id: "c", name: "f", args: "x".repeat(2001) }]), { role: "tool", tool_call_id: "c", content: "é".repeat(6501) }];
+    const kept = shortSteps([...steps, callMessage("", [{ id: "d", name: "g", args: "{}" }])]); // the last call was stopped
+    expect(kept).toHaveLength(2);
+    expect(kept[0]).toMatchObject({ tool_calls: [{ function: { name: "f", arguments: "{}" } }] });
+    expect(kept[1].content).toBe(`${"é".repeat(6500)}… (cut)`);
+    const withSteps = [h[0], { ...h[0], role: "assistant" as const, content: "ok", stats: { history: kept } }];
+    const roles = (tools: boolean) => (buildBody(chat, withSteps, model("none"), false, new Date(), tools).messages as { role: string }[]).map((m) => m.role);
+    expect(roles(true)).toEqual(["system", "user", "assistant", h[0].role, "assistant", "tool", "assistant"]);
+    expect(roles(false)).toEqual(["system", "user", "assistant", h[0].role, "assistant"]);
+    const alone = (buildBody({ ...chat, system_prompt: null }, h, model("none"), false, new Date(2027, 0, 1), true).messages as { content: string }[])[0].content;
+    expect(alone).toBe("You are Hey, an assistant running offline on the user's Windows PC. Your answer is shown with Markdown and math (LaTeX) support.");
+  });
+});
+
+describe("stats", () => {
+  it("uses the engine timings values", () => {
+    const s = statsFrom({ predicted_per_second: 12.04, predicted_n: 25, prompt_ms: 300, predicted_ms: 2000, prompt_per_second: 40, prompt_n: 12 }, { total_tokens: 120 }, 1500, "stop");
+    expect(statsLine(s)).toBe("Wrote 25 tokens (12.0/s) · read 12 (40.0/s) · 2.3 s in total");
+    expect(s.ctx_used).toBe(120);
+    expect(s.thinking_s).toBe(1.5);
+  });
+});
+
+describe("titles and groups", () => {
+  it("names a chat from the first words", () => {
+    expect(titleFrom("  how   does rain form in the sky over the sea today  ")).toBe("how does rain form in the sky over");
+    expect(titleFrom("")).toBe("New chat");
+    expect(titleFrom("File memo.pdf:\n```\nThe code is X\n```\n\nWhat is the code?")).toBe("What is the code?");
+    expect(titleFrom("File a.csv:\n```\nx\n```")).toBe("a.csv");
+  });
+  it("groups by day", () => {
+    const now = new Date(2026, 11, 22, 15).getTime();
+    expect(dayGroup(new Date(2026, 11, 22, 1).getTime(), now)).toBe("Today");
+    expect(dayGroup(new Date(2026, 11, 21, 23).getTime(), now)).toBe("Yesterday");
+    expect(dayGroup(new Date(2026, 11, 1).getTime(), now)).toBe("Earlier");
+  });
+});
+
+describe("model test", () => {
+  const right = ["Hello there!", "**Blue**.", "You get $8.00", "Ben", "Your cat is called Pixel.", "**Thursday**", "", "The fox saw a river. " + Array.from({ length: 60 }, (_, i) => `word${String.fromCharCode(97 + (i % 26))}${"x".repeat(i % 7)}`).join(" ")];
+  const calls = [{ id: "c", name: "web_search", args: '{"query": "newest Python version"}' }];
+  it("takes right answers, also with Markdown, and refuses wrong ones", () => {
+    STEPS.forEach((s, i) => expect([s.name, s.check({ text: right[i], calls: s.tool ? calls : [] })]).toEqual([s.name, null]));
+    const wrong = ["", "The sky is blue.", "42", "Anna", "I do not know.", "Friday, not Thursday", '<tool_call>{"name": "web_search"}', "the fox ran to the river and ".repeat(20)];
+    STEPS.forEach((s, i) => expect([s.name, typeof s.check({ text: wrong[i], calls: [] })]).toEqual([s.name, "string"]));
+    expect(STEPS[2].check({ text: "14 x 3 = 42, so 50 - 42 = 8", calls: [] })).toBeNull();
+    expect(STEPS[2].check({ text: "8 dollars (50 - 42)", calls: [] })).toBeNull();
+    expect(STEPS[3].check({ text: "Ben, because Anna is taller.", calls: [] })).toBeNull();
+    expect(STEPS[7].check({ text: right[7] + "<|im_end|>", calls: [] })).toContain("broken");
+  });
+  it("a skipped step does not count", () => {
+    const r = (...ok: (boolean | null)[]) => ({ when: 0, size: 1, tps: 1, read: 1, ram: 1, steps: ok.map((o) => ({ ok: o, answer: "" })) });
+    expect([counted(r(true, null)), verdict(r(true, null)), verdict(r(true, false)), verdict(r(false, false, false, true))]).toEqual([1, "Good", "Some weak points", "Weak"]);
+  });
+});
+
+describe("export and import", () => {
+  const msgs = [msg(1, "user", "Show code"), { ...msg(2, "assistant", "Here:\n\n```python\nprint(1)\n```"), versions: [{ content: "v1", reasoning: null, stats: null }] }];
+  it("markdown has every message with roles and intact code blocks", () => {
+    const md = toMarkdown(chat, msgs);
+    expect(md).toContain("# Rain");
+    expect(md).toContain("## You\n\nShow code");
+    expect(md).toContain("## Assistant\n\nHere:\n\n```python\nprint(1)\n```");
+    expect(md).toContain("## System\n\nBe short");
+  });
+  it("markdown links pictures to the files in the pictures folder", () => {
+    const md = toMarkdown(chat, [msg(3, "assistant", "![fox](hey-image:fox-1.png)\n\nA fox.")], "C:\\Users\\me\\Hey\\images");
+    expect(md).toContain("## Assistant\n\n![fox](<file:///C:/Users/me/Hey/images/fox-1.png>)\n\nA fox.");
+  });
+  it("JSON round trip keeps messages and versions, resets ids", () => {
+    const back = parseImport(toJson(chat, msgs));
+    expect(back.chat.title).toBe("Rain");
+    expect(back.chat.id).toBe(0);
+    expect(back.messages.map((m) => m.content)).toEqual(["Show code", msgs[1].content]);
+    expect(back.messages[1].versions).toHaveLength(1);
+    expect(back.messages.every((m) => m.id === 0)).toBe(true);
+  });
+  it("rejects files that are not Hey exports", () => {
+    expect(() => parseImport("nope")).toThrow("not JSON");
+    expect(() => parseImport('{"a":1}')).toThrow("not a Hey chat export");
+  });
+  it("plain text drops markdown marks", () => {
+    expect(plainText("## Hi\n**bold** and `x`\n- item\n[link](http://a)")).toBe("Hi\nbold and x\n• item\nlink");
+  });
+});
+
+import { mathToDollars } from "../components/Markdown";
+describe("math conversion", () => {
+  it("turns \\( \\) and \\[ \\] into $$ math, but never inside code", () => {
+    expect(mathToDollars("area \\(\\pi r^2\\) here")).toBe("area $$\\pi r^2$$ here");
+    expect(mathToDollars("\\[E = mc^2\\]")).toBe("\n$$\nE = mc^2\n$$\n");
+    const code = "```js\nconst re = /\\(\\d+\\)/;\n```";
+    expect(mathToDollars(code)).toBe(code);
+    expect(mathToDollars("use `\\(x\\)` then \\(y\\)")).toBe("use `\\(x\\)` then $$y$$");
+    expect(mathToDollars("```py\nx = '\\(a\\)'")).toBe("```py\nx = '\\(a\\)'"); // unfinished fence while streaming
+  });
+});
+
+describe("attachments in a user message", () => {
+  it("finds CLI and desktop files and image links, and keeps the typed text", () => {
+    const c = "File C:\\d\\a.pdf:\n```\nHello\n\nmore\n```\n\nFile b.csv:\n```\nx\n```\n\n![cat.png](hey-attachment:ab12.png)\n\nWhat is this?";
+    expect(splitAttachments(c)).toEqual({ files: [{ name: "C:\\d\\a.pdf", image: false }, { name: "b.csv", image: false }, { name: "cat.png", image: true }], text: "What is this?" });
+    expect(splitAttachments("File list: see below")).toEqual({ files: [], text: "File list: see below" });
+  });
+});
+
+import { fileLinks, forModel, imageArgs, imageCommand, pictureLinks, progressOf, splitImages, wantsPicture } from "./images";
+
+describe("pictures in chats", () => {
+  const md = pictureLinks("a red fox [snow]", ["C:\\Users\\x\\images\\20261222-a-red-fox-42.png", "b.png"]);
+  it("links, splits and hides pictures", () => {
+    expect(md).toBe("![a red fox  snow](hey-image:20261222-a-red-fox-42.png)\n![a red fox  snow](hey-image:b.png)");
+    const s = splitImages(`${md}\n\nHere is your fox.`);
+    expect(s.pictures.map((p) => p.file)).toEqual(["20261222-a-red-fox-42.png", "b.png"]);
+    expect(s.text).toBe("Here is your fox.");
+    expect(forModel(`${md}\n\nHere it is.`)).toBe("[picture made by Hey: a red fox  snow]\n[picture made by Hey: a red fox  snow]\n\nHere it is.");
+    expect(fileLinks("![fox](hey-image:a.png)", "C:\\Users\\x\\images")).toBe("![fox](<file:///C:/Users/x/images/a.png>)\n");
+  });
+  it("reads commands, draw requests and tool arguments", () => {
+    expect(imageCommand("/image  a red fox ")).toBe("a red fox");
+    expect(imageCommand("an /image here")).toBeNull();
+    expect(wantsPicture("Draw a cat on a sofa")).toBe(true);
+    expect(wantsPicture("create an image of a ship")).toBe(true);
+    expect(wantsPicture("make me 2 pictures of dogs")).toBe(true);
+    expect(wantsPicture("how do I draw conclusions from data?")).toBe(false);
+    expect(wantsPicture("what is an image file?")).toBe(false);
+    expect(imageArgs('{"prompt":" fox ","count":9,"size":"768x512"}')).toEqual({ prompt: "fox", n: 4, size: "768x512" });
+    expect(imageArgs('{"prompt":"fox","size":"1024x1024"}')).toEqual({ prompt: "fox", size: undefined, n: undefined });
+    expect(imageArgs("{}")).toMatch(/needs a prompt/);
+    expect(imageArgs("{bad")).toMatch(/not valid JSON/);
+  });
+  it("shows progress in plain words", () => {
+    const job = (progress: object) => ({ progress }) as never;
+    expect(progressOf(null).line).toBe("Waiting");
+    expect(progressOf(job({ stage: "sampling", unit: "steps", completed: 2, total: 4, elapsed_ms: 12_400 }))).toEqual({ line: "Drawing · step 2 of 4 · 12 s", share: 0.5 });
+    expect(progressOf(job({ stage: "vae_decode", elapsed_ms: 20_000 })).line).toBe("Finishing · 20 s");
+  });
+});
+
+import { clock, insertAt } from "./voice";
+
+describe("voice input", () => {
+  it("inserts spoken text at the cursor with the right spaces", () => {
+    expect(insertAt("", 0, 0, " Hello there. ")).toEqual({ value: "Hello there.", caret: 12 });
+    expect(insertAt("Write to", 8, 8, "my team")).toEqual({ value: "Write to my team", caret: 16 });
+    expect(insertAt("Ask  now", 4, 4, "him")).toEqual({ value: "Ask him now", caret: 7 });
+    expect(insertAt("Hi Bob, bye", 3, 6, "Alice")).toEqual({ value: "Hi Alice, bye", caret: 8 });
+    expect(insertAt("keep", 4, 4, "  ")).toEqual({ value: "keep", caret: 4 });
+    expect(clock(7.4)).toBe("0:07");
+    expect(clock(125)).toBe("2:05");
+  });
+});

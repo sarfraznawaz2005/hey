@@ -1,0 +1,32 @@
+{
+ "cancel_requested": false,
+ "completed": 1797947326282,
+ "created": 1797947194132,
+ "error": null,
+ "id": "job_1a29e00fb17_00000000",
+ "kind": "img_gen",
+ "progress": {
+  "completed": 1,
+  "detail": "image",
+  "elapsed_ms": 132147,
+  "pass": 1,
+  "rate": null,
+  "stage": "encoding",
+  "stage_elapsed_ms": 216,
+  "total": 1,
+  "unit": "images"
+ },
+ "queue_position": 0,
+ "result": {
+  "images": [
+   {
+    "b64_json": "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7",
+    "generation_info": "# version: 0.0.0\n\nvar {\n    cfg_scale = 1.0\n    eta = 0.0\n    height = 512\n    method = \"euler\"\n    model_path = \"D:\\\\LLMTest\\\\image-models\\\\sd_turbo-f16-q8_0.gguf\"\n    negative_prompt = \"\"\n    prompt = \"a red fox in snow, photo\"\n    rng_type = \"cuda\"\n    scheduler = \"discrete\"\n    seed = 42\n    steps = 1\n    text_path = \"D:\\\\LLMTest\\\\image-models\\\\sd_turbo-f16-q8_0.gguf\"\n    vae_path = \"D:\\\\LLMTest\\\\image-models\\\\sd_turbo-f16-q8_0.gguf\"\n    width = 512\n\n}\n\nfn fit_canvas(input, width, height, mode) {\n    shape = tensor::shape(input)\n    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))\n    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))\n    start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]\n    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])\n    return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)\n}\n\nfn slice_sigmas_by_strength(sigmas, strength) {\n    steps = tensor::numel(sigmas) - 1\n    retained = math::min(math::floor(steps * strength) + 1, steps)\n    return sigmas[steps - retained:]\n}\n\n\nfn main() {\n    base_model = load_unet(model_path, family = \"sd2\")\n    base_text = load_text_encoder(text_path, family = \"sd2\")\n    vae = load_vae(vae_path, family = \"sd2\")\n\n    model = base_model\n    text = base_text\n    encode_rng = make_rng(rng_type, seed = seed)\n    image_base = tensor::zeros(latent_shape(vae, width = width, height = height))\n    base = image_base\n    positive_text = encode_prompt(text, prompt, width = width, height = height, clip_skip = -1)\n    negative_text = positive_text\n    positive = positive_text\n    negative = negative_text\n    pos = predictor(model, positive, circular_x = false, circular_y = false, guidance = 3.5, prediction = \"auto\")\n    neg = predictor(model, negative, circular_x = false, circular_y = false, guidance = 3.5, prediction = \"auto\")\n    guided = cfg(pos, neg, scale = cfg_scale)\n    full_sigmas = make_sigmas(guided, latent = base, steps = steps, scheduler = scheduler)\n    sigmas = full_sigmas\n    rng = make_rng(rng_type, seed = seed)\n    sampler_rng = rng\n    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])\n    latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta, observer = preview(decoder = vae, circular_x = false, circular_y = false))\n    image = vae_decode(vae, unet_to_vae_latents(vae, latent))\n    return {image = image, latent = latent}\n}\n",
+    "index": 0
+   }
+  ],
+  "output_format": "png"
+ },
+ "started": 1797947194135,
+ "status": "completed"
+}

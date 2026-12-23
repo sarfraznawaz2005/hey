@@ -1,0 +1,1304 @@
+// UI smoke tests on the web part: send, stop, regenerate, edit, export. The engine and DB are fakes.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { EngineBuilds as Builds } from "./lib/api";
+import type { Chat, Message, ModelInfo } from "./lib/types";
+
+const store = vi.hoisted(() => ({ chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "ok" | "slow" | "ram" | "crash", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+
+vi.mock("./lib/api", async () => {
+  const { CATALOG } = await import("./lib/catalog");
+  class ApiError extends Error {
+    constructor(message: string, public status = 0, public code = "", public param: string | null = null) { super(message); }
+  }
+  const model: ModelInfo = {
+    id: "moe", display_name: "Test MoE", moe: true, loaded: true, status: "loaded", context_length: 8192, max_context: 32768, size_bytes: 4e9, quant: "Q4_K_M",
+    params: { total: 7e9, active: 1e9, label: "7B" }, capabilities: { thinking: "toggle", tools: false, vision: false }, load_estimate_s: 10, error: null,
+    arch: "granitehybrid", file: "moe.gguf", last_used: Math.round(Date.now() / 1000) - 7200, median_tps: 21.4,
+  };
+  const sorted = () => [...store.chats].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated_at - a.updated_at);
+  let clock = Date.now();
+  const db = {
+    listChats: async (q?: string) => sorted().filter((c) => !q || c.title.includes(q) || store.msgs.some((m) => m.chat_id === c.id && m.content.includes(q))),
+    getChat: async (id: number) => {
+      const c = store.chats.find((x) => x.id === id);
+      return c ? [c, store.msgs.filter((m) => m.chat_id === id).sort((a, b) => a.seq - b.seq)] : null;
+    },
+    createChat: async (c: Partial<Chat>) => {
+      const chat = { title: "New chat", model: null, system_prompt: null, params: {}, thinking: null, pinned: false, ...c, id: store.nextId++, created_at: clock, updated_at: clock++ } as Chat;
+      store.chats.push(chat);
+      return chat;
+    },
+    updateChat: async (id: number, p: Partial<Chat>) => { Object.assign(store.chats.find((c) => c.id === id)!, p); },
+    deleteChat: async (id: number) => { store.chats = store.chats.filter((c) => c.id !== id); store.msgs = store.msgs.filter((m) => m.chat_id !== id); },
+    saveMessage: async (m: Partial<Message>) => {
+      const full = { id: 0, reasoning: null, stats: null, versions: [], active: 0, created_at: clock, ...m } as Message;
+      if (full.id) store.msgs = store.msgs.map((x) => (x.id === full.id ? full : x));
+      else {
+        full.id = store.nextId++;
+        full.seq = Math.max(0, ...store.msgs.filter((x) => x.chat_id === full.chat_id).map((x) => x.seq)) + 1;
+        store.msgs.push(full);
+      }
+      store.chats.find((c) => c.id === full.chat_id)!.updated_at = clock++;
+      return full;
+    },
+    deleteMessage: async (id: number) => { store.msgs = store.msgs.filter((m) => m.id !== id); },
+    deleteMessagesAfter: async (chatId: number, seq: number) => { store.msgs = store.msgs.filter((m) => m.chat_id !== chatId || m.seq <= seq); },
+    importChat: async () => { throw new Error("unused"); },
+  };
+  async function* chatStream(body: Record<string, unknown>, signal: AbortSignal) {
+    store.bodies.push(structuredClone(body));
+    // Tool test: the first round asks for the planned tools, in pieces like llama-server streams them.
+    if (body.tools && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
+      for (const [i, name] of store.toolPlan.entries()) {
+        yield { type: "tool_call" as const, index: i, id: `c${i}`, name };
+        yield { type: "tool_call" as const, index: i, args: name === "generate_image" ? '{"prompt": "a red fox"' : '{"path"' };
+        yield { type: "tool_call" as const, index: i, args: name === "generate_image" ? "}" : ': "."}' };
+      }
+      yield { type: "finish" as const, reason: "tool_calls" };
+      return;
+    }
+    if (store.mode === "ram") throw new ApiError("Model 'moe' needs about 9.0 GB free RAM, 2.0 GB free.", 507, "insufficient_memory");
+    const n = store.bodies.length;
+    // Model test: the logic question works only with thinking on.
+    const smart = body.reasoning_effort === "medium" && String((body.messages as { content: string }[]).at(-1)!.content).includes("Who is the shortest");
+    for (const t of smart ? ["Ben"] : ["Answer ", `number ${n}`]) {
+      if (store.mode === "slow" && t !== "Answer ") await new Promise((r, j) => { const t = setTimeout(r, 5000); signal.addEventListener("abort", () => { clearTimeout(t); j(new DOMException("aborted", "AbortError")); }); });
+      yield { type: "content" as const, text: t };
+      if (store.mode === "crash") throw new TypeError("network error");
+    }
+    yield { type: "finish" as const, reason: "stop" };
+    yield { type: "usage" as const, usage: { total_tokens: 42 } };
+    yield { type: "timings" as const, timings: { predicted_per_second: 15, predicted_n: 2, prompt_ms: 100, predicted_ms: 200, prompt_per_second: 50, prompt_n: 10 } };
+  }
+  const saveFile = async (name: string, text: string) => { store.saved = { name, text }; return "C:\\x\\" + name; };
+  const win = {
+    label: () => store.label,
+    hide: async () => { store.calls.push("hide"); },
+    pin: async (on: boolean) => { store.calls.push(`pin ${on}`); },
+    hold: async (on: boolean) => { store.calls.push(`hold ${on}`); },
+    openLink: async (u: string) => { store.calls.push(`link ${u}`); },
+    openFull: async (id: number) => { store.calls.push(`full ${id}`); },
+  };
+  const onEvent = async (name: string, cb: (p: unknown) => void) => { store.events[name] = cb; return () => {}; };
+  const tools = {
+    info: async () => ({ on: store.toolsOn, web: store.webOn, schemas: [{ type: "function", function: { name: "list_dir" } }, { type: "function", function: { name: "run_shell" } }], note: "TOOL NOTE", web_schemas: [{ type: "function", function: { name: "web_search" } }], web_note: "WEB NOTE" }),
+    set: async (on: boolean) => { store.toolsOn = on; store.calls.push(`tools ${on}`); },
+    setWeb: async (on: boolean) => { store.webOn = on; store.calls.push(`web ${on}`); },
+    call: async (chatId: number, name: string, args: string, webOnly: boolean) => {
+      store.calls.push(`tool ${name} ${args}${webOnly ? " web-only" : ""}`);
+      if (name !== "run_shell") return { text: "a.txt", bad_args: false, summary: `${name} .` };
+      // Like Rust: the question goes to the window and the call waits for the answer.
+      const a = await new Promise<string>((r) => {
+        store.answer = r;
+        store.events["hey://tool-ask"]({ id: 7, chat_id: chatId, text: "PowerShell command:\n  dir", question: "Run?", always: "always this session" });
+      });
+      if (a === "yes" && store.long) await new Promise((_, no) => { store.halt = () => no("Stopped."); });
+      return { text: a === "yes" ? "exit code 0" : "The user said no.", bad_args: false, summary: "run_shell dir" };
+    },
+    answer: async (id: number, a: string) => { store.calls.push(`answer ${id} ${a}`); store.answer?.(a); },
+    stop: async (chatId: number) => { store.calls.push(`tool stop ${chatId}`); store.halt(); },
+    openFolder: async () => {},
+  };
+  const other: ModelInfo = { ...model, id: "other", display_name: "Other MoE", loaded: false, status: "unloaded", file: "other.gguf", last_used: null, median_tps: null };
+  const dense: ModelInfo = { ...other, id: "dense", display_name: "Dense 30B", moe: false, file: "dense.gguf" };
+  const granite: ModelInfo = { ...other, id: "granite-4.0-h-tiny-Q4_K_M", display_name: "granite-4.0-h-tiny-Q4_K_M", file: "granite-4.0-h-tiny-Q4_K_M.gguf" };
+  const qwen: ModelInfo = { ...other, id: "Qwen3-30B-A3B-Q4_K_M", display_name: "Qwen3 30B", file: "Qwen3-30B-A3B-Q4_K_M.gguf", size_bytes: 18e9, max_context: 40960, context_length: 8192, kv_bytes_per_token: 98304, status: "loaded" };
+  const listModels = async () => [model, other, ...(store.dense ? [dense] : []), ...(store.granite ? [granite] : []), ...(store.qwen ? [qwen] : [])].map((m) => ({ ...m, display_name: store.names[m.id] ?? m.display_name, capabilities: { ...m.capabilities, tools: store.toolModel, vision: store.visionModel } }));
+  const models = {
+    load: async (id: string) => { store.calls.push(`load ${id}`); },
+    readAhead: async (b: Record<string, unknown>) => { store.ahead.push(b); },
+    unload: async () => { store.calls.push("unload"); },
+    rename: async (id: string, n: string | null) => { store.calls.push(`rename ${id} ${n}`); if (n) store.names[id] = n; else delete store.names[id]; },
+    setDefault: async (id: string, f: string) => { store.calls.push(`default ${f} ${id}`); },
+    setCtx: async (id: string, ctx: number | null) => { store.calls.push(`ctx ${id} ${ctx}`); return { reloaded: true }; },
+    setParams: async (id: string, p: Record<string, number>) => { store.calls.push(`params ${id} ${JSON.stringify(p)}`); },
+    remove: async (id: string, permanent = false) => {
+      if (store.tooBig && !permanent) throw new ApiError("other is 18.6 GB. The Recycle Bin of this drive keeps at most 9.4 GB, so Windows would delete it for good.", 409, "too_big_for_recycle_bin");
+      store.calls.push(`remove ${id}${permanent ? " for good" : ""}`);
+    },
+    showInFolder: async (p: string) => { store.calls.push(`folder ${p}`); },
+    downloads: async () => [],
+    peek: async (src: { file?: string; url?: string; folder?: string }) => {
+      const file = src.file ?? src.url!.split("/").pop()!;
+      return { id: `${src.folder ? src.folder + "/" : ""}${file}`, url: src.url ?? `https://huggingface.co/x/${file}`, size: 5e9, moe: !file.includes("dense"), installed: false };
+    },
+    download: async (src: { repo?: string; file?: string; folder?: string; kind?: string }) => { store.calls.push(`download ${src.repo} ${src.file} ${src.folder ?? "-"}${src.kind ? ` ${src.kind}` : ""}`); return {}; },
+    control: async () => ({}),
+    hfFiles: async (repo: string) => CATALOG.filter((c) => c.repo === repo).flatMap((c) => [c.file, c.mmproj ?? ""]).filter(Boolean).map((file) => ({ file, size: 5e9, sha256: null })),
+    hfSearch: async () => [{ id: "org/dense-GGUF", downloads: 5, likes: 1 }],
+  };
+  const basePrefs = () => ({ onboarded: true, voice: true, voice_max_secs: 120, api_port: 4747, idle_unload_minutes: 5, close_to_tray: true, start_in_tray: false, confirm_delete: true, read_ahead: false, models_max: 1, threads: 0, params: {}, allowed_origins: [], tool_trust: {}, api_key: null,
+    system: { path: false, cli_dir: "C:\\Hey\\cli", login: "off", background: "off", stale: [] as string[] }, hf_token: false, paths: { data: "C:\\d", logs: "C:\\l", app: "C:\\Hey", images: "C:\\pics", taesd: null }, version: "0.1.0" });
+  const prefs = {
+    get: async () => ({ ...basePrefs(), ...store.prefs, system: { ...basePrefs().system, ...(store.prefs.system as object) } }),
+    set: async (key: string, value: string) => {
+      store.calls.push(`set ${key}=${value}`);
+      if (key === "api_port" && value === "1") throw "api_port must be from 1024 to 65535, got '1'.";
+      store.prefs[key] = value === "true" ? true : value === "false" ? false : value === "none" ? null : value === "never" ? 0 : /^\d+$/.test(value) ? Number(value) : value;
+      return key === "api_port" ? ["api_port"] : [];
+    },
+    system: async (what: string, on: boolean) => {
+      store.calls.push(`system ${what}=${on}`);
+      const sys = { ...basePrefs().system, ...(store.prefs.system as object), [what]: what === "path" ? on : on ? "on" : "off" };
+      store.prefs.system = sys;
+      return sys;
+    },
+    systemFix: async () => { store.calls.push("system fix"); store.prefs.system = { stale: [] }; },
+    cleanup: async (del: boolean) => { store.calls.push(`cleanup ${del}`); },
+    newKey: async () => { store.prefs.api_key = "hey-abc123"; store.calls.push("new key"); return "hey-abc123"; },
+    hfToken: async (t: string | null) => { store.calls.push(`hf ${t}`); store.prefs.hf_token = !!t; },
+    restartEngine: async () => { store.calls.push("restart"); },
+    openDir: async () => {},
+    pickFolder: async () => "D:\\LLMTest\\models",
+    pcInfo: async () => ({ cpu: "Intel Core i5-8250U", threads: 8, ram_total: 34e9, ram_free: 15e9, disk_free: 200e9, models_dir: "C:\\Hey\\models" }),
+  };
+  const engines = {
+    info: async () => store.builds,
+    check: async () => { store.calls.push("engine check"); store.builds = { ...store.builds, llama: { ...store.builds.llama, newest: { tag: "b20000", size: 28e6 }, newer: true } }; return store.builds; },
+    update: async (kind: string) => { store.calls.push(`engine update ${kind}`); store.builds = { ...store.builds, job: { kind: "llama", tag: "b20000", state: "testing", done: 28e6, size: 28e6, error: null } }; return store.builds; },
+    rollback: async (kind: string) => { store.calls.push(`engine rollback ${kind}`); store.builds = { ...store.builds, job: null, llama: { ...store.builds.llama, now: "b13526", before: "b20000", newest: { tag: "b20000", size: 28e6 }, newer: true } }; return store.builds; },
+  };
+  const images = {
+    models: async () => (store.pics ? [{ id: "sd_turbo.gguf", size_bytes: 2e9, status: { value: "unloaded" }, default: true }] : []),
+    start: async (b: { prompt: string; n?: number }) => { store.calls.push(`image ${b.prompt} n=${b.n ?? 1}`); store.polls = 0; await store.gate; return { id: "j1" }; },
+    job: async () => {
+      const ask = { prompt: "x", negative: "", width: 512, height: 512, steps: 1, seed: 42, n: 1, model: "sd_turbo.gguf" };
+      if (store.polls < -50) return { id: "j1", status: "cancelled", ask, progress: null, files: [], error: null, seconds: null };
+      if (store.mode === "slow" || store.polls++ < 1) return { id: "j1", status: "generating", ask, progress: { stage: "sampling", unit: "steps", completed: 0, total: 1, elapsed_ms: 3000 }, files: [], error: null, seconds: null };
+      return { id: "j1", status: "completed", ask, progress: null, files: ["C:\\pics\\fox-42.png"], error: null, seconds: 21 };
+    },
+    cancel: async () => { store.calls.push("image cancel"); store.mode = "ok"; store.polls = -99; },
+    url: async (f: string) => `blob:${f}`,
+  };
+  const voice = {
+    info: async () => ({ on: store.voiceOn, models: store.voiceModel ? [{ file: "ggml-base.en.bin", size: 148e6 }] : [], model: store.voiceModel ? "ggml-base.en.bin" : null, devices: ["Mic A"], max_secs: 120, engine: true }),
+    start: async () => { if (store.micBlocked) throw "Windows blocks the microphone. Turn it on in Settings > Privacy & security > Microphone > Let desktop apps access your microphone."; store.calls.push("voice start"); },
+    stop: async () => { store.calls.push("voice stop"); return "the meeting moves to Friday"; },
+    cancel: async () => { store.calls.push("voice cancel"); },
+  };
+  const savePicture = async (f: string) => { store.calls.push(`save picture ${f}`); return `C:\\x\\${f}`; };
+  const attachFile = async (f: File, ocr = false) => ocr ? store.ocr(f) : (f.type.startsWith("image/") ? { name: f.name, kind: "image", content: `![${f.name}](<C:\\Hey\\attached\\${f.name}>)` } : { name: f.name, kind: "text", content: "File " + f.name + ":\n```\n" + (await f.text()) + "\n```" });
+  return { ApiError, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
+});
+
+import App from "./App";
+import { byFit, fit, guessTags } from "./components/ModelsPage";
+import { pickOffers } from "./components/Onboarding";
+import { CATALOG } from "./lib/catalog";
+
+beforeEach(() => {
+  Object.assign(store, { chats: [], msgs: [], nextId: 1, bodies: [], mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, long: false, halt: () => {}, gate: null, ahead: [], builds: { llama: { now: "b13526", before: null, custom: null, newest: null, newer: false }, sd: { now: "master-1282-96eeca1", before: null, custom: null, newest: null, newer: false }, job: null } });
+  vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  localStorage.clear();
+});
+afterEach(cleanup);
+
+async function sendText(text: string) {
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Model" }).textContent).toContain("Test MoE"));
+  fireEvent.change(box, { target: { value: text } });
+  fireEvent.keyDown(box, { key: "Enter" });
+}
+
+describe("engine updates, moved folder and clean-up", () => {
+  const settings = async (page: string) => {
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: page }));
+  };
+  it("checks, updates with a test, shows a failed test, and goes back", async () => {
+    render(<App />);
+    await settings("Engine");
+    expect((await screen.findAllByText("b13526")).length).toBe(1);
+    expect(store.calls).not.toContain("engine check"); // never asks GitHub by itself
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Update to b20000 (28 MB)" }));
+    expect(await screen.findByText(/^Testing b20000 with your smallest model/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Check for updates" }) as HTMLButtonElement).disabled).toBe(true);
+    store.builds = { ...store.builds, job: { ...store.builds.job!, state: "failed", error: "It did not start." } };
+    expect(await screen.findByText(/b20000 was not installed, the old build stays. It did not start./, {}, { timeout: 3000 })).toBeTruthy();
+    cleanup();
+    store.builds = { ...store.builds, job: null, llama: { now: "b20000", before: "b13526", custom: null, newest: null, newer: false } };
+    render(<App />);
+    await settings("Engine");
+    fireEvent.click(await screen.findByRole("button", { name: "Go back to b13526" }));
+    expect(await screen.findByRole("button", { name: "Go back to b20000" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Update to b20000/ })).toBeNull(); // one button per version
+  });
+
+  it("a moved Hey folder shows one Fix button", async () => {
+    store.prefs = { system: { stale: ["path", "login"] } };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Fix it" }));
+    await waitFor(() => expect(store.calls).toContain("system fix"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Fix it" })).toBeNull());
+  });
+
+  it("clean-up asks, and deletes chats only with the tick", async () => {
+    render(<App />);
+    await settings("About");
+    const open = async () => fireEvent.click(await screen.findByRole("button", { name: "Clean up…" }));
+    await open();
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(store.calls.some((c) => c.startsWith("cleanup"))).toBe(false);
+    await open();
+    fireEvent.click(await screen.findByRole("button", { name: "Clean up and quit" }));
+    await waitFor(() => expect(store.calls).toContain("cleanup false"));
+    await open();
+    fireEvent.click(await screen.findByRole("checkbox", { name: /delete my chats/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Clean up and quit" }));
+    await waitFor(() => expect(store.calls).toContain("cleanup true"));
+  });
+});
+
+describe("voice input", () => {
+  const box = () => screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  it("records, shows time and level, and Enter puts the text at the cursor without sending", async () => {
+    render(<App />);
+    await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box(), { target: { value: "Write to my team:" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Speak your message" }));
+    await waitFor(() => expect(store.calls).toContain("voice start"));
+    await act(async () => store.events["hey://voice-level"]({ level: 0.5, secs: 7.2 }));
+    expect(screen.getByTestId("mic-time").textContent).toBe("0:07");
+    expect((screen.getByLabelText("Microphone level").firstChild as HTMLElement).style.width).toBe("50%");
+    fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(box().value).toBe("Write to my team: the meeting moves to Friday"));
+    expect(store.bodies).toHaveLength(0);
+    expect(store.msgs).toHaveLength(0);
+  });
+
+  it("Esc cancels with no text; Ctrl+Shift+Space does nothing; a blocked mic shows the clear message", async () => {
+    render(<App />);
+    const micBtn = await screen.findByRole("button", { name: "Speak your message" });
+    fireEvent.keyDown(box(), { key: " ", code: "Space", ctrlKey: true, shiftKey: true });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(store.calls).not.toContain("voice start");
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(store.calls).toContain("voice start"));
+    await screen.findByRole("button", { name: "Stop recording (Enter)" });
+    fireEvent.keyDown(box(), { key: "Escape" });
+    await waitFor(() => expect(store.calls).toContain("voice cancel"));
+    expect(box().value).toBe("");
+    expect(store.calls).not.toContain("voice stop");
+    store.micBlocked = true;
+    fireEvent.click(screen.getByRole("button", { name: "Speak your message" }));
+    expect(await screen.findByText(/^Windows blocks the microphone/)).toBeTruthy();
+  });
+
+  it("with no voice model the mic opens Settings > Voice, which downloads one and saves the voice settings", async () => {
+    store.voiceModel = false;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Download a voice model to speak your message" }));
+    const dl = await screen.findAllByRole("button", { name: "Download" });
+    fireEvent.click(dl[0]);
+    await waitFor(() => expect(store.calls).toContain("download ggerganov/whisper.cpp ggml-base.en.bin - voice"));
+    fireEvent.change(screen.getByRole("combobox", { name: "Microphone" }), { target: { value: "Mic A" } });
+    const f = screen.getByRole("textbox", { name: "Longest recording" });
+    fireEvent.change(f, { target: { value: "30" } });
+    fireEvent.blur(f);
+    fireEvent.click(screen.getByRole("switch", { name: "Voice input" }));
+    await waitFor(() => expect(store.calls.filter((c) => c.startsWith("set "))).toEqual(["set voice_device=Mic A", "set voice_max_secs=30", "set voice=false"]));
+  });
+
+  it("voice off hides the mic button", async () => {
+    store.voiceOn = false;
+    render(<App />);
+    await screen.findByRole("textbox", { name: "Message" });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("button", { name: /Speak your message|voice model/ })).toBeNull();
+  });
+});
+
+describe("pictures", () => {
+  it("a tools model calls generate_image: a progress card, then the picture is shown, stored and hidden from the model", async () => {
+    Object.assign(store, { toolModel: true, pics: true, toolPlan: ["generate_image"] });
+    render(<App />);
+    await sendText("make me a picture of a fox");
+    expect((await screen.findByTestId("picture-progress")).textContent).toBe("Drawing · step 0 of 1 · 3 s");
+    expect(await screen.findByText("Answer number 2", {}, { timeout: 3000 })).toBeTruthy();
+    const first = store.bodies[0] as { tools: { function: { name: string } }[]; messages: { content: string }[] };
+    expect(first.tools.map((t) => t.function.name)).toEqual(["web_search", "generate_image"]);
+    expect(first.messages[0].content).toContain("generate_image tool");
+    expect(store.calls).toContain("image a red fox n=1");
+    const saved = store.msgs.find((m) => m.role === "assistant")!;
+    expect(saved.content).toBe("![a red fox](hey-image:fox-42.png)\n\nAnswer number 2");
+    expect(saved.stats).toMatchObject({ images: [{ prompt: "x", seed: 42, size: "512x512", seconds: 21 }] });
+    expect(((await screen.findByRole("img", { name: "a red fox" })) as HTMLImageElement).src).toBe("blob:fox-42.png");
+    // The next question sends the picture as text, not as a link to copy.
+    await sendText("thanks");
+    await waitFor(() => expect(store.bodies.length).toBe(3));
+    // The tool call and its result go along, so the model sees that a tool made it.
+    const third = store.bodies[2] as { messages: { role: string; content: string; tool_calls?: unknown[] }[] };
+    expect(third.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "user", "assistant", "tool", "assistant", "user"]);
+    expect(third.messages[4].tool_calls).toHaveLength(1);
+    expect(third.messages[6].content).toBe("[picture made by Hey: a red fox]\n\nAnswer number 2");
+  });
+
+  it("Stop ends a command that runs, and the message box is on again without an error", async () => {
+    Object.assign(store, { toolsOn: true, toolModel: true, toolPlan: ["run_shell"], long: true });
+    render(<App />);
+    await sendText("run it");
+    const run = await screen.findByRole("button", { name: "Run" });
+    expect(screen.queryByText("Running run_shell…")).toBeNull(); // Hey waits for the user
+    fireEvent.click(run);
+    expect((await screen.findByText("Running run_shell…")).closest("[role=status]")!.querySelector(".animate-spin")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Stop (Esc)" }));
+    await waitFor(() => expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).disabled).toBe(false));
+    expect(store.calls.some((c) => /^tool stop [1-9]/.test(c))).toBe(true);
+    expect(store.bodies).toHaveLength(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("Stop before the picture job has started still cancels it", async () => {
+    let started = () => {};
+    Object.assign(store, { pics: true, mode: "slow", gate: new Promise<void>((r) => { started = r; }) });
+    render(<App />);
+    await sendText("/image a fox");
+    fireEvent.click(await screen.findByRole("button", { name: "Stop (Esc)" }));
+    expect(store.calls).not.toContain("image cancel");
+    started();
+    await waitFor(() => expect(store.calls).toContain("image cancel"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop (Esc)" })).toBeNull());
+  });
+
+  it("/image makes a picture without the chat model; Cancel stops it; Save as and variations work", async () => {
+    Object.assign(store, { pics: true, mode: "slow" });
+    render(<App />);
+    await sendText("/image a lighthouse at night");
+    const card = await screen.findByRole("status", { name: "Making a picture" });
+    fireEvent.click(within(card).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(store.calls).toContain("image cancel"));
+    await waitFor(() => expect(screen.queryByRole("status", { name: "Making a picture" })).toBeNull());
+    expect(store.msgs.filter((m) => m.role === "assistant")).toHaveLength(0);
+    await sendText("/image a lighthouse at night");
+    expect(await screen.findByRole("img", { name: "a lighthouse at night" }, { timeout: 3000 })).toBeTruthy();
+    expect(store.bodies).toHaveLength(0);
+    expect(store.chats[0].title).toBe("a lighthouse at night");
+    fireEvent.click(screen.getByRole("button", { name: "Save as" }));
+    await waitFor(() => expect(store.calls).toContain("save picture fox-42.png"));
+    fireEvent.click(screen.getByRole("button", { name: "Make variations (2 new pictures)" }));
+    await waitFor(() => expect(store.calls).toContain("image a lighthouse at night n=2"));
+    await waitFor(() => expect(store.msgs.filter((m) => m.role === "assistant")).toHaveLength(2));
+    // Regenerate on a /image answer makes a new picture, not a chat answer.
+    await waitFor(() => expect(screen.getAllByRole("img", { name: "a lighthouse at night" })).toHaveLength(2)); // same fake file twice
+    expect(screen.getByTestId("picture-from").textContent).toBe(" Variations of: a lighthouse at night");
+    expect(store.msgs.at(-1)!.stats).toMatchObject({ picture_from: "Variations of: a lighthouse at night" });
+    await waitFor(() => expect(screen.queryByRole("status", { name: "Making a picture" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Regenerate" }));
+    await waitFor(() => expect(store.msgs.filter((m) => m.role === "assistant")).toHaveLength(3), { timeout: 3000 });
+    expect(store.msgs.at(-1)!.stats).toMatchObject({ picture_from: "Again: a lighthouse at night" });
+    expect(store.bodies).toHaveLength(0);
+    // Markdown export links the file in the pictures folder.
+    const trigger = screen.getByRole("button", { name: "Chat actions" });
+    await act(async () => { fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" }); });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Export as Markdown/ }));
+    await waitFor(() => expect(store.saved?.text).toContain("![a lighthouse at night](<file:///C:/pics/fox-42.png>)"));
+  });
+
+  it("a tool the request did not offer never runs", async () => {
+    Object.assign(store, { toolModel: true, pics: true, webOn: false, toolPlan: ["list_dir"] });
+    render(<App />);
+    await sendText("list my files");
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    expect(store.calls.some((c) => c.startsWith("tool "))).toBe(false);
+    const second = store.bodies[1] as { messages: { role: string; content: string }[] };
+    expect(second.messages.at(-1)).toMatchObject({ role: "tool", content: "The tool list_dir is not available in this chat." });
+  });
+
+  it("a model without tools: a draw request becomes the prompt; no image model: Create image is off", async () => {
+    Object.assign(store, { pics: true });
+    render(<App />);
+    await sendText("Draw a cat on a sofa");
+    expect(await screen.findByText(/This model cannot use tools/, {}, { timeout: 3000 })).toBeTruthy();
+    expect(store.calls).toContain("image Draw a cat on a sofa n=1");
+    expect(store.bodies).toHaveLength(0);
+    cleanup();
+    Object.assign(store, { pics: false });
+    render(<App />);
+    const btn = await screen.findByRole("button", { name: /^Create image: get an image model/ });
+    expect(btn.hasAttribute("disabled")).toBe(true);
+  });
+});
+
+describe("tray events", () => {
+  it("Settings opens the Settings page; New chat goes back to the chat", async () => {
+    render(<App />);
+    await screen.findByText("What can I help with?");
+    act(() => store.events["hey://settings"](undefined));
+    expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => store.events["hey://new-chat"](undefined));
+    expect(await screen.findByText("What can I help with?")).toBeTruthy();
+  });
+});
+
+describe("desktop tools", () => {
+  it("the Tools switch is saved, tools run in a loop, and the steps are shown and stored", async () => {
+    Object.assign(store, { toolModel: true, toolPlan: ["list_dir"] });
+    render(<App />);
+    const sw = await screen.findByRole("button", { name: "Tools off" });
+    await waitFor(() => expect(sw.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(sw);
+    expect(store.calls).toContain("tools true");
+    expect(screen.getByRole("button", { name: /^Tools on/ }).getAttribute("aria-pressed")).toBe("true");
+    await sendText("list my files");
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    expect(store.calls).toContain('tool list_dir {"path": "."}');
+    const [first, second] = store.bodies as { tools?: unknown; messages: { role: string; content: string; tool_calls?: { id: string }[]; tool_call_id?: string }[] }[];
+    expect(first.tools).toBeTruthy();
+    expect(first.messages[0].content).toMatch(/^You are Hey[^\n]*\n\nTOOL NOTE$/);
+    expect(first.messages[0].content).not.toContain("no internet");
+    expect(second.messages.slice(-2)).toMatchObject([{ role: "assistant", tool_calls: [{ id: "c0" }] }, { role: "tool", tool_call_id: "c0", content: "a.txt" }]);
+    expect(screen.getByRole("list", { name: "Tool steps" }).textContent).toBe("· list_dir .");
+    expect(store.msgs.find((m) => m.role === "assistant")!.stats).toMatchObject({ tool_steps: 1, tools: ["list_dir ."] });
+  });
+
+  it("a shell command shows a Run card; Run runs it, Stop answers no", async () => {
+    Object.assign(store, { toolModel: true, toolsOn: true, toolPlan: ["run_shell"] });
+    render(<App />);
+    await sendText("run dir");
+    const card = await screen.findByRole("alertdialog", { name: "Tool question" });
+    expect(card.textContent).toContain("PowerShell command:");
+    fireEvent.click(within(card).getByRole("button", { name: "Run" }));
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    expect(store.calls).toContain("answer 7 yes");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    // A second question, stopped: the card goes, the tool gets "no", nothing more is sent.
+    await sendText("run dir again");
+    await screen.findByRole("alertdialog", { name: "Tool question" });
+    fireEvent.click(screen.getByRole("button", { name: "Stop (Esc)" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(store.calls.filter((c) => c === "answer 7 no")).toHaveLength(1);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop (Esc)" })).toBeNull());
+    expect(store.bodies).toHaveLength(3);
+  });
+
+  it("web search works with the wrench off; the globe button turns it off", async () => {
+    Object.assign(store, { toolModel: true, toolPlan: ["web_search"] });
+    render(<App />);
+    await sendText("news today");
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    const first = store.bodies[0] as { tools: { function: { name: string } }[]; messages: { content: string }[] };
+    expect(first.tools.map((t) => t.function.name)).toEqual(["web_search"]);
+    expect(first.messages[0].content).toMatch(/^You are Hey.*\n\nWEB NOTE$/);
+    expect(store.calls).toContain('tool web_search {"path": "."} web-only');
+    fireEvent.click(screen.getByRole("button", { name: /^Web search on/ }));
+    expect(store.calls).toContain("web false");
+    await sendText("hi");
+    await screen.findByText("Answer number 3");
+    expect(store.bodies[2].tools).toBeUndefined();
+  });
+
+  it("without the switch, or with a model without tools, no tools are sent", async () => {
+    Object.assign(store, { toolModel: false, visionModel: false, toolsOn: true, toolPlan: ["list_dir"] });
+    render(<App />);
+    expect((await screen.findByRole("button", { name: "This model cannot use tools" })).hasAttribute("disabled")).toBe(true);
+    await sendText("hi");
+    await screen.findByText("Answer number 1");
+    expect(store.bodies[0].tools).toBeUndefined();
+  });
+});
+
+describe("attachments", () => {
+  const pick = (files: File[]) => fireEvent.change(screen.getByTestId("file-input"), { target: { files } });
+
+  it("a file goes into the question as text and shows as a chip", async () => {
+    render(<App />);
+    await sendText("");
+    pick([new File(["a,b\n1,2"], "data.csv")]);
+    await screen.findByRole("button", { name: "Remove data.csv" });
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "sum up" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await screen.findByText("Answer number 1");
+    const sent = (store.bodies[0] as { messages: { content: string }[] }).messages.at(-1)!.content;
+    expect(sent).toBe("File data.csv:\n```\na,b\n1,2\n```\n\nsum up");
+    const bubble = screen.getByTestId("msg-user");
+    expect(within(bubble).getByRole("list", { name: "Attached files" }).textContent).toBe("data.csv");
+    expect(bubble.textContent).not.toContain("a,b");
+    expect(screen.queryByRole("button", { name: "Remove data.csv" })).toBeNull();
+  });
+
+  it("a model that cannot see gets the text in the image; Send waits for it; the text can be opened", async () => {
+    let done!: () => void;
+    const wait = new Promise<void>((r) => { done = r; });
+    store.ocr = async (f: File) => { await wait; return { name: f.name, kind: "text", ocr: "Total\t26.55", content: `File ${f.name} (text read from this image):\n\`\`\`\nTotal\t26.55\n\`\`\`` }; };
+    render(<App />);
+    await sendText("");
+    expect(screen.getByRole("button", { name: /^Attach images: this model gets the text/ })).toHaveProperty("disabled", false);
+    pick([new File(["x"], "bill.jpg", { type: "image/jpeg" })]);
+    await screen.findByText("Reading the file…");
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "What is the total?" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(store.bodies).toHaveLength(0);
+    done();
+    fireEvent.click(await screen.findByRole("button", { name: "Text read from the image" }));
+    expect((await screen.findByRole("dialog", { name: "bill.jpg" })).textContent).toContain("Total\t26.55");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
+    await screen.findByText("Answer number 1");
+    const sent = (store.bodies[0] as { messages: { content: string }[] }).messages.at(-1)!.content;
+    expect(sent).toBe("File bill.jpg (text read from this image):\n```\nTotal\t26.55\n```\n\nWhat is the total?");
+    expect(within(screen.getByTestId("msg-user")).getByRole("list", { name: "Attached files" }).textContent).toBe("bill.jpg (text read from this image)");
+  });
+
+  it("an image with no text gives a message and no attachment", async () => {
+    store.ocr = async () => { throw "cat.png: No text found. To ask about the picture itself, pick a vision model on the Models page."; };
+    render(<App />);
+    await sendText("");
+    pick([new File(["x"], "cat.png", { type: "image/png" })]);
+    await screen.findByText(/No text found/);
+    expect(screen.queryByRole("list", { name: "Attachments" })).toBeNull();
+    expect(screen.queryByText("Reading the file…")).toBeNull();
+  });
+
+  it("a vision model gets the photo link and the question", async () => {
+    store.visionModel = true;
+    render(<App />);
+    expect((await screen.findByRole("button", { name: "Attach images" })).hasAttribute("disabled")).toBe(false);
+    pick([new File(["x"], "cat.png", { type: "image/png" })]);
+    await screen.findByRole("button", { name: "Remove cat.png" });
+    await sendText("what is this?");
+    await screen.findByText("Answer number 1");
+    const sent = (store.bodies[0] as { messages: { content: string }[] }).messages.at(-1)!.content;
+    expect(sent).toBe("![cat.png](<C:\\Hey\\attached\\cat.png>)\n\nwhat is this?");
+  });
+
+  it("warns before sending an attachment that does not fit the context", async () => {
+    render(<App />);
+    await sendText("");
+    pick([new File(["x".repeat(40000)], "big.txt")]);
+    await screen.findByRole("button", { name: "Remove big.txt" });
+    fireEvent.click(screen.getByRole("button", { name: "Send (Enter)" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/about 10\.0k tokens, but only 8\.2k of 8\.2k are free/);
+    expect(store.bodies).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
+    await screen.findByText("Answer number 1");
+    expect(store.bodies).toHaveLength(1);
+  });
+});
+
+describe("settings pages (PLAN 8.4)", () => {
+  const open = async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    await screen.findByRole("navigation", { name: "Settings pages" });
+  };
+  const page = (name: string) => fireEvent.click(within(screen.getByRole("navigation", { name: "Settings pages" })).getByRole("button", { name }));
+
+  it("switches save and undo; the system switches go to the registry calls", async () => {
+    await open();
+    const sw = (name: string) => screen.getByRole("switch", { name });
+    fireEvent.click(sw("Ask before deleting a chat or message"));
+    await waitFor(() => expect(sw("Ask before deleting a chat or message").getAttribute("aria-checked")).toBe("false"));
+    fireEvent.click(sw("Ask before deleting a chat or message"));
+    await waitFor(() => expect(sw("Ask before deleting a chat or message").getAttribute("aria-checked")).toBe("true"));
+    fireEvent.click(sw("Start Hey at login"));
+    await waitFor(() => expect(sw("Start Hey at login").getAttribute("aria-checked")).toBe("true"));
+    page("CLI");
+    fireEvent.click(sw("Add hey to PATH"));
+    await waitFor(() => expect(sw("Add hey to PATH").getAttribute("aria-checked")).toBe("true"));
+    fireEvent.click(sw("Add hey to PATH"));
+    await waitFor(() => expect(sw("Add hey to PATH").getAttribute("aria-checked")).toBe("false"));
+    page("Background");
+    fireEvent.click(sw("Keep the API on"));
+    await waitFor(() => expect(sw("Keep the API on").getAttribute("aria-checked")).toBe("true"));
+    expect(store.calls).toEqual(["set confirm_delete=false", "set confirm_delete=true", "system login=true", "system path=true", "system path=false", "system background=true"]);
+  });
+
+  it("a bad value shows the error; a port change offers an engine restart; LAN makes a key first", async () => {
+    await open();
+    page("API");
+    const port = screen.getByRole("textbox", { name: "API port" });
+    fireEvent.change(port, { target: { value: "1" } });
+    fireEvent.keyDown(port, { key: "Enter" });
+    expect((await screen.findByRole("alert")).textContent).toContain("1024 to 65535");
+    fireEvent.change(port, { target: { value: "4800" } });
+    fireEvent.keyDown(port, { key: "Enter" });
+    expect((await screen.findByRole("status")).textContent).toContain("api_port after a restart");
+    fireEvent.click(screen.getByRole("button", { name: "Restart engine" }));
+    await waitFor(() => expect(store.calls).toContain("restart"));
+    fireEvent.click(screen.getByRole("switch", { name: "Other PCs on the network" }));
+    await waitFor(() => expect(store.calls.slice(-2)).toEqual(["new key", "set lan_access=true"]));
+    expect(await screen.findByRole("button", { name: "Copy API key" })).toBeTruthy();
+    expect(screen.getAllByText(/Authorization: Bearer hey-abc123/).length).toBeGreaterThan(0);
+  });
+
+  it("the HF token goes to the token call, never to a setting; sampler values and the models folder save", async () => {
+    await open();
+    page("Downloads");
+    const tok = screen.getByLabelText("Hugging Face token");
+    fireEvent.change(tok, { target: { value: "hf_x" } });
+    fireEvent.keyDown(tok, { key: "Enter" });
+    await screen.findByText(/^Saved in Windows Credential Manager/);
+    expect(store.calls).toEqual(["hf hf_x"]);
+    page("Models");
+    const temp = screen.getByRole("textbox", { name: "temperature" });
+    fireEvent.change(temp, { target: { value: "0.6" } });
+    fireEvent.blur(temp);
+    fireEvent.click(screen.getByRole("button", { name: "Change…" }));
+    await waitFor(() => expect(store.calls).toEqual(["hf hf_x", "set param.temperature=0.6", "set models_dir=D:\\LLMTest\\models"]));
+  });
+
+  it("the Images page saves the picture size, steps, seed and negative prompt", async () => {
+    store.pics = true;
+    await open();
+    page("Images");
+    fireEvent.change(screen.getByRole("combobox", { name: "Picture size" }), { target: { value: "768x512" } });
+    const edit = (name: string, v: string) => { const f = screen.getByRole("textbox", { name }); fireEvent.change(f, { target: { value: v } }); fireEvent.blur(f); };
+    await screen.findByDisplayValue("random");
+    edit("Picture steps", "4");
+    edit("Picture seed", "42");
+    edit("Negative prompt", "blurry");
+    await waitFor(() => expect(store.calls).toEqual(["set image_size=768x512", "set image_steps=4", "set image_seed=42", "set image_negative=blurry"]));
+    expect(screen.getByRole("option", { name: "sd_turbo.gguf" })).toBeTruthy();
+  });
+
+  it("reads ahead the open chat and a long text, with the same request as the real one; not without focus", async () => {
+    store.prefs = { read_ahead: true };
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    render(<App />);
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    await new Promise((r) => setTimeout(r, 900));
+    expect(store.ahead).toHaveLength(0);
+    focus.mockReturnValue(true);
+    fireEvent.focus(window);
+    await waitFor(() => expect(store.ahead).toHaveLength(1), { timeout: 2000 });
+    fireEvent.change(box, { target: { value: "short" } });
+    const long = "a long pasted text ".repeat(20).trim();
+    fireEvent.change(box, { target: { value: long } });
+    await waitFor(() => expect(store.ahead).toHaveLength(2), { timeout: 2000 });
+    await sendText(long);
+    await screen.findByText("Answer number 1");
+    expect(store.ahead[1]).toEqual(store.bodies[0]);
+    // After the answer: the chat so far, with an empty next message.
+    await waitFor(() => expect(store.ahead).toHaveLength(3), { timeout: 2000 });
+    expect((store.ahead[2].messages as { role: string; content: string }[]).slice(3).map((m) => [m.role, m.content === ""])).toEqual([["user", false], ["assistant", false], ["user", true]]);
+    focus.mockRestore();
+  });
+
+  it("Start minimized to the tray: a switch, off by default", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const sw = await screen.findByRole("switch", { name: "Start minimized to the tray" });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(sw);
+    await waitFor(() => expect(sw.getAttribute("aria-checked")).toBe("true"));
+    expect(store.calls).toEqual(["set start_in_tray=true"]);
+  });
+
+  it("Keep the model loaded: one switch; the minutes show only while it is off", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const sw = await screen.findByRole("switch", { name: "Keep the model loaded while Hey runs" });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("textbox", { name: "Unload after minutes" })).toBeTruthy();
+    fireEvent.click(sw);
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Unload after minutes" })).toBeNull());
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(sw);
+    await waitFor(() => expect(store.calls).toEqual(["set idle_unload_minutes=never", "set idle_unload_minutes=5"]));
+  });
+
+  it("with Ask before deleting off a chat goes at once", async () => {
+    store.prefs = { confirm_delete: false };
+    render(<App />);
+    await sendText("hello");
+    await screen.findByText("Answer number 1");
+    fireEvent.pointerDown(screen.getByRole("button", { name: /^Actions for / }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    await waitFor(() => expect(store.chats).toHaveLength(0));
+    expect(screen.queryByText("Delete this chat?")).toBeNull();
+  });
+});
+
+describe("first-run setup (PLAN 8.5)", () => {
+  it("shows on a fresh install, picks the models folder, sets the switches, sends a test, and never shows again", async () => {
+    store.prefs = { onboarded: false };
+    const { unmount } = render(<App />);
+    const dlg = await screen.findByRole("dialog", { name: "Set up Hey" });
+    expect((await within(dlg).findByText(/Intel Core i5-8250U/)).textContent).toContain("8 threads");
+    expect(within(dlg).getByText(/Memory: 34.0 GB/)).toBeTruthy();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
+    fireEvent.click(within(dlg).getByRole("button", { name: /Pick another folder/ }));
+    await waitFor(() => expect(store.calls).toEqual(["set models_dir=D:\\LLMTest\\models", "restart"]));
+    expect(await within(dlg).findByText(/Found 2 models: Test MoE, Other MoE/)).toBeTruthy();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
+    expect(within(dlg).getByText(/Hey will use Test MoE/)).toBeTruthy();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
+    fireEvent.click(within(dlg).getByRole("checkbox", { name: /Use hey in any terminal/ }));
+    await waitFor(() => expect(store.calls).toContain("system path=true"));
+    fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send a test message" }));
+    expect(await within(dlg).findByText(/Answer number 1/)).toBeTruthy();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Finish" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Set up Hey" })).toBeNull());
+    expect(store.calls).toContain("set onboarded=true");
+    unmount();
+    render(<App />);
+    await screen.findByRole("textbox", { name: "Message" });
+    expect(screen.queryByRole("dialog", { name: "Set up Hey" })).toBeNull();
+  });
+
+  it("offers the best tested model for the PC, and Ling Tiny if it can run", () => {
+    // Real file sizes, in catalog order.
+    const all = Object.entries({ granite: 4.23e9, qwen: 18.56e9, nemotron: 17.97e9, "Ling Tiny 8B": 4.39e9 }).map(([name, size]) => ({ name, repo: "r", file: name, size }));
+    const offers = (gib: number, disk: number | null = null) => pickOffers(all, gib * 2 ** 30, disk);
+    const names = (gib: number, disk: number | null = null) => offers(gib, disk).map((o) => o.name);
+    expect(CATALOG.filter((c) => c.tags.includes("Tested")).map((c) => c.name)).toEqual(["Granite Tiny 7B", "Qwen3 30B", "Nemotron 30B", "Ling Tiny 8B"]);
+    expect(names(32)).toEqual(["qwen", "Ling Tiny 8B"]);
+    expect(names(16)).toEqual(["Ling Tiny 8B"]);
+    expect(names(8)).toEqual(["Ling Tiny 8B"]);
+    expect(offers(8)[0].why).toContain("close other apps");
+    expect(names(4)).toEqual([]);
+    expect(names(32, 10e9)).toEqual(["Ling Tiny 8B"]); // no disk space for the big one
+  });
+
+  it("someone who already has chats never sees it", async () => {
+    store.prefs = { onboarded: false };
+    store.chats.push({ id: 99, title: "Old", model: "moe", system_prompt: null, params: {}, thinking: null, pinned: false, created_at: 1, updated_at: 1 } as Chat);
+    render(<App />);
+    await waitFor(() => expect(store.calls).toContain("set onboarded=true"));
+    expect(screen.queryByRole("dialog", { name: "Set up Hey" })).toBeNull();
+  });
+});
+
+describe("desktop chat", () => {
+  it("sends, streams, shows stats, names the chat and stores it", async () => {
+    render(<App />);
+    await sendText("how does rain form");
+    expect(await screen.findByText("Answer number 1")).toBeTruthy();
+    expect((await screen.findByTestId("stats")).textContent).toBe("Wrote 2 tokens (15.0/s) · read 10 (50.0/s) · 0.3 s in total");
+    expect((await screen.findByTestId("ram")).textContent).toBe("Model uses 4.9 GB RAM · 8.0 GB free");
+    expect(screen.getByTestId("ctx").textContent).toBe("42 / 8.2k");
+    expect(store.chats[0].title).toBe("how does rain form");
+    expect(store.msgs.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(store.bodies[0]).toMatchObject({ model: "moe", chat_template_kwargs: { enable_thinking: false } });
+  });
+
+  it("stop keeps the partial answer and marks it stopped", async () => {
+    store.mode = "slow";
+    render(<App />);
+    await sendText("long one");
+    await screen.findByText(/^Answer/);
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop (Esc)" })).toBeNull());
+    const a = store.msgs.find((m) => m.role === "assistant")!;
+    expect(a.content).toBe("Answer ");
+    expect(a.stats?.finish).toBe("stopped");
+    expect(screen.getByText(/stopped/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Continue the answer" })).toBeTruthy();
+  });
+
+  it("the message box is off during an answer; Stop turns it on again with the cursor in it", async () => {
+    store.mode = "slow";
+    render(<App />);
+    await sendText("long one");
+    await screen.findByText(/^Answer/);
+    const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    expect(box.disabled).toBe(true);
+    box.blur(); // a real browser does this by itself
+    fireEvent.click(screen.getByRole("button", { name: "Stop (Esc)" }));
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(document.activeElement).toBe(box);
+  });
+
+  it("after an answer and after an error the message box is on again", async () => {
+    render(<App />);
+    const box = await screen.findByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    await sendText("q");
+    await screen.findByText("Answer number 1");
+    await waitFor(() => expect(box.disabled).toBe(false));
+    store.mode = "ram";
+    await sendText("q2");
+    await screen.findByRole("alert");
+    expect(box.disabled).toBe(false);
+  });
+
+  it("the view follows new text, stays where the user scrolled up to, and a new message goes down again", async () => {
+    render(<App />);
+    await sendText("one");
+    await screen.findByText("Answer number 1");
+    const el = screen.getByTestId("scroller");
+    let height = 1000;
+    Object.defineProperties(el, { scrollHeight: { get: () => height }, clientHeight: { get: () => 400 } });
+    const move = (top: number) => { el.scrollTop = top; fireEvent.scroll(el); };
+    const down = () => screen.queryByRole("button", { name: "Go to the newest text" });
+    move(600);
+    expect(down()).toBeNull();
+    move(570); // a small move up is enough
+    height = 1500;
+    fireEvent.scroll(el); // growth alone does not turn it on
+    expect(down()).toBeTruthy();
+    fireEvent.click(down()!);
+    await waitFor(() => expect(el.scrollTop).toBe(1500));
+    expect(down()).toBeNull();
+    fireEvent.scroll(el);
+    const up = () => screen.queryByRole("button", { name: "Go to the start of the chat" });
+    expect(up()).toBeNull(); // at the bottom: no arrows
+    move(500);
+    expect(down() && up()).toBeTruthy();
+    fireEvent.click(up()!);
+    expect(el.scrollTop).toBe(0);
+    fireEvent.scroll(el);
+    expect(up()).toBeNull(); // at the start: only down
+    expect(down()).toBeTruthy();
+    await sendText("two");
+    await waitFor(() => expect(el.scrollTop).toBe(1500));
+    expect(down()).toBeNull();
+  });
+
+  it("regenerate keeps both versions and switches between them", async () => {
+    render(<App />);
+    await sendText("q");
+    await screen.findByText("Answer number 1");
+    fireEvent.click(screen.getByRole("button", { name: "Regenerate" }));
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    expect(screen.getByLabelText("Answer version").textContent).toBe("2/2");
+    fireEvent.click(screen.getByRole("button", { name: "Previous version" }));
+    expect(await screen.findByText("Answer number 1")).toBeTruthy();
+    expect(store.msgs.find((m) => m.role === "assistant")!.active).toBe(0);
+  });
+
+  it("keeps the text when the engine stops halfway; Retry makes a new version, not a second answer", async () => {
+    render(<App />);
+    store.mode = "crash";
+    await sendText("tell me");
+    expect((await screen.findByRole("alert")).textContent).toContain("not reachable");
+    expect(screen.getByTestId("msg-assistant").textContent).toContain("not complete");
+    expect(store.msgs.map((m) => [m.role, m.content])).toEqual([["user", "tell me"], ["assistant", "Answer "]]);
+    store.mode = "ok";
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    await waitFor(() => expect(store.msgs).toHaveLength(2));
+    expect(store.msgs[1].versions.map((v) => v.content)).toEqual(["Answer ", "Answer number 2"]);
+    expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).disabled).toBe(false);
+    // Continue that breaks: the longer text is kept, and Retry goes on with it.
+    store.msgs[1] = { ...store.msgs[1], stats: { finish: "length" } };
+    fireEvent.focus(window);
+    fireEvent.click(await screen.findByRole("button", { name: "Continue the answer" }));
+    store.mode = "crash";
+    await screen.findByRole("alert").catch(() => {});
+    expect(store.msgs).toHaveLength(2);
+  });
+
+  it("selected text of another app: a new chat with quick actions, or the user's own question", async () => {
+    render(<App />);
+    await sendText("old chat");
+    await screen.findByText("Answer number 1");
+    act(() => store.events["hey://selection"]("Hola\r\nmundo "));
+    await screen.findByRole("button", { name: "Remove Selected text" });
+    expect(screen.queryByText("Answer number 1")).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "Language" }), { target: { value: "Urdu" } });
+    fireEvent.click(screen.getByRole("button", { name: "Translate to" }));
+    await screen.findByText("Answer number 2");
+    const sent = (store.bodies[1] as { messages: { content: string }[] }).messages.at(-1)!.content;
+    expect(sent).toBe("File Selected text:\n```\nHola\nmundo\n```\n\nTranslate this text to Urdu. Answer only with the translation.");
+    expect(localStorage.getItem("hey.translateTo")).toBe("Urdu");
+    expect(screen.queryByRole("button", { name: "Explain" })).toBeNull();
+    // Typing hides the buttons: the own question goes with the text.
+    act(() => store.events["hey://selection"]("Hola"));
+    await screen.findByRole("button", { name: "Explain" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "which language?" } });
+    expect(screen.queryByRole("button", { name: "Explain" })).toBeNull();
+    act(() => store.events["hey://selection"](""));
+    expect(await screen.findByText("No selected text was found.")).toBeTruthy();
+  });
+
+  it("edit and resend replaces the question and the answer", async () => {
+    render(<App />);
+    await sendText("first question");
+    await screen.findByText("Answer number 1");
+    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Edit message" }), { target: { value: "better question" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save and send" }));
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    expect(store.msgs.map((m) => m.content)).toEqual(["better question", "Answer number 2"]);
+    expect((store.bodies[1].messages as { content: string }[]).at(-1)!.content).toBe("better question");
+  });
+
+  it("RAM error shows a card with Load anyway, which resends with the override", async () => {
+    store.mode = "ram";
+    render(<App />);
+    await sendText("hi");
+    expect((await screen.findByRole("alert")).textContent).toContain("needs about 9.0 GB");
+    store.mode = "ok";
+    fireEvent.click(screen.getByRole("button", { name: "Load anyway" }));
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    expect(store.bodies[1].hey_load_anyway).toBe(true);
+  });
+
+  it("exports the chat as Markdown through the Save dialog", async () => {
+    render(<App />);
+    await sendText("export me");
+    await screen.findByText("Answer number 1");
+    const trigger = screen.getByRole("button", { name: "Chat actions" });
+    await act(async () => { fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" }); });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Export as Markdown/ }));
+    await waitFor(() => expect(store.saved).not.toBeNull());
+    expect(store.saved!.name).toBe("export me.md");
+    expect(store.saved!.text).toContain("## You\n\nexport me");
+    expect(store.saved!.text).toContain("## Assistant\n\nAnswer number 1");
+    expect(await screen.findByText("Saved C:\\x\\export me.md")).toBeTruthy();
+  });
+
+  it("shows a banner only when another app switched the model after this window used it", async () => {
+    store.loaded = ["other"];
+    render(<App />);
+    await screen.findByRole("textbox", { name: "Message" });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(screen.queryByText(/Another app switched/)).toBeNull(); // not used yet: no banner
+    store.loaded = ["moe"];
+    await sendText("hi");
+    await screen.findByText("Answer number 1");
+    store.loaded = ["other"];
+    expect(await screen.findByText(/Another app switched the model to Other MoE/, {}, { timeout: 7000 })).toBeTruthy();
+  }, 10000);
+});
+
+describe("quick window", () => {
+  it("has the less used buttons in one menu, and shows Tools as a button only while on", async () => {
+    store.label = "quick";
+    store.toolModel = true;
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Model" }).textContent).toContain("Test MoE"));
+    for (const name of [/^Tools/, /^Web search/, /^Create image/, /^Chat settings/, /^Attach images/]) expect(screen.queryByRole("button", { name })).toBeNull();
+    const think = screen.getByRole("combobox", { name: "Thinking" }) as HTMLSelectElement;
+    expect([...think.options].map((o) => o.value)).toEqual(["off", "low", "medium", "high"]);
+    expect(think.value).toBe("off");
+    fireEvent.change(think, { target: { value: "high" } });
+    await waitFor(() => expect(think.value).toBe("high"));
+    expect(screen.getByTestId("ctx").textContent).toBe("0 / 8.2k");
+    fireEvent.keyDown(screen.getByRole("button", { name: "More options" }), { key: "Enter" });
+    expect((await screen.findByRole("menuitemcheckbox", { name: "Web search" })).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /^Tools/ }));
+    await waitFor(() => expect(screen.getByRole("menuitemcheckbox", { name: /^Tools/ }).getAttribute("aria-checked")).toBe("true"));
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect((await screen.findByRole("button", { name: /^Tools on/ })).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("has a compact header: chat list overlay, new chat, open in full window, pin", async () => {
+    store.label = "quick";
+    render(<App />);
+    expect(screen.queryByRole("complementary", { name: "Chats" })).toBeNull(); // sidebar collapsed
+    await sendText("Hi from quick");
+    await screen.findByText(/number 1/);
+    fireEvent.click(screen.getByRole("button", { name: "Open in full window" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Pin/ }));
+    expect(store.calls).toEqual(["full 1", "pin true"]);
+    expect(screen.getByRole("button", { name: /^Unpin/ }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Chats" }));
+    const list = screen.getByRole("complementary", { name: "Chats" });
+    expect(list.textContent).toContain("Hi from quick");
+    fireEvent.click(screen.getByRole("button", { name: "Close the chat list" }));
+    expect(screen.queryByRole("complementary", { name: "Chats" })).toBeNull();
+  });
+
+  it("Esc stops an answer first, then hides the window", async () => {
+    store.label = "quick";
+    store.mode = "slow";
+    render(<App />);
+    await sendText("Long one");
+    await screen.findByText(/^Answer/);
+    fireEvent.keyDown(window, { key: "Escape" });
+    await screen.findByText(/stopped/);
+    expect(store.calls).not.toContain("hide");
+    // The key handler is re-attached after the render that ends the answer.
+    await waitFor(() => {
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(store.calls).toContain("hide");
+    });
+  });
+
+  it("the full window opens a chat sent over from the quick window, and tray New chat", async () => {
+    render(<App />);
+    await sendText("First");
+    await screen.findByText(/number 1/);
+    fireEvent.click(screen.getByRole("button", { name: /New chat/ }));
+    await waitFor(() => expect(screen.queryByText(/number 1/)).toBeNull());
+    await act(async () => store.events["hey://open-chat"](1));
+    await screen.findByText(/number 1/);
+    await act(async () => store.events["hey://new-chat"](null));
+    await waitFor(() => expect(screen.queryByText(/number 1/)).toBeNull());
+    expect(screen.queryByRole("button", { name: "Open in full window" })).toBeNull();
+  });
+
+  it("an empty new chat takes the model last used in the other window when this window gets focus", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Model" }).textContent).toContain("Test MoE"));
+    localStorage.setItem("hey.lastModel", "other");
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Model" }).textContent).toContain("Other MoE"));
+  });
+});
+
+describe("Models page (PLAN 7.4-7.6)", () => {
+  const openModels = async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    return screen.findByRole("region", { name: "Installed models" });
+  };
+
+  it("model settings: context with a live RAM estimate and a reload notice; Reset to recommended", async () => {
+    store.qwen = true;
+    const list = await openModels();
+    const card = within(list).getByText("Qwen3 30B").closest("li")!;
+    fireEvent.click(within(card).getByRole("button", { name: "Model settings" }));
+    const panel = within(card).getByRole("group", { name: "Settings for Qwen3 30B" });
+    // 18 GB file + 98304 B/token x 8192 + 0.5 GB
+    expect(within(panel).getByTestId("ram-estimate").textContent).toContain("About 19.3 GB RAM");
+    fireEvent.change(within(panel).getByRole("slider", { name: "Context" }), { target: { value: "16384" } });
+    expect(within(panel).getByTestId("ram-estimate").textContent).toContain("About 20.1 GB RAM");
+    expect(within(panel).getByText("Saving reloads the model.")).toBeTruthy();
+    fireEvent.click(within(panel).getByRole("button", { name: "Save context" }));
+    expect(await screen.findByText("Qwen3 30B reloads with 16k tokens.")).toBeTruthy();
+    fireEvent.click(within(panel).getByRole("button", { name: "Reset to recommended" }));
+    await waitFor(() => expect(store.calls).toContain('params Qwen3-30B-A3B-Q4_K_M {"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0}'));
+    expect(store.calls).toContain("ctx Qwen3-30B-A3B-Q4_K_M 16384");
+    expect((within(panel).getByRole("textbox", { name: "temperature for Qwen3 30B" }) as HTMLInputElement).value).toBe("0.7");
+  });
+
+  it("shows every field of an installed model", async () => {
+    const list = await openModels();
+    const card = within(list).getByText("Test MoE").closest("li")!;
+    for (const t of ["moe.gguf · 4.0 GB", "7.0B total, about 1.0B active", "granitehybrid", "Q4_K_M", "32k tokens", "21.4 tok/s (median)", "2 h ago", "Loaded", "Thinking"]) {
+      expect(within(card).getByText(t, { exact: false })).toBeTruthy();
+    }
+    const other = within(list).getByText("Other MoE").closest("li")!;
+    expect(within(other).getByText("not measured yet")).toBeTruthy();
+    expect(within(other).getByText("never")).toBeTruthy();
+  });
+
+  it("tests a model: progress, Stop, results per step, and the result stays on the card", async () => {
+    store.mode = "slow";
+    const list = await openModels();
+    const card = within(list).getByText("Test MoE").closest("li")!;
+    fireEvent.click(within(card).getByRole("button", { name: "Test" }));
+    let box = await screen.findByRole("dialog", { name: "Test Test MoE" });
+    expect(within(box).getByRole("status").textContent).toContain("Step 1 of 8: Loads and answers");
+    await waitFor(() => expect(store.bodies).toHaveLength(1));
+    fireEvent.keyDown(box, { key: "Escape" }); // stops like the Stop button, and the window stays
+    expect((await within(box).findByRole("alert")).textContent).toContain("You stopped the test");
+    expect(localStorage.getItem("hey.modelTest")).toBeNull();
+    store.mode = "ok";
+    fireEvent.click(within(box).getByRole("button", { name: "Test again" }));
+    // The fake model always says "Answer number N"; it has no tools.
+    expect((await within(box).findByTestId("test-result")).textContent).toContain("Weak: 1 of 7");
+    expect(within(box).getAllByLabelText("Failed")).toHaveLength(5);
+    expect(within(box).getByLabelText("Needs thinking")).toBeTruthy();
+    expect(within(box).getByText("Works only with thinking on.", { selector: "span" })).toBeTruthy();
+    expect(within(box).getByText("The right answer is Pixel. Thinking did not help.", { selector: "span" })).toBeTruthy();
+    expect(store.bodies.at(-2)).toMatchObject({ model: "moe", chat_template_kwargs: { enable_thinking: false } });
+    expect(store.bodies.at(-1)).toMatchObject({ model: "moe", reasoning_effort: "medium" });
+    expect(store.msgs).toHaveLength(0);
+    fireEvent.click(within(box).getAllByRole("button", { name: "Close" }).at(-1)!);
+    fireEvent.click(await within(card).findByRole("button", { name: /^Test: 1 of 7 · 15\.0 tok\/s · Weak$/ }));
+    box = await screen.findByRole("dialog", { name: "Test Test MoE" });
+    expect(within(box).getByTestId("test-result")).toBeTruthy(); // the saved result, no new run
+    expect(store.bodies).toHaveLength(14); // 1 stopped, 7 steps, 6 second tries
+    expect(within(card).getByText("Test again")).toBeTruthy();
+  });
+
+  it("renames only the display name", async () => {
+    const list = await openModels();
+    const card = within(list).getByText("Other MoE").closest("li")!;
+    fireEvent.click(within(card).getByRole("button", { name: "Rename" }));
+    const input = within(card).getByRole("textbox", { name: "Model name" });
+    fireEvent.change(input, { target: { value: "My fast one" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.blur(input);
+    await waitFor(() => expect(within(list).getByText("My fast one")).toBeTruthy());
+    expect(store.calls).toContain("rename other My fast one");
+    expect(within(list).getByText("other.gguf · 4.0 GB", { exact: false })).toBeTruthy();
+  });
+
+  it("deletes only after a confirm", async () => {
+    const list = await openModels();
+    fireEvent.pointerDown(within(list).getByRole("button", { name: "More for Other MoE" }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    expect(store.calls).not.toContain("remove other");
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(store.calls).toContain("remove other"));
+  });
+
+  it("a model too big for the Recycle Bin asks again before it is deleted for good", async () => {
+    store.tooBig = true;
+    const list = await openModels();
+    fireEvent.pointerDown(within(list).getByRole("button", { name: "More for Other MoE" }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete Other MoE for good?" });
+    expect(within(dialog).getByText(/9.4 GB.*You cannot undo this/)).toBeTruthy();
+    expect(store.calls.some((c) => c.startsWith("remove"))).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete for good" }));
+    await waitFor(() => expect(store.calls).toContain("remove other for good"));
+  });
+
+  it("suggested models show live size, the uncensored note, and download both vision files after a confirm", async () => {
+    await openModels();
+    const sugg = screen.getByRole("region", { name: "Suggested models" });
+    await waitFor(() => expect(within(sugg).getAllByText("5.0 GB").length).toBeGreaterThan(3));
+    expect(within(sugg).getAllByText("10.0 GB")).toHaveLength(2); // Qwen3-VL and Kimi-VL: model + mmproj
+    expect(within(sugg).getAllByText("This model does not refuse harmful requests. You are responsible for its use.").length).toBe(9);
+    const vl = within(sugg).getByText("Qwen3 Vision 30B").closest("li")!;
+    fireEvent.click(within(vl).getByRole("button", { name: "Download" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText("Qwen3-VL-30B-A3B-Instruct/mmproj-Qwen3VL-30B-A3B-Instruct-Q8_0.gguf");
+    expect(store.calls.filter((c) => c.startsWith("download"))).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Download" }));
+    await waitFor(() => expect(store.calls.filter((c) => c.startsWith("download")).length).toBe(2));
+    expect(store.calls).toContain("download Qwen/Qwen3-VL-30B-A3B-Instruct-GGUF Qwen3VL-30B-A3B-Instruct-Q4_K_M.gguf Qwen3-VL-30B-A3B-Instruct");
+  });
+
+  it("image models have their own section; SD-Turbo downloads with its TAESD helper into the image models folder", async () => {
+    await openModels();
+    const sec = screen.getByRole("region", { name: "Image models" });
+    expect(within(sec).getByText("No image model yet.")).toBeTruthy();
+    fireEvent.click(within(sec).getByRole("button", { name: "Download" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Download" }));
+    await waitFor(() => expect(store.calls.filter((c) => c.startsWith("download"))).toEqual([
+      "download madebyollin/taesd diffusion_pytorch_model.safetensors taesd image",
+      "download Green-Sky/SD-Turbo-GGUF sd_turbo-f16-q8_0.gguf - image",
+    ]));
+  });
+
+  it("an installed image model shows its size and type", async () => {
+    Object.assign(store, { pics: true, prefs: { paths: { data: "C:\\d", logs: "C:\\l", app: "C:\\Hey", images: "C:\\pics", taesd: "C:\\t\\taesd.safetensors" } } });
+    await openModels();
+    const sec = screen.getByRole("region", { name: "Image models" });
+    const row = (await within(sec).findByText("sd_turbo.gguf")).closest("li")!;
+    expect(row.textContent).toContain("image");
+    expect(row.textContent).toContain("2.0 GB");
+    expect(row.textContent).toContain("Default");
+  });
+
+  it("says if a model fits this PC, and shows fixed colored tags", async () => {
+    await openModels();
+    const sugg = screen.getByRole("region", { name: "Suggested models" });
+    // 16 GB RAM: 5 GB file -> 6.5 GB need (38%), the 10 GB vision pair -> 11.5 GB (67%).
+    await waitFor(() => expect(within(sugg).getAllByText("Runs well on this PC. Needs about 6 GB of your 16 GB RAM.").length).toBe(CATALOG.filter((c) => !c.mmproj).length));
+    expect(within(sugg).getAllByText("Runs, but close other apps first. Needs about 11 GB of your 16 GB RAM.")).toHaveLength(2);
+    // The two that need more RAM are last.
+    expect(within(sugg).getAllByRole("listitem").slice(-2).every((li) => /close other apps/.test(li.textContent!))).toBe(true);
+    const installed = screen.getByRole("region", { name: "Installed models" });
+    expect(within(installed).getAllByText(/^Runs well on this PC/).length).toBeGreaterThan(0);
+    const coding = within(sugg).getAllByText("Coding")[0];
+    expect(coding.className).toContain("bg-sky-100");
+    expect(within(sugg).getAllByText("Vision")[0].className).toContain("bg-violet-100");
+  });
+
+  it("an installed suggested model gets its short name once", async () => {
+    store.granite = true;
+    const list = await openModels();
+    await waitFor(() => expect(store.calls).toContain("rename granite-4.0-h-tiny-Q4_K_M Granite Tiny 7B"));
+    expect(await within(list).findByText("Granite Tiny 7B")).toBeTruthy();
+    expect(store.calls.filter((c) => c.startsWith("rename")).length).toBe(1); // models with own names are left alone
+    expect(within(screen.getByRole("region", { name: "Suggested models" })).getByText("Granite 4.0 H-Tiny")).toBeTruthy(); // official name, small
+  });
+
+  it("guesses tags for models that are not in the catalog", () => {
+    const m = (id: string, active: number | null, moe = true, vision = false) =>
+      ({ id, moe, params: { total: 30e9, active, label: null }, capabilities: { thinking: "none", tools: false, vision } }) as unknown as ModelInfo;
+    expect(guessTags(m("Qwen3-Coder-30B-A3B-Instruct-Q4_K_M", 3.3e9))).toEqual(["Coding"]);
+    expect(guessTags(m("granite-4.0-h-tiny-Q4_K_M", 1.5e9))).toEqual(["General", "Fastest"]);
+    expect(guessTags(m("Qwen3-VL-30B-A3B", 3.3e9, true, true))).toEqual([]);
+    expect(guessTags(m("dense-7b", 7e9, false))).toEqual(["General"]);
+    expect(guessTags(m("decoder-test", 3e9))).toEqual(["General"]); // "decoder" is not code
+    expect(guessTags(m("starcoder2-15b", 3e9))).toEqual(["Coding"]);
+  });
+
+  it("fit() limits: 65% good, 90% tight, else too big", () => {
+    const ram = 34195333120; // this PC, 32 GB
+    expect(fit(18.6e9, ram).level).toBe("good"); // Qwen3 30B-A3B Q4_K_M, about 59%
+    expect(fit(0.65 * ram - 1.5e9, ram).level).toBe("good");
+    expect(fit(0.65 * ram - 1.5e9 + 1, ram).level).toBe("tight");
+    expect(fit(0.9 * ram - 1.5e9 + 1, ram).level).toBe("big");
+    expect(fit(35.2e9, ram).text).toBe("Too big for this PC. Needs about 34 GB of your 32 GB RAM.");
+  });
+
+  it("models that fit come first, then small to big, unknown sizes last", () => {
+    const gbs = [17, 4.4, 0, 5.2, 1.3, 2.6];
+    const order = (ram: number | null) => byFit(gbs, (x) => x * 1e9, ram);
+    expect(order(8 * 2 ** 30)).toEqual([1.3, 2.6, 4.4, 5.2, 17, 0]);
+    expect(order(null)).toEqual([1.3, 2.6, 4.4, 5.2, 17, 0]);
+    expect(gbs[0]).toBe(17); // the list itself is not changed
+  });
+
+  it("a custom URL downloads only after a confirm", async () => {
+    await openModels();
+    fireEvent.change(screen.getByRole("textbox", { name: "File URL" }), { target: { value: "https://example.org/dense.gguf" } });
+    fireEvent.click(within(screen.getByRole("region", { name: "Find more models" })).getAllByRole("button", { name: "Download" }).at(-1)!);
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText(/not MoE/);
+    expect(store.calls.some((c) => c.startsWith("download"))).toBe(false);
+  });
+
+  it("Chat opens a new chat and loads the model in the background", async () => {
+    const list = await openModels();
+    fireEvent.click(within(within(list).getByText("Other MoE").closest("li")!).getByRole("button", { name: "Chat" }));
+    await waitFor(() => expect(store.calls).toContain("load other"));
+    expect(await screen.findByRole("textbox", { name: "Message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Model" }).textContent).toContain("Other MoE");
+    // An already loaded model is not loaded again.
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    fireEvent.click(within(within(await screen.findByRole("region", { name: "Installed models" })).getByText("Test MoE").closest("li")!).getByRole("button", { name: "Chat" }));
+    await screen.findByRole("textbox", { name: "Message" });
+    expect(store.calls).not.toContain("load moe");
+  });
+
+  it("a non-MoE model asks once before the first use", async () => {
+    store.dense = true;
+    const list = await openModels();
+    const card = within(list).getByText("Dense 30B").closest("li")!;
+    expect(within(card).getByText("Not MoE: slow")).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Load" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/about 1 tok\/s/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Use it anyway" }));
+    await waitFor(() => expect(store.calls).toContain("load dense"));
+    fireEvent.click(within(card).getByRole("button", { name: "Load" }));
+    await waitFor(() => expect(store.calls.filter((c) => c === "load dense").length).toBe(2));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+describe("deleting asks first", () => {
+  it("a message: Cancel keeps it, Delete removes it; no question when the setting is off", async () => {
+    render(<App />);
+    await sendText("Rain?");
+    await screen.findByText("Answer number 1");
+    const bin = () => fireEvent.click(screen.getAllByRole("button", { name: "Delete message" })[0]);
+    bin();
+    const dialog = await screen.findByRole("dialog", { name: "Delete your message?" });
+    expect(store.msgs.length).toBe(2);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(store.msgs.length).toBe(2);
+    bin();
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(store.msgs.length).toBe(1));
+    store.prefs = { confirm_delete: false };
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    bin();
+    await waitFor(() => expect(store.msgs.length).toBe(0));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a saved key: removed only after the question", async () => {
+    store.prefs = { api_key: "hey-abc123" };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "API" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove the API key?" });
+    expect(store.calls.some((c) => c.startsWith("set api_key"))).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(store.calls.some((c) => c.startsWith("set api_key"))).toBe(true));
+  });
+});
