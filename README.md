@@ -112,8 +112,13 @@ Away from home: install [Tailscale](https://tailscale.com) on the PC and the pho
   - Settings (gear at the bottom left): General, Models, API, CLI, Background, Engine, Downloads, About. Same checks as `hey config set`; the engine re-reads them, and "Restart engine" applies port, folder, LAN, threads, two-models changes.
   - Start at login and background mode use `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`Hey` and `Hey Engine`); "Add hey to PATH" changes only the user PATH. Dev uses `HKCU\Software\Hey-dev`. Code: `crates\hey\src\setup.rs`.
   - The Hugging Face token lives in Windows Credential Manager. Per-model context and sampler values on the Models page ("Model settings").
+- App updates: Hey looks on GitHub once a day for a new version, shows a Windows notification, and updates itself after a click (Settings > About). If the new version does not start, the old one comes back. `hey config set update_check false` turns the check off.
 - Thinking levels: Low = 256 tokens, Medium = 1,024 (the default when thinking is on), High = no limit. API apps can send `reasoning_effort`.
 - Speed (Ling Tiny on an i5-8250U): llama.cpp alone 15.4 tokens a second, CLI 14.2, desktop 13.1.
+
+## What a user needs
+
+Windows 10 or 11 (64-bit) and a model; Hey offers one at the first start. The zip holds the engines and the Visual C++ runtime files. The window uses WebView2: Windows 11 has it, and most Windows 10 PCs too (else install "WebView2 Runtime" from Microsoft).
 
 ## Run and build
 
@@ -123,6 +128,7 @@ Away from home: install [Tailscale](https://tailscale.com) on the PC and the pho
 | `run.bat engine` | Dev engine only, in this window (Ctrl+C stops it). API `http://127.0.0.1:4749/v1` (dev `api_port`; the code default 4748 is used by another app on this PC). |
 | `run.bat how does rain form` | Dev CLI. Same as `hey how does rain form`, with dev settings. |
 | `build.bat` | Tests, release build, portable folder `dist\Hey\`, smoke check. Never deletes `dist\Hey\models\`. |
+| `release.bat` | The whole release: asks for the new version, tests, builds, makes `dist\Hey-<version>-windows-x64.zip` (no models or user files), and Claude Code writes the notes from the commits since the last release. Then it asks "Publish?"; after `y` it commits, pushes and makes the GitHub release. Needs `gh auth login` once. |
 
 Both call `scripts\run.ps1` / `scripts\build.ps1`. Needs Rust (MSVC) and Node.js. They run `npm ci` in `app\` only when `package-lock.json` changed.
 

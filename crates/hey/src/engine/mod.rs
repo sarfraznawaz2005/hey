@@ -555,6 +555,7 @@ pub async fn serve(auto_exit: bool) -> i32 {
             return 1;
         }
     };
+    update::drop_old_builds(&paths::engines_dir());
     let e = Arc::new(Engine::new(settings, String::new(), random_key(), port));
     let mut started = supervisor::Supervisor::start(e.clone()).await;
     if let Err(msg) = &started

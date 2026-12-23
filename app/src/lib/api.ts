@@ -88,6 +88,14 @@ export const prefs = {
   pcInfo: () => invoke<{ cpu: string; threads: number; ram_total: number; ram_free: number; disk_free: number | null; models_dir: string }>("pc_info"),
 };
 
+/** App updates (PLAN 43). `state` is empty when nothing runs. */
+export type AppUpdateInfo = { found: { version: string; notes: string; size: number } | null; state: "" | "downloading" | "waiting" | "closing"; done: number; error: string | null };
+export const appUpdate = {
+  info: () => invoke<AppUpdateInfo>("update_info"),
+  check: () => invoke<AppUpdateInfo>("update_check"),
+  install: () => invoke<AppUpdateInfo>("update_install"),
+};
+
 export const tools = {
   info: () => invoke<{ on: boolean; web: boolean; schemas: unknown[]; note: string; web_schemas: unknown[]; web_note: string }>("tools_info"),
   set: (on: boolean) => invoke<void>("tools_set", { on }),

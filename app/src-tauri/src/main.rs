@@ -7,6 +7,7 @@ mod ocr;
 mod prefs;
 mod tools;
 mod tray;
+mod update;
 mod voice;
 
 use hey::cli::client::is_hey;
@@ -808,6 +809,10 @@ fn main() {
         return;
     }
     hey::logs::panic_to("desktop.log");
+    // The PC went off during an app update: the helper repairs the folder and starts Hey again.
+    if hey::selfupdate::interrupted(&hey_core::paths::app_dir()) {
+        return;
+    }
     hey::setup::remember(&hey::setup::Keys::real(), &hey::setup::cli_dir());
     let (db, db_note) = match Db::open_or_restore(&hey_core::db::default_path(), true) {
         Ok(d) => d,
@@ -831,6 +836,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(tools::ToolState::default())
         .manage(voice::VoiceState::default())
+        .manage(update::UpdateState::default())
         .manage(State(Mutex::new(db)))
         .manage(Ui {
             quick_size: Mutex::new(load_quick_size()),
@@ -879,7 +885,10 @@ fn main() {
             voice::voice_info,
             voice::voice_start,
             voice::voice_stop,
-            voice::voice_cancel
+            voice::voice_cancel,
+            update::update_info,
+            update::update_check,
+            update::update_install
         ])
         .setup(move |app| {
             let h = app.handle().clone();
@@ -894,6 +903,14 @@ fn main() {
             );
             if first.is_none() {
                 std::process::exit(0);
+            }
+            let icon = hey_core::paths::runtime_dir().join("icon.png");
+            let _ = std::fs::create_dir_all(hey_core::paths::runtime_dir());
+            if let Err(e) = std::fs::write(&icon, include_bytes!("../icons/128x128.png"))
+                .map_err(|e| e.to_string())
+                .and_then(|_| hey::setup::register_toasts(&hey::setup::Keys::real(), &icon))
+            {
+                hey::engine::log(&format!("Windows notifications may not show: {e}"));
             }
             let tray = TrayIconBuilder::with_id("hey")
                 .icon(tray::icon(tray::Look::NoModel, false))
@@ -933,6 +950,8 @@ fn main() {
             }
             let h6 = h.clone();
             std::thread::spawn(move || backups(&h6));
+            update::after_start(&h);
+            tauri::async_runtime::spawn(update::daily(h.clone()));
             // Logon start (Epic 6) passes --tray. A start by the user shows the window, unless the setting says no;
             // the first-run setup always shows.
             let quiet = Settings::load().is_ok_and(|s| s.start_in_tray && s.onboarded);

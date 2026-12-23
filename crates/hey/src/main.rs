@@ -12,6 +12,10 @@ async fn real_main() -> i32 {
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    // Hidden: Hey starts a copy of this program for an app update (PLAN 43).
+    if argv.first().is_some_and(|a| a == hey::selfupdate::FLAG) {
+        return hey::selfupdate::helper(argv.get(1).and_then(|p| p.parse().ok())).await;
+    }
     let cmd = match args::parse(&argv) {
         Ok(c) => c,
         Err(Usage(m)) => {

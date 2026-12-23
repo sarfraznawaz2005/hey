@@ -11,6 +11,8 @@ pub struct Keys {
     pub backup: PathBuf,
     /// The PATH entry Hey added, so Hey finds it again after its folder moved.
     pub entry: PathBuf,
+    /// Name and icon for Windows notifications.
+    pub toast: String,
 }
 
 impl Keys {
@@ -21,6 +23,7 @@ impl Keys {
                 run: r"Software\Hey-dev\Run".into(),
                 backup: runtime_dir().join("path-backup.txt"),
                 entry: runtime_dir().join("path-entry.txt"),
+                toast: TOAST.into(),
             }
         } else {
             Keys {
@@ -28,9 +31,19 @@ impl Keys {
                 run: r"Software\Microsoft\Windows\CurrentVersion\Run".into(),
                 backup: runtime_dir().join("path-backup.txt"),
                 entry: runtime_dir().join("path-entry.txt"),
+                toast: TOAST.into(),
             }
         }
     }
+}
+
+/// The identifier in tauri.conf.json. Windows drops notifications of an app it does not know, without an
+/// error. An installer would register it; Hey has none, so it does this itself at each start.
+const TOAST: &str = r"Software\Classes\AppUserModelId\app.hey.desktop";
+
+pub fn register_toasts(k: &Keys, icon: &Path) -> Result<(), String> {
+    crate::win::reg_set(&k.toast, "DisplayName", "Hey", 1)?;
+    crate::win::reg_set(&k.toast, "IconUri", &icon.to_string_lossy(), 1)
 }
 
 /// Run value names: the tray app, and the engine alone (background mode: API always on).
@@ -135,11 +148,13 @@ pub fn fix_stale(k: &Keys, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Before the user deletes Hey: no PATH entry and no Run value stays behind.
+/// Before the user deletes Hey: no PATH entry, Run value or notification name stays behind.
 pub fn remove_all(k: &Keys, dir: &Path) -> Result<(), String> {
     set_path(k, dir, false)?;
     set_run(k, LOGIN, false)?;
-    set_run(k, BACKGROUND, false)
+    set_run(k, BACKGROUND, false)?;
+    crate::win::reg_delete_tree(&k.toast);
+    Ok(())
 }
 
 /// The command a Run value starts. `Hey.exe --engine-only` starts the hidden engine and exits:
@@ -194,6 +209,13 @@ mod tests {
     }
 
     #[test]
+    fn notifications_use_the_identifier_of_the_app() {
+        let conf = include_str!("../../../app/src-tauri/tauri.conf.json");
+        let id = TOAST.rsplit('\\').next().unwrap();
+        assert!(conf.contains(&format!("\"identifier\": \"{id}\"")));
+    }
+
+    #[test]
     fn path_and_run_on_a_test_key_keep_the_type_and_undo_cleanly() {
         let root = format!(r"Software\Hey-test-{}", std::process::id());
         let backup = std::env::temp_dir().join(format!("hey-test-path-{}.txt", std::process::id()));
@@ -202,6 +224,7 @@ mod tests {
             run: format!(r"{root}\Run"),
             backup: backup.clone(),
             entry: backup.with_extension("entry"),
+            toast: format!(r"{root}\Toast"),
         };
         let before = r"%USERPROFILE%\bin;C:\Tools";
         crate::win::reg_set(&k.env, "Path", before, 2).unwrap();
@@ -254,7 +277,13 @@ mod tests {
         );
         // Clean-up removes everything, also an entry of an older folder.
         set_path(&k, gone, true).unwrap();
+        register_toasts(&k, Path::new(r"C:\x\icon.png")).unwrap();
+        assert_eq!(
+            crate::win::reg_get(&k.toast, "DisplayName").unwrap().0,
+            "Hey"
+        );
         remove_all(&k, d).unwrap();
+        assert!(crate::win::reg_get(&k.toast, "DisplayName").is_none());
         assert_eq!(
             crate::win::reg_get(&k.env, "Path").unwrap(),
             (before.to_string(), 2)

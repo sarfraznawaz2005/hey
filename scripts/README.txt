@@ -6,6 +6,7 @@ This folder is the whole app. There is no installer. You can copy the folder any
 
   Hey.exe            the desktop chat window (start this)
   cli\hey.exe        the command line tool and the engine
+  *.dll              Microsoft Visual C++ runtime files that Hey needs
   engine\llama\      llama.cpp (llama-server), the model runner
   models\            put your .gguf MoE models here
 

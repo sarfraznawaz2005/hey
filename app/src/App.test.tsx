@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "ok" | "slow" | "ram" | "crash", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "ok" | "slow" | "ram" | "crash", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -128,7 +128,7 @@ vi.mock("./lib/api", async () => {
     hfFiles: async (repo: string) => CATALOG.filter((c) => c.repo === repo).flatMap((c) => [c.file, c.mmproj ?? ""]).filter(Boolean).map((file) => ({ file, size: 5e9, sha256: null })),
     hfSearch: async () => [{ id: "org/dense-GGUF", downloads: 5, likes: 1 }],
   };
-  const basePrefs = () => ({ onboarded: true, voice: true, voice_max_secs: 120, api_port: 4747, idle_unload_minutes: 5, close_to_tray: true, start_in_tray: false, confirm_delete: true, read_ahead: false, models_max: 1, threads: 0, params: {}, allowed_origins: [], tool_trust: {}, api_key: null,
+  const basePrefs = () => ({ onboarded: true, voice: true, voice_max_secs: 120, api_port: 4747, idle_unload_minutes: 5, close_to_tray: true, start_in_tray: false, update_check: true, confirm_delete: true, read_ahead: false, models_max: 1, threads: 0, params: {}, allowed_origins: [], tool_trust: {}, api_key: null,
     system: { path: false, cli_dir: "C:\\Hey\\cli", login: "off", background: "off", stale: [] as string[] }, hf_token: false, paths: { data: "C:\\d", logs: "C:\\l", app: "C:\\Hey", images: "C:\\pics", taesd: null }, version: "0.1.0" });
   const prefs = {
     get: async () => ({ ...basePrefs(), ...store.prefs, system: { ...basePrefs().system, ...(store.prefs.system as object) } }),
@@ -179,7 +179,12 @@ vi.mock("./lib/api", async () => {
   };
   const savePicture = async (f: string) => { store.calls.push(`save picture ${f}`); return `C:\\x\\${f}`; };
   const attachFile = async (f: File, ocr = false) => ocr ? store.ocr(f) : (f.type.startsWith("image/") ? { name: f.name, kind: "image", content: `![${f.name}](<C:\\Hey\\attached\\${f.name}>)` } : { name: f.name, kind: "text", content: "File " + f.name + ":\n```\n" + (await f.text()) + "\n```" });
-  return { ApiError, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
+  const appUpdate = {
+    info: async () => store.update,
+    check: async () => { store.calls.push("app check"); if (store.updateErr) throw store.updateErr; return store.update; },
+    install: async () => { store.calls.push("app install"); return (store.update = { ...store.update, state: "downloading", done: 35e6 }); },
+  };
+  return { ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
 });
 
 import App from "./App";
@@ -188,7 +193,7 @@ import { pickOffers } from "./components/Onboarding";
 import { CATALOG } from "./lib/catalog";
 
 beforeEach(() => {
-  Object.assign(store, { chats: [], msgs: [], nextId: 1, bodies: [], mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, long: false, halt: () => {}, gate: null, ahead: [], builds: { llama: { now: "b13526", before: null, custom: null, newest: null, newer: false }, sd: { now: "master-1282-96eeca1", before: null, custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, long: false, halt: () => {}, gate: null, ahead: [], builds: { llama: { now: "b13526", before: null, custom: null, newest: null, newer: false }, sd: { now: "master-1282-96eeca1", before: null, custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -226,6 +231,30 @@ describe("engine updates, moved folder and clean-up", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Go back to b13526" }));
     expect(await screen.findByRole("button", { name: "Go back to b20000" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Update to b20000/ })).toBeNull(); // one button per version
+  });
+
+  it("app update: checks on a click, shows what is new, the progress and an error", async () => {
+    render(<App />);
+    await settings("About");
+    fireEvent.click(await screen.findByRole("button", { name: "Check for updates" }));
+    expect(await screen.findByText("This is the newest version.")).toBeTruthy();
+    store.updateErr = "Cannot reach GitHub: offline";
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Cannot reach GitHub");
+    await waitFor(() => expect(screen.queryByText("This is the newest version.")).toBeNull());
+    store.updateErr = null;
+    store.update = { ...store.update, found: { version: "0.2.0", notes: "Faster start", size: 70e6 } };
+    fireEvent.click(await screen.findByRole("button", { name: "Check for updates" }));
+    const go = await screen.findByRole("button", { name: "Update to 0.2.0 (70 MB)" });
+    expect(screen.getByText("Faster start")).toBeTruthy();
+    expect(store.calls).not.toContain("app install"); // only after a click
+    fireEvent.click(go);
+    expect(await screen.findByText("Downloading 0.2.0: 50%")).toBeTruthy();
+    expect((go as HTMLButtonElement).disabled).toBe(true);
+    store.update = { ...store.update, state: "", error: "The file is damaged." };
+    expect(await screen.findByText("The file is damaged.", {}, { timeout: 3000 })).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "Look for a new version" }));
+    await waitFor(() => expect(store.calls).toContain("set update_check=false"));
   });
 
   it("a moved Hey folder shows one Fix button", async () => {

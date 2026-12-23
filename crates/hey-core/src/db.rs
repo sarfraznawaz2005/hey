@@ -548,6 +548,34 @@ pub fn backup_daily(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn layout(p: &Path) -> Option<i64> {
+    let c = Connection::open(p).ok()?;
+    c.pragma_query_value(None, "user_version", |r| r.get(0))
+        .ok()
+}
+
+/// A compact copy of the chat file, before an app update (PLAN 43).
+pub fn copy_to(path: &Path, to: &Path) -> Result<(), String> {
+    remove(to);
+    let c = Connection::open(path).map_err(|e| e.to_string())?;
+    c.execute("VACUUM INTO ?1", [to.to_string_lossy()])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// After a failed app update: the copy goes back only if the new version changed the layout, because the
+/// old version cannot read that. Else the file stays, with chats from the last minutes.
+pub fn put_back(copy: &Path, path: &Path) -> Result<bool, String> {
+    if !copy.exists() || layout(copy) == layout(path) {
+        return Ok(false);
+    }
+    let tmp = path.with_extension("db.tmp");
+    std::fs::copy(copy, &tmp).map_err(|e| e.to_string())?;
+    remove(path);
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 fn write_message(tx: &Connection, m: &Message) -> R<Message> {
     let stats = (!m.stats.is_null()).then(|| m.stats.to_string());
     let id = if m.id == 0 {
@@ -630,6 +658,20 @@ mod tests {
         assert_eq!(v, ["00ff.png", "ab12.jpg"]);
         drop(db);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_copy_goes_back_only_after_a_layout_change() {
+        let p = folder("copyback");
+        let copy = p.with_file_name("copy.db");
+        copy_to(&p, &copy).unwrap();
+        assert!(!put_back(&copy, &p).unwrap(), "same layout: nothing to do");
+        let old = layout(&p);
+        let c = Connection::open(&p).unwrap();
+        c.pragma_update(None, "user_version", 999).unwrap();
+        drop(c);
+        assert!(put_back(&copy, &p).unwrap());
+        assert_eq!(layout(&p), old);
     }
 
     #[test]

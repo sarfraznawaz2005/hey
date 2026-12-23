@@ -100,7 +100,7 @@ impl Update {
 
 /// The API and the download site. Dev only: `HEY_GITHUB_BASE` is a local test server. A real Hey
 /// never takes programs from another place.
-fn github() -> (String, String) {
+pub(crate) fn github() -> (String, String) {
     match std::env::var("HEY_GITHUB_BASE") {
         Ok(b) if paths::is_dev() => (b.clone(), b),
         _ => ("https://api.github.com".into(), "https://github.com".into()),
@@ -190,28 +190,18 @@ async fn get_build(e: &Engine, k: &Kind, f: &Found, root: &Path) -> Result<PathB
         sha256: Some(f.sha256.clone()),
         ..Part::default()
     };
-    let mut tries = 0;
-    loop {
-        let on = |done, _| e.update.set(|j| j.done = done);
-        let run = AtomicU8::new(downloads::RUN);
-        match downloads::fetch(&e.http_out, &zip, &mut part, &run, on, &mut None).await {
-            Ok(()) => break,
-            Err(Fail::Net(m)) if tries < 3 => {
-                tries += 1;
-                log(&format!("Engine download: {m} Trying again."));
-                tokio::time::sleep(Duration::from_secs(2 * tries)).await;
-            }
-            Err(Fail::Net(m) | Fail::Fatal(m)) => return Err(m),
-            Err(Fail::Stopped) => return Err("The download was stopped.".into()),
-        }
-    }
-    downloads::finish(&zip, &part)?;
+    get_zip(&e.http_out, &zip, &mut part, |done| {
+        e.update.set(|j| j.done = done)
+    })
+    .await?;
     let tmp = root.join(format!("{}-{}.tmp", k.key, f.tag));
     let _ = std::fs::remove_dir_all(&tmp);
     let r = unpack(&zip, &tmp).await.and_then(|_| {
         if !tmp.join(k.exe).is_file() {
             return Err(format!("{} is not in {}.", k.exe, f.name));
         }
+        // The zips from GitHub do not hold the Visual C++ runtime; the bundled engine does.
+        let _ = crate::selfupdate::copy_runtime(&root.join(k.key), &tmp);
         std::fs::rename(&tmp, &dest).map_err(|e| format!("Cannot rename {}: {e}", tmp.display()))
     });
     let _ = std::fs::remove_file(&zip);
@@ -221,8 +211,31 @@ async fn get_build(e: &Engine, k: &Kind, f: &Found, root: &Path) -> Result<PathB
     r.map(|_| dest)
 }
 
+/// Downloads a file with a few tries, and checks its size and SHA-256.
+pub(crate) async fn get_zip(
+    http: &reqwest::Client,
+    zip: &Path,
+    part: &mut Part,
+    on: impl Fn(u64),
+) -> Result<(), String> {
+    let mut tries = 0;
+    loop {
+        let run = AtomicU8::new(downloads::RUN);
+        match downloads::fetch(http, zip, part, &run, |done, _| on(done), &mut None).await {
+            Ok(()) => return downloads::finish(zip, part),
+            Err(Fail::Net(m)) if tries < 3 => {
+                tries += 1;
+                log(&format!("Update download: {m} Trying again."));
+                tokio::time::sleep(Duration::from_secs(2 * tries)).await;
+            }
+            Err(Fail::Net(m) | Fail::Fatal(m)) => return Err(m),
+            Err(Fail::Stopped) => return Err("The download was stopped.".into()),
+        }
+    }
+}
+
 /// Windows' own tar.exe reads zip files and refuses entries with `..`.
-async fn unpack(zip: &Path, to: &Path) -> Result<(), String> {
+pub(crate) async fn unpack(zip: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
     let win = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let out = tokio::process::Command::new(Path::new(&win).join(r"System32\tar.exe"))
@@ -324,6 +337,24 @@ async fn run(e: &Arc<Engine>, k: &Kind, f: &Found, root: &Path) -> Result<(), St
     }
     prune(root, k);
     r
+}
+
+/// After an app update: a downloaded build that is not newer than the bundled one is dropped.
+pub fn drop_old_builds(root: &Path) {
+    for k in &KINDS {
+        let Some(now) = builds::read(root).remove(k.key).and_then(|p| p.now) else {
+            continue;
+        };
+        if number(k, &now) <= number(k, k.pin)
+            && builds::save(root, k.key, &Pick::default()).is_ok()
+        {
+            log(&format!(
+                "Engine {}: {now} is old, the bundled {} runs now.",
+                k.key, k.pin
+            ));
+            prune(root, k);
+        }
+    }
 }
 
 /// At engine start: a downloaded build that does not start must not lock the user out.

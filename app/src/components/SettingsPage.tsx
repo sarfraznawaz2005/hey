@@ -5,6 +5,7 @@ import type { Download } from "../lib/types";
 import type { ModelInfo } from "../lib/types";
 import { Button, Confirm, gb } from "./ui";
 import { CopyButton } from "./Markdown";
+import { AppUpdate } from "./AppUpdate";
 import { EngineBuilds } from "./EngineBuilds";
 import { cn } from "../lib/cn";
 
@@ -304,7 +305,8 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
         )}
         {page === "About" && (
           <>
-            <Row label="Hey" hint="Runs MoE models on this PC. Chats and settings stay on this PC."><span className="text-sm text-muted">{p.version}</span></Row>
+            <AppUpdate version={p.version} />
+            <Row label="Look for a new version once a day" hint="Asks GitHub and shows a Windows notification. Hey sends nothing about you, and installs only when you click Update."><Switch label="Look for a new version" on={b("update_check")} onChange={(on) => set("update_check", on)} /></Row>
             <Row label="Licenses" hint="llama.cpp (MIT), stable-diffusion.cpp (MIT), whisper.cpp (MIT), ONNX Runtime (MIT), PP-OCRv6 (Apache-2.0), cpal (Apache-2.0), Tauri (MIT/Apache-2.0), React (MIT), pdf-extract (MIT), and others in the LICENSES folder next to Hey.exe."><span /></Row>
             <Row label="Chats and settings" hint={p.paths.data}><Button onClick={() => prefs.openDir("data")}>Open folder</Button></Row>
             <Row label="Before you delete Hey" hint="Removes Hey from PATH and from login, stops the engine and quits. Then you can delete the Hey folder.">

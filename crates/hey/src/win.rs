@@ -208,6 +208,22 @@ pub fn enable_ansi_stderr() -> bool {
     }
 }
 
+/// Waits until a process ends. false = it still runs after `ms`.
+pub fn wait_exit(pid: u32, ms: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return true; // already gone
+        }
+        let r = WaitForSingleObject(h, ms);
+        CloseHandle(h);
+        r == 0
+    }
+}
+
 /// Starts a hidden process that gets NO handles from us (bInheritHandles = FALSE).
 /// std::process::Command passes on every inheritable handle; then the engine kept a copy of the
 /// caller's output pipe (via PowerShell too), and `hey ... | more` waited until the engine exited.
@@ -791,7 +807,7 @@ pub fn reg_delete(key: &str, value: &str) -> Result<(), String> {
     }
 }
 
-/// Removes a whole key under HKCU (tests and dev keys only).
+/// Removes a whole key under HKCU (only keys that Hey made).
 pub fn reg_delete_tree(key: &str) {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
     let k = wide(key);

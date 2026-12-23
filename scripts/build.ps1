@@ -69,9 +69,14 @@ try {
     # Text from images (PLAN 33).
     $ocr = Ocr-Source
     'onnxruntime.dll', 'det.onnx', 'rec.onnx' | ForEach-Object { Copy-Item (Join-Path $ocr $_) (Join-Path $dist 'engine\ocr') }
+    # Next to each program: Windows looks there first. Next to Hey.exe for onnxruntime.dll.
+    $vc = @(Vc-Runtime)
+    foreach ($d in '.', 'cli', 'engine\llama', 'engine\sd', 'engine\whisper') { $vc | Copy-Item -Destination (Join-Path $dist $d) }
+    if ($vc.Count -ne $VcFiles.Count) { Write-Host 'The Visual C++ runtime files were not found. This build runs only on PCs that have them.' -ForegroundColor Yellow }
     'LICENSE', 'ThirdPartyNotices.txt' | ForEach-Object { Copy-Item (Join-Path $ocr $_) (Join-Path $dist 'LICENSES\onnxruntime') }
     # The release zips do not all hold their license.
     Copy-Item (Join-Path $Root 'scripts\licenses\*.txt') (Join-Path $dist 'LICENSES')
+    Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $dist 'LICENSES\Hey.txt')
     Copy-Item (Join-Path $Root 'scripts\README.txt') (Join-Path $dist 'README.txt')
 
     Write-Host '== 4/4 Smoke check' -ForegroundColor Cyan
@@ -99,6 +104,7 @@ try {
     New-Item -ItemType Directory -Force -Path "$tmp\data" | Out-Null
     '{"api_port": 4797}' | Set-Content "$tmp\data\settings.json"
     $env:HEY_DATA_DIR = "$tmp\data"; $env:HEY_RUNTIME_DIR = "$tmp\run"
+    '' | Set-Content "$tmp\data\tray-tip-shown" # no 'Hey is still running' message during the build
     # --tray: no window pops up during the build; the hidden windows must still start the engine.
     $d = Start-Process -FilePath (Join-Path $dist 'Hey.exe') -ArgumentList '--tray' -PassThru
     $ok = $false

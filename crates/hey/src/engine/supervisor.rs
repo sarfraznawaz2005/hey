@@ -124,6 +124,8 @@ async fn spawn(e: &Arc<Engine>) -> Result<(Child, Option<Job>), String> {
     }
     let port = free_port()?;
     let models_dir = e.settings().models_dir();
+    // The release zip has no models folder, and llama-server does not start without it.
+    let _ = std::fs::create_dir_all(&models_dir);
     let gpu = if e.settings().gpu {
         find_cards(&exe).await
     } else {

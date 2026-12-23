@@ -22,6 +22,7 @@ CLAUDE.md
 
 # Only for this PC
 /dev-models.txt
+/push.*
 /workspace
 .idea/
 .vscode/

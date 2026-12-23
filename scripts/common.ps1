@@ -85,6 +85,16 @@ function Engine-Source($name) {
     return $mine
 }
 
+# The Visual C++ runtime (Microsoft lets apps ship it): not every PC has it. From the Redist folder of Visual Studio.
+$VcFiles = 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_codecvt_ids.dll', 'vcomp140.dll'
+function Vc-Runtime {
+    $where = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path $where)) { return }
+    $vs = & $where -products * -latest -property installationPath
+    $all = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\*\*.dll" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+    foreach ($f in $VcFiles) { $all | Where-Object Name -eq $f | Select-Object -First 1 }
+}
+
 # Dev models folder: first line of dev-models.txt, else the models folder of the project.
 function Dev-Models {
     $f = Join-Path $Root 'dev-models.txt'

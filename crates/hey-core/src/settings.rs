@@ -31,6 +31,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Desktop: no window at start, only the tray icon.
     pub start_in_tray: bool,
+    /// Desktop: ask GitHub once a day for a newer Hey (PLAN 43).
+    pub update_check: bool,
     /// Desktop: a key that opens the quick window from any app, for example "Alt+Space". None = off.
     pub global_hotkey: Option<String>,
     /// Desktop: takes the selected text of any app into the quick window (PLAN 39).
@@ -153,6 +155,7 @@ impl Default for Settings {
             models: BTreeMap::new(),
             close_to_tray: true,
             start_in_tray: false,
+            update_check: true,
             global_hotkey: None,
             selection_hotkey: Some("Ctrl+Alt+H".into()),
             auto_resume_downloads: true,
@@ -481,6 +484,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("api_key", "text, or none"),
     ("close_to_tray", "true/false"),
     ("start_in_tray", "true/false"),
+    ("update_check", "true/false"),
     ("auto_resume_downloads", "true/false"),
     (
         "global_hotkey",
@@ -639,6 +643,7 @@ fn find_key(key: &str) -> Result<Kind, String> {
         | "cli_thinking"
         | "close_to_tray"
         | "start_in_tray"
+        | "update_check"
         | "auto_resume_downloads"
         | "cli_tools"
         | "app_tools"
