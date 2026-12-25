@@ -1,9 +1,13 @@
 //! The shared engine (`hey serve`, PLAN 3 and 6). It owns llama-server and is the only thing that talks to it.
+pub mod compare;
 pub mod downloads;
 pub mod fit;
 pub mod gateway;
 pub mod images;
+pub mod meaning;
+mod ntfs;
 pub mod prefix;
+pub mod quick;
 pub mod sched;
 pub mod supervisor;
 pub mod update;
@@ -33,10 +37,14 @@ pub struct Engine {
     pub downloads: downloads::Downloads,
     /// sd-server for pictures (PLAN 15.2), started on the first picture.
     pub images: Arc<images::Images>,
+    /// Search by meaning in long files (PLAN 66), started only for them.
+    pub meaning: meaning::Meaning,
     pub gate: Arc<Gate>,
     pub log_tail: Mutex<VecDeque<String>>,
     /// Context sizes asked for with `hey -c` (until the engine stops).
     pub ctx_override: Mutex<HashMap<String, u32>>,
+    /// Models with a context that Hey raised by itself, until they unload (PLAN 45).
+    pub raised: Mutex<HashMap<String, Raised>>,
     pub load_times: Mutex<HashMap<String, f64>>,
     /// Token counts of chat turns (`fit`), by hash of model and text: one count takes about 30 ms.
     pub turn_tokens: Mutex<HashMap<u64, usize>>,
@@ -54,10 +62,24 @@ pub struct Engine {
     /// The supervisor's restart line, set while llama-server is watched.
     pub restart: Mutex<Option<tokio::sync::mpsc::Sender<supervisor::Restart>>>,
     pub update: update::Update,
+    pub compare: compare::Compare,
     pub prefix: prefix::Ready,
+    pub rules: Mutex<HashMap<(String, u64), prefix::Rules>>,
     pub ahead: prefix::Ahead,
     /// The real graphics cards llama-server uses: names and free memory in bytes.
     pub gpu: Mutex<Option<(String, u64)>>,
+}
+
+/// How long a model may save its read texts to disk when it unloads. llama-server's own 10 s lost a text of
+/// 22,900 tokens, and reading that again takes 11 minutes. Without a text to save, it stops at once.
+pub const SAVE_SECS: u64 = 60;
+
+#[derive(Default)]
+pub struct Raised {
+    /// The `ctx_override` before.
+    pub before: Option<u32>,
+    /// For the user, until an answer shows it.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -131,9 +153,11 @@ impl Engine {
                 .expect("HTTP client"),
             downloads: downloads::Downloads::default(),
             images: Arc::new(images::Images::default()),
+            meaning: Default::default(),
             gate: Arc::new(Gate::new()),
             log_tail: Mutex::new(VecDeque::new()),
             ctx_override: Mutex::new(HashMap::new()),
+            raised: Mutex::new(HashMap::new()),
             load_times: Mutex::new(load_times),
             turn_tokens: Mutex::default(),
             runs: Mutex::new(
@@ -152,7 +176,9 @@ impl Engine {
             restarts: AtomicU32::new(0),
             restart: Mutex::new(None),
             update: update::Update::default(),
+            compare: Default::default(),
             prefix: Default::default(),
+            rules: Default::default(),
             ahead: Default::default(),
             gpu: Mutex::new(None),
         }
@@ -195,6 +221,19 @@ impl Engine {
             .map_or_else(|| m.ctx(&s), |c| m.cap_ctx(c))
     }
 
+    /// The model is not loaded any more: a context that Hey raised goes back. True: the preset is old now.
+    pub fn end_raise(&self, id: &str) -> bool {
+        let Some(r) = self.raised.lock().unwrap().remove(id) else {
+            return false;
+        };
+        let mut o = self.ctx_override.lock().unwrap();
+        match r.before {
+            Some(c) => o.insert(id.into(), c),
+            None => o.remove(id),
+        };
+        true
+    }
+
     pub fn last_log_line(&self) -> String {
         let tail = self.log_tail.lock().unwrap();
         tail.iter()
@@ -222,16 +261,32 @@ impl Engine {
         // cache-ram: llama-server keeps up to 8 GB of old prompts in RAM by default (TASK-077); 1 GB is enough here.
         // mmap without repack: llama.cpp uses the file's own pages, so Windows can take that RAM back. With
         // repack it keeps a second copy in RAM. The same for every model (user choice, PLAN 32).
-        // spec-type ngram-mod: guesses text that was already in the chat, so code edits write 40-80 % faster.
+        // ctx-checkpoints: copies of the state of a model like Granite (55 MB each) or Nemotron. cache-ram does not
+        // count them, and by default there are 3 per question, up to 32. min-step 32 leaves about one per question.
+        // The oldest goes first, and it holds the rules a new chat needs: fewer than 16 reads them again (PLAN 53).
+        // spec-type ngram-mod: guesses text that was already in the chat, so code edits write faster.
+        // Without a graphics card short copies (12, 6, 24) beat its defaults (24, 48, 64), PLAN 53.
         // batch-size: llama-server sees a Stop only between two steps of this many tokens. Its 2048 is about 45 s on a
         // small processor. A graphics card reads that in a moment and is faster with big steps, so it keeps 2048.
         let batch = if self.gpu.lock().unwrap().is_some() {
             ""
         } else {
-            "batch-size = 256\n"
+            "batch-size = 256\nspec-ngram-mod-n-match = 12\nspec-ngram-mod-n-min = 6\nspec-ngram-mod-n-max = 24\n"
+        };
+        // cache-disk (PLAN 44): a text bigger than cache-ram is not saved at all, and 24,000 tokens can be 1 GB.
+        // So a PC with more than 8 GB of RAM gives it an eighth, 4 GB at most; only read texts use it.
+        let (ram, disk) = match self.prompt_disk() {
+            Some(dir) => (
+                (crate::win::ram().0 / 8 / 1024 / 1024).clamp(1024, 4096),
+                format!(
+                    "cache-disk = {}/\ncache-disk-max-size = 4096\nstop-timeout = {SAVE_SECS}\n",
+                    dir.display()
+                ),
+            ),
+            None => (1024, String::new()),
         };
         let mut out = format!(
-            "version = 1\n\n[*]\nthreads = {threads}\nthreads-batch = {read}\n{batch}spec-type = ngram-mod\njinja = true\ncache-ram = 1024\nload-mode = mmap\nrepack = false\nslot-save-path = {}/\n",
+            "version = 1\n\n[*]\nthreads = {threads}\nthreads-batch = {read}\n{batch}spec-type = ngram-mod\njinja = true\ncache-ram = {ram}\nctx-checkpoints = 16\ncheckpoint-min-step = 32\n{disk}load-mode = mmap\nrepack = false\nslot-save-path = {}/\n",
             prefix::dir().display()
         );
         for m in self.models() {
@@ -241,6 +296,48 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// The folder for `prompt_disk`. None: the setting is off, or the disk is almost full.
+    fn prompt_disk(&self) -> Option<PathBuf> {
+        let on = self.settings.read().unwrap().prompt_disk;
+        let free = || crate::win::free_bytes(&paths::runtime_dir()).unwrap_or(0);
+        (on && free() > 10_000_000_000).then(prompt_disk_dir)
+    }
+
+    /// Before llama-server starts: makes the folder and drops files not used for 30 days, or deletes what was saved when the setting is off.
+    pub fn prepare_prompt_disk(&self) {
+        let dir = prompt_disk_dir();
+        let r = if self.settings.read().unwrap().prompt_disk {
+            if self.prompt_disk().is_none() {
+                log("Less than 10 GB free: read texts are not kept on disk.");
+            }
+            for d in [&dir, &prefix::dir(), &meaning::dir()] {
+                prefix::drop_old(d, Duration::from_secs(30 * 24 * 3600));
+            }
+            std::fs::create_dir_all(&dir)
+        } else {
+            prefix::drop_rules(&prefix::dir());
+            let _ = std::fs::remove_dir_all(meaning::dir());
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            log(&format!("{}: {e}", dir.display()));
+        }
+    }
+
+    /// Everything models have read that is on the disk: (file, bytes). Not llama-server's empty lock file.
+    pub fn read_texts(&self) -> Vec<(PathBuf, u64)> {
+        [prompt_disk_dir(), prefix::dir(), meaning::dir()]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .filter_map(|f| Some((f.path(), f.metadata().ok()?.len())))
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 
     pub fn write_preset(&self) -> Result<(), String> {
@@ -382,7 +479,10 @@ impl Engine {
                 on_tick(start.elapsed().as_secs());
             }
         }
-        self.prefix.lock().await.retain(|(id, _)| *id != m.id); // a new process has read nothing yet
+        self.prefix.lock().await.retain(|s| s.model != m.id); // a new process has read nothing yet
+        for ((id, _), r) in self.rules.lock().unwrap().iter_mut() {
+            r.alone &= *id != m.id;
+        }
         let secs = start.elapsed().as_secs_f64();
         let mut lt = self.load_times.lock().unwrap();
         lt.insert(m.id.clone(), (secs * 10.0).round() / 10.0);
@@ -411,9 +511,11 @@ impl Engine {
     }
 
     /// Unloads `id` and waits until llama-server reports it unloaded (about 2 s, PLAN 1).
+    /// A little longer than llama-server itself gives the model.
     pub async fn unload_and_wait(&self, id: &str) -> Result<(), ApiError> {
         self.up_post("/models/unload", json!({"model": id})).await?;
-        for _ in 0..60 {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(SAVE_SECS + 10) {
             if !matches!(
                 self.status().await?.get(id).map(String::as_str),
                 Some("loaded" | "loading")
@@ -422,7 +524,7 @@ impl Engine {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        Err(self.engine_err(&format!("Model '{id}' did not unload within 30 s")))
+        Err(self.engine_err(&format!("Model '{id}' did not unload in time")))
     }
 
     pub async fn unload_all(&self) -> Vec<String> {
@@ -473,6 +575,7 @@ fn granite3() -> PathBuf {
 pub async fn idle_loop(e: Arc<Engine>, auto_exit: bool) {
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        e.meaning.stop_idle();
         let idle = e.idle_limit();
         let (unload, exit) = {
             let s = e.gate.state.lock().unwrap();
@@ -499,6 +602,8 @@ pub async fn idle_loop(e: Arc<Engine>, auto_exit: bool) {
                 log(&format!("Idle: unloading {id}"));
                 if let Err(err) = e.unload_and_wait(&id).await {
                     log(&err.message);
+                } else if e.end_raise(&id) {
+                    let _ = e.reload_preset().await;
                 }
             }
         }
@@ -549,6 +654,10 @@ async fn listen(want: u16, lan: bool, spare: &[u16]) -> std::io::Result<tokio::n
         }
     }
     Err(last.unwrap())
+}
+
+fn prompt_disk_dir() -> PathBuf {
+    paths::runtime_dir().join("read-texts")
 }
 
 /// `hey serve`. Returns the exit code.
@@ -626,6 +735,7 @@ pub async fn serve(auto_exit: bool) -> i32 {
         e.settings().models_dir().display()
     ));
     tokio::spawn(idle_loop(e.clone(), auto_exit));
+    tokio::spawn(ntfs::watch(e.clone()));
     e.downloads.resume_all(&e);
     let app = gateway::router(e.clone());
     let e2 = e.clone();
@@ -644,8 +754,9 @@ pub async fn serve(auto_exit: bool) -> i32 {
     .await;
     e.stopping.store(true, Ordering::SeqCst);
     log("Stopping: unloading models");
-    let _ = tokio::time::timeout(Duration::from_secs(15), e.unload_all()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(SAVE_SECS + 10), e.unload_all()).await;
     e.images.stop().await;
+    e.meaning.stop().await;
     sup.stop().await;
     let _ = std::fs::remove_file(paths::engine_file());
     log("Engine stopped");

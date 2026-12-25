@@ -104,7 +104,9 @@ async fn fake_chat(State(f): State<Arc<Fake>>, h: axum::http::HeaderMap, b: Byte
     *f.last_body.lock().unwrap() = v.clone();
     let id = v["model"].as_str().unwrap_or("").to_string();
     let text = v.to_string();
-    if text.contains("TOOLONG") {
+    // GROWS fits after the context went up.
+    let grown = f.events().iter().any(|x| x == "reload");
+    if text.contains("TOOLONG") || text.contains("GROWS") && !grown {
         return Response::builder()
             .status(400)
             .body(Body::from(
@@ -160,8 +162,14 @@ async fn fake_template(b: Bytes) -> Response {
     let m = &v["messages"];
     let text: String = (m.as_array().unwrap().iter())
         .map(|x| {
+            // The tools stand after the rules, as in most templates.
+            let tools = if x["role"] == "system" && v["tools"].is_array() {
+                v["tools"].to_string()
+            } else {
+                String::new()
+            };
             format!(
-                "<{}>{}",
+                "<{}>{}{tools}",
                 x["role"].as_str().unwrap(),
                 x["content"].as_str().unwrap()
             )
@@ -180,9 +188,17 @@ async fn fake_tokenize(b: Bytes) -> Response {
 async fn fake_read(State(f): State<Arc<Fake>>, b: Bytes) -> Response {
     let v: Value = serde_json::from_slice(&b).unwrap();
     let p = v["prompt"].as_str().unwrap();
+    if !p.contains("<user>") {
+        f.ev("read rules".into());
+        return Response::new(Body::from("data: {\"stop\":true,\"id_slot\":2}\n\n"));
+    }
     if p.matches("<user>").count() == 1 {
         assert!(p.ends_with("<user>"));
         f.ev("read start".into());
+        assert_eq!(v["return_progress"], true);
+        return Response::new(Body::from(
+            "data: {\"prompt_progress\":{\"total\":600,\"cache\":0,\"processed\":256,\"time_ms\":9000}}\n\ndata: {\"stop\":true}\n\n",
+        ));
     } else {
         f.ev(format!("read ahead {}", &p[p.len() - 12..]));
         if p.contains("slow") {
@@ -190,6 +206,11 @@ async fn fake_read(State(f): State<Arc<Fake>>, b: Bytes) -> Response {
         }
     }
     Response::new(Body::from(r#"{"timings":{"prompt_n":600}}"#))
+}
+
+/// Slot 0 holds a chat, slot 1 was never used.
+async fn fake_slots() -> Response {
+    Response::new(Body::from(r#"[{"id":0,"id_task":7},{"id":1}]"#))
 }
 
 async fn fake_slot(
@@ -209,6 +230,26 @@ async fn fake_slot(
         json!({"error": {"code": 400, "message": "Unable to restore slot"}})
     };
     Response::new(Body::from(reply.to_string()))
+}
+
+/// "Katze" and "cat" mean the same; no other word means anything, and small talk is something else.
+async fn fake_embed(State(f): State<Arc<Fake>>, b: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    let texts = v["input"].as_array().unwrap();
+    f.ev(format!("embed {}", texts.len()));
+    let one = |(i, t): (usize, &Value)| {
+        let t = t.as_str().unwrap();
+        let x = if t.contains("Katze") || t.contains("The cat") {
+            [1, 0, 0]
+        } else if t.contains("Line") {
+            [1, 1, 0]
+        } else {
+            [0, 0, 1]
+        };
+        json!({"index": i, "embedding": x})
+    };
+    let data: Vec<Value> = texts.iter().enumerate().map(one).collect();
+    Response::new(Body::from(json!({"data": data}).to_string()))
 }
 
 async fn fake_simple(b: Bytes) -> Response {
@@ -340,7 +381,7 @@ pub async fn start(tweak: impl FnOnce(&mut Settings)) -> Harness {
             std::env::temp_dir().join(format!("hey-gw-data-{}", std::process::id())),
         )
     };
-    let _ = std::fs::create_dir_all(hey_core::paths::runtime_dir());
+    let _ = std::fs::create_dir_all(hey::engine::prefix::dir());
 
     let fake = Arc::new(Fake::default());
     for id in ["moe-a", "moe-b", "dense", "vis"] {
@@ -358,8 +399,10 @@ pub async fn start(tweak: impl FnOnce(&mut Settings)) -> Harness {
         .route("/apply-template", post(fake_template))
         .route("/tokenize", post(fake_tokenize))
         .route("/completion", post(fake_read))
+        .route("/slots", get(fake_slots))
         .route("/slots/{id}", post(fake_slot))
         .route("/v1/completions", post(fake_simple))
+        .route("/v1/embeddings", post(fake_embed))
         .route("/v1/messages", post(fake_simple))
         .with_state(fake.clone());
     let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

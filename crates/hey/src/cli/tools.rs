@@ -224,16 +224,26 @@ const SPECS: &[Spec] = &[
 /// The start of every CLI system message (PLAN 24). Same words as the desktop's `baseNote` (chat.ts).
 /// Nothing in it changes from day to day: the model would read it and the tool lists again. The date is in the messages (`dated`).
 /// `tools` = tools are in this request; the tools note then says what they can do.
-pub fn base_note(tools: bool) -> String {
+pub fn base_note(tools: bool, place: Option<&str>) -> String {
     let net = if tools {
         ""
     } else {
         " You have no internet access in this chat, so say so when asked for live information."
     };
+    let place = place.map_or(String::new(), |p| {
+        format!(" The user is in {p}. For news, weather and prices, use this place, also in the words of a web search (for example \"news {p}\"). Do not mention it otherwise.")
+    });
     format!(
-        "You are Hey, an assistant running offline on the user's Windows PC.{net} \
-         Your answer is shown as plain text in a terminal: write normal sentences and lists, and use code blocks only for code."
+        "You are Hey, an assistant running offline on the user's Windows PC. Your name is Hey: when the user asks who or what you are, say that you are Hey.{net} \
+         Your answer is shown as plain text in a terminal: write normal sentences and lists, and use code blocks only for code.{place}"
     )
+}
+
+/// Same rule and words as in the desktop's tools.ts.
+pub const AGAIN: &str = "Error: you ran exactly this just now and it failed, so it was not run again. Do it in a different way, or tell the user what you know.";
+pub fn is_failure(text: &str) -> bool {
+    text.starts_with("Error")
+        || (text.starts_with("exit code ") && !text.starts_with("exit code 0"))
 }
 
 /// Models do not know the date. A question and its answer before the first message of each day tell it (PLAN 39, same
@@ -447,8 +457,7 @@ impl Tools {
              A file or folder name without a folder is in the current folder: pass only the name. \
              Use the tools to get facts; do not guess file names or sizes. When the task is done, answer in plain text.",
             self.root.display(),
-            known_folder("{374DE290-123F-4565-9164-39C4925E467B}")
-                .unwrap_or_else(|| "unknown".into()),
+            known_folder(DOWNLOADS).unwrap_or_else(|| "unknown".into()),
             known_folder("Desktop").unwrap_or_else(|| "unknown".into()),
             known_folder("Personal").unwrap_or_else(|| "unknown".into()),
         )
@@ -482,6 +491,18 @@ impl Tools {
             };
         if let Err(e) = validate(spec, &mut v) {
             return bad(e);
+        }
+        // Before the question, so the user sees the command that really runs.
+        if name == "run_shell"
+            && let Some(c) = v["command"].as_str()
+        {
+            v["command"] = real_folders(c, &moved_folders()).into();
+        }
+        if name == "web_search"
+            && let (Some(place), Some(q)) = (&self.web.place, v["query"].as_str())
+            && super::web::is_general(q)
+        {
+            v["query"] = format!("{q} {place}").into();
         }
         let paths: Vec<PathBuf> = spec
             .paths
@@ -568,8 +589,15 @@ impl Tools {
             }
             _ => unreachable!(),
         };
+        let mut text = text.unwrap_or_else(|e| e);
+        if let Some(p) = paths
+            .iter()
+            .find(|p| text.starts_with("Error") && !p.exists())
+        {
+            text += &folder_hint(p, &user_folders());
+        }
         Outcome {
-            text: cap(text.unwrap_or_else(|e| e)),
+            text: cap(text),
             bad_args: false,
         }
     }
@@ -1374,6 +1402,85 @@ fn known_folder(name: &str) -> Option<String> {
     )
 }
 
+/// The registry name of the Downloads folder.
+const DOWNLOADS: &str = "{374DE290-123F-4565-9164-39C4925E467B}";
+
+/// Where Downloads, Desktop and Documents really are.
+fn user_folders() -> Vec<(&'static str, String)> {
+    [
+        ("Downloads", DOWNLOADS),
+        ("Desktop", "Desktop"),
+        ("Documents", "Personal"),
+    ]
+    .into_iter()
+    .filter_map(|(n, key)| Some((n, known_folder(key)?)))
+    .collect()
+}
+
+/// Small models copy a long path wrong ("C:\\Users\\Jo\\Downloads") and guess again and again: name the right one.
+fn folder_hint(wrong: &Path, folders: &[(&str, String)]) -> String {
+    folders
+        .iter()
+        .find(|(n, real)| {
+            !wrong.starts_with(real) && wrong.iter().any(|c| c.eq_ignore_ascii_case(n))
+        })
+        .map(|(n, real)| format!(" The {n} folder of the user is {real}. Use exactly this path."))
+        .unwrap_or_default()
+}
+
+/// The ones that are not in the user's home any more (the user or OneDrive moved them).
+fn moved_folders() -> Vec<(&'static str, String)> {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    user_folders()
+        .into_iter()
+        .filter(|(n, real)| !real.eq_ignore_ascii_case(&format!("{home}\\{n}")))
+        .collect()
+}
+
+/// Models write `$env:USERPROFILE\Downloads` although the system note has the real folder. A moved folder often leaves an
+/// empty one there, so the model gets no files and no error, and tries again and again. Full paths stay as they are.
+/// shortcut: a real folder with a space is only put in right after a quote, where it cannot break the command.
+fn real_folders(command: &str, moved: &[(&str, String)]) -> String {
+    let mut out = command.to_string();
+    for (name, real) in moved {
+        for home in [
+            "$env:USERPROFILE",
+            "${env:USERPROFILE}",
+            "$($env:USERPROFILE)",
+            "%USERPROFILE%",
+            "$HOME",
+            "~",
+        ] {
+            for sep in ['\\', '/'] {
+                let find = format!("{home}{sep}{name}").to_ascii_lowercase();
+                let mut from = 0;
+                while let Some(at) = out.to_ascii_lowercase()[from..]
+                    .find(&find)
+                    .map(|i| i + from)
+                {
+                    let end = at + find.len();
+                    let before = out[..at].chars().next_back();
+                    let after = out[end..].chars().next();
+                    let part = |c: Option<char>| {
+                        c.is_some_and(|c| c.is_alphanumeric() || "_-.".contains(c))
+                    };
+                    let quoted = matches!(before, Some('"' | '\''));
+                    if part(after)
+                        || part(before)
+                        || (!quoted && real.contains([' ', '(', ')', '&', '\'', ',']))
+                    {
+                        from = end;
+                        continue;
+                    }
+                    out.replace_range(at..end, real);
+                    from = at + real.len();
+                }
+            }
+        }
+    }
+    out
+}
+
 fn system_info(root: &Path) -> String {
     let nt = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     let build: u32 = crate::win::reg_text(true, nt, "CurrentBuild")
@@ -1440,37 +1547,21 @@ fn shell() -> PathBuf {
     on_path("pwsh.exe").unwrap_or_else(|| PathBuf::from("powershell.exe"))
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let n = (c[0] as u32) << 16
-            | (*c.get(1).unwrap_or(&0) as u32) << 8
-            | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            out.push(if i <= c.len() {
-                T[(n >> (18 - 6 * i) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
-}
-
 async fn run_shell(command: &str, timeout_s: u64, dir: &Path) -> Result<String, String> {
-    // -EncodedCommand: the command reaches PowerShell as it is, with no quoting rules in between.
+    // From the environment: the command reaches PowerShell as it is, with no quoting rules in between. Not with
+    // -EncodedCommand: it writes errors as XML, and small models could not read them.
     let script = format!(
-        "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n{command}"
+        "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n{command}\nif (-not $?) {{ exit 1 }}"
     );
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut cmd = tokio::process::Command::new(shell());
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
-        "-EncodedCommand",
-        &base64(&utf16),
+        "-Command",
+        ". ([scriptblock]::Create($env:HEY_COMMAND))",
     ])
+    .env("HEY_COMMAND", script)
+    .env("NO_COLOR", "1") // no color codes in the errors of PowerShell 7
     .current_dir(dir)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
@@ -1491,7 +1582,7 @@ async fn run_shell(command: &str, timeout_s: u64, dir: &Path) -> Result<String, 
         Ok(r) => r.map_err(|e| format!("Error: {e}"))?,
         Err(_) => {
             return Err(format!(
-                "Error: the command did not finish in {timeout_s} s and was stopped."
+                "Error: the command did not finish in {timeout_s} s and was stopped. Do not run it again like this: use a smaller folder, or a higher timeout_s."
             ));
         }
     };
@@ -1546,6 +1637,92 @@ mod tests {
     }
 
     #[test]
+    fn the_note_has_the_place_only_when_it_is_set() {
+        let with = base_note(true, Some("Karachi, Pakistan"));
+        assert!(with.contains("The user is in Karachi, Pakistan."), "{with}");
+        assert!(!base_note(true, None).contains("The user is in"));
+    }
+
+    #[test]
+    fn a_wrong_folder_path_names_the_right_one() {
+        let f = vec![("Downloads", r"D:\Real\Downloads".to_string())];
+        let hint = |p: &str| folder_hint(Path::new(p), &f);
+        assert!(hint(r"C:\Users\Jo\downloads").contains(r"is D:\Real\Downloads."));
+        assert!(hint(r"D:\work\Downloads\a.txt").contains(r"D:\Real\Downloads"));
+        assert_eq!(hint(r"D:\Real\Downloads\no.txt"), "");
+        assert_eq!(hint(r"C:\Users\Jo\Music"), "");
+    }
+
+    #[test]
+    fn a_moved_folder_is_put_into_the_command() {
+        let to = |p: &str| vec![("Downloads", p.to_string())];
+        let d = to(r"D:\My\Downloads");
+        for (c, want) in [
+            (
+                r#"dir "$env:USERPROFILE\Downloads" -File"#,
+                r#"dir "D:\My\Downloads" -File"#,
+            ),
+            (
+                r"dir $HOME/downloads\a; dir ~\Downloads",
+                r"dir D:\My\Downloads\a; dir D:\My\Downloads",
+            ),
+            (
+                r#"dir "%UserProfile%\Downloads\*""#,
+                r#"dir "D:\My\Downloads\*""#,
+            ),
+            (
+                r"dir $HOME\Downloads2; dir C:\Users\me\Downloads",
+                r"dir $HOME\Downloads2; dir C:\Users\me\Downloads",
+            ),
+        ] {
+            assert_eq!(real_folders(c, &d), want);
+        }
+        let space = to(r"D:\One Drive\Downloads");
+        assert_eq!(
+            real_folders(r#"dir "$HOME\Downloads""#, &space),
+            r#"dir "D:\One Drive\Downloads""#
+        );
+        assert_eq!(
+            real_folders(r"dir $HOME\Downloads", &space),
+            r"dir $HOME\Downloads"
+        );
+        assert_eq!(real_folders(r"dir é$HOME\x", &[]), r"dir é$HOME\x");
+    }
+
+    #[tokio::test]
+    async fn shell_errors_are_plain_text() {
+        let dir = std::env::temp_dir();
+        let t = run_shell("Get-ChildItem C:/no_such_dir", 60, &dir)
+            .await
+            .unwrap();
+        assert!(
+            t.starts_with("exit code 1") && t.contains("C:\\no_such_dir"),
+            "{t}"
+        );
+        assert!(!t.contains("CLIXML") && !t.contains('\x1b'), "{t}");
+        let t = run_shell("cmd /c exit 3; 'é \"q\"'", 60, &dir)
+            .await
+            .unwrap();
+        assert_eq!(t, "exit code 0\né \"q\"");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_command_counts_as_failed() {
+        let r = run_shell("Start-Sleep 20", 1, &std::env::temp_dir()).await;
+        let text = r.unwrap_or_else(|e| e);
+        assert!(
+            is_failure(&text) && text.contains("smaller folder"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn failures_are_errors_and_bad_exit_codes() {
+        assert!(is_failure("Error: x") && is_failure("exit code 1\nno"));
+        assert!(!is_failure("exit code 0\nok") && !is_failure("a.txt"));
+    }
+
+    #[test]
     fn schemas_cover_every_tool_name() {
         let names: Vec<String> = schemas()
             .as_array()
@@ -1579,11 +1756,9 @@ mod tests {
     }
 
     #[test]
-    fn glob_and_base64_and_cap() {
+    fn glob_and_cap() {
         assert!(glob("*.PDF", "report.pdf") && glob("rep?rt*", "Report-1.txt") && glob("*", "x"));
         assert!(!glob("*.pdf", "report.pdf.txt") && !glob("a?c", "ac"));
-        assert_eq!(base64(b"hi!"), "aGkh");
-        assert_eq!(base64(b"hi"), "aGk=");
         let big = "é".repeat(20_000);
         let c = cap(big.clone());
         assert!(c.len() < big.len() && c.contains("bytes cut"));

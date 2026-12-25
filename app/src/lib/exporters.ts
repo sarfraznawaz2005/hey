@@ -3,37 +3,19 @@ import type { Chat, Message } from "./types";
 
 const roleName = (r: string) => (r === "user" ? "You" : r === "assistant" ? "Assistant" : "System");
 
+const textOf = (m: Message) => m.content || (m.stats?.error ? `(No answer: ${m.stats.error.message})` : "");
+
 /** `imagesDir`: the pictures folder, so picture links point at the files (PLAN 15.2). */
 export function toMarkdown(chat: Chat, msgs: Message[], imagesDir = ""): string {
   const out = [`# ${chat.title}`, ""];
   if (chat.model) out.push(`Model: ${chat.model}`, "");
   if (chat.system_prompt) out.push(`## System`, "", chat.system_prompt, "");
-  for (const m of msgs) out.push(`## ${roleName(m.role)}`, "", imagesDir ? fileLinks(m.content, imagesDir) : m.content, "");
+  for (const m of msgs) out.push(`## ${roleName(m.role)}`, "", imagesDir ? fileLinks(textOf(m), imagesDir) : textOf(m), "");
   return out.join("\n");
 }
 
 export function toText(chat: Chat, msgs: Message[]): string {
-  return [chat.title, "", ...msgs.flatMap((m) => [`${roleName(m.role)}:`, m.content, ""])].join("\n");
-}
-
-/** Hey JSON: the chat and every message with all kept answer versions. */
-export function toJson(chat: Chat, msgs: Message[]): string {
-  return JSON.stringify({ hey_export: 1, chat, messages: msgs }, null, 2);
-}
-
-/** Reads Hey JSON. Throws a clear message for other files. */
-export function parseImport(text: string): { chat: Chat; messages: Message[] } {
-  let v: { hey_export?: number; chat?: Chat; messages?: Message[] };
-  try {
-    v = JSON.parse(text);
-  } catch {
-    throw new Error("This file is not JSON. Import takes a Hey JSON export.");
-  }
-  if (v.hey_export !== 1 || !v.chat || !Array.isArray(v.messages)) throw new Error("This JSON is not a Hey chat export.");
-  for (const m of v.messages)
-    if (!["user", "assistant", "system"].includes(m.role) || typeof m.content !== "string") throw new Error("A message in this file is broken.");
-  const chat = { ...v.chat, id: 0, pinned: false };
-  return { chat, messages: v.messages.map((m) => ({ ...m, id: 0, chat_id: 0 })) };
+  return [chat.title, "", ...msgs.flatMap((m) => [`${roleName(m.role)}:`, textOf(m), ""])].join("\n");
 }
 
 /** Plain text from markdown, for "Copy as text". */

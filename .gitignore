@@ -8,6 +8,8 @@ node_modules
 /models
 /image-models
 /voice-models
+/formula-models
+/search-model
 *.gguf
 *.safetensors
 *.part

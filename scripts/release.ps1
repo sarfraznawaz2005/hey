@@ -65,6 +65,7 @@ $zip = "$dist\Hey-$Version-windows-x64.zip"
 foreach ($d in '', 'cli\', 'engine\llama\', 'engine\sd\', 'engine\whisper\') {
     foreach ($f in $VcFiles) { if (-not (Test-Path "$dist\Hey\$d$f")) { Stop-Release "$d$f is missing: Hey would not start on every PC." } }
 }
+if (-not (Test-Path "$dist\Hey\engine\llama\ggml-cpu-haswell.original")) { Stop-Release 'The original llama.cpp file is missing. Delete the folder engine\llama and run this again.' }
 $tar = "$env:SystemRoot\System32\tar.exe"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 & $tar -a -cf $zip -C $dist Hey/Hey.exe Hey/README.txt Hey/LICENSES Hey/cli Hey/engine/llama Hey/engine/sd Hey/engine/whisper Hey/engine/ocr @($VcFiles | ForEach-Object { "Hey/$_" })

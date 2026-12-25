@@ -217,6 +217,18 @@ async fn the_loop_stops_at_20_steps() {
 }
 
 #[tokio::test]
+async fn the_same_failed_step_is_not_run_again_and_hey_stops() {
+    let miss = || tool("read_file", r#"{"path": "none.txt"}"#);
+    let t = setup("again", vec![miss(), miss(), miss(), text("never")]).await;
+    let o = t.hey(&["-x", "read it"]).await;
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("same failed step"), "{}", err(&o));
+    let b = t.bodies();
+    assert_eq!(b.len(), 3);
+    assert!(tool_results(&b[2])[1].contains("it was not run again"));
+}
+
+#[tokio::test]
 async fn bad_arguments_get_one_retry_then_a_clear_error() {
     let t = setup(
         "bad",

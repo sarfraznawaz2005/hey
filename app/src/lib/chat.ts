@@ -18,10 +18,11 @@ const pad = (n: number) => String(n).padStart(2, "0");
 /** Start of every system message (PLAN 24): who the model is, and where the answer shows. Nothing in it changes from
  *  day to day, or the model would read it and the tool lists again. Like the CLI's `base_note`.
  *  `tools` = tools are in this request; the tools note then says what they can do. */
-export const baseNote = (tools = false) =>
-  "You are Hey, an assistant running offline on the user's Windows PC." +
+export const baseNote = (tools = false, place = "") =>
+  "You are Hey, an assistant running offline on the user's Windows PC. Your name is Hey: when the user asks who or what you are, say that you are Hey." +
   (tools ? "" : " You have no internet access in this chat, so say so when asked for live information.") +
-  " Your answer is shown with Markdown and math (LaTeX) support.";
+  " Your answer is shown with Markdown and math (LaTeX) support." +
+  (place.trim() && ` The user is in ${place.trim()}. For news, weather and prices, use this place, also in the words of a web search (for example "news ${place.trim()}"). Do not mention it otherwise.`);
 
 /** Models do not know the date. A question and its answer before the first message of each day tell it (PLAN 39), like
  *  `add_date` in the CLI. The day comes from the time the message was sent, so old messages never change and are not
@@ -46,12 +47,12 @@ export const thinkLevel = (chat: Chat, kind: ModelInfo["capabilities"]["thinking
 
 /** OpenAI request body for this chat. `history` ends with the message to answer (or to continue).
  *  `steps` = the request has tools: the tool calls of earlier answers go in too. */
-export function buildBody(chat: Chat, history: Message[], model: ModelInfo | undefined, loadAnyway = false, now = new Date(), tools = false, steps = tools): Record<string, unknown> {
+export function buildBody(chat: Chat, history: Message[], model: ModelInfo | undefined, loadAnyway = false, now = new Date(), tools = false, steps = tools, place = ""): Record<string, unknown> {
   const messages: Record<string, unknown>[] = [];
-  messages.push({ role: "system", content: [baseNote(tools), chat.system_prompt?.trim()].filter(Boolean).join("\n\n") });
+  messages.push({ role: "system", content: [baseNote(tools, place), chat.system_prompt?.trim()].filter(Boolean).join("\n\n") });
   let day = "";
   for (const [i, m] of history.entries()) {
-    if (m.role === "system") continue;
+    if (m.role === "system" || (m.stats?.error && !m.content)) continue; // a failed answer: only its error is there
     const d = i === history.length - 1 || !m.created_at ? now : new Date(m.created_at);
     if (m.role === "user" && d.toDateString() !== day) {
       day = d.toDateString();
@@ -67,8 +68,12 @@ export function buildBody(chat: Chat, history: Message[], model: ModelInfo | und
   if (think === "off") body.chat_template_kwargs = { enable_thinking: false };
   else if (think) body.reasoning_effort = think; // the engine turns it into a token limit (validate.rs)
   if (loadAnyway) body.hey_load_anyway = true;
+  if (chat.params.read_all) body.hey_read_all = true;
   return body;
 }
+
+/** Start of the engine's note when the model got only parts of a long file (quick.rs). */
+export const QUICK_READ = "Quick read:";
 
 /** The stats line values, taken from llama-server `timings` and `usage` (PLAN 8.3). */
 export function statsFrom(timings: Record<string, number> | null, usage: Record<string, number> | null, thinkingMs: number | null, finish: string | null): Stats {
@@ -110,4 +115,24 @@ export function dayGroup(ms: number, now = Date.now()): "Today" | "Yesterday" | 
   if (ms >= start.getTime()) return "Today";
   if (ms >= start.getTime() - 86_400_000) return "Yesterday";
   return "Earlier";
+}
+
+/** A read this long gets an info bubble. */
+const SLOW_MS = 15_000;
+export type SlowRead = { tokens: number; end: number };
+
+/** How long the model still reads, from its own speed in this read: so it fits any model and any PC. Null = quick, or not known yet. */
+export function slowRead(p: { total: number; cache: number; processed: number; time_ms: number }, before: SlowRead | undefined, now = Date.now()): SlowRead | undefined {
+  const done = p.processed - p.cache;
+  if (done <= 0 || p.time_ms < 1000) return before;
+  const perToken = p.time_ms / done;
+  const tokens = p.total - p.cache;
+  return before || tokens * perToken > SLOW_MS ? { tokens: Math.max(tokens, before?.tokens ?? 0), end: now + (p.total - p.processed) * perToken } : undefined;
+}
+
+export function timeLeft(ms: number): string {
+  if (ms < 8000) return "Almost done.";
+  if (ms < 55_000) return `About ${Math.ceil(ms / 10_000) * 10} seconds left.`;
+  const min = Math.max(1, Math.round(ms / 60_000));
+  return `About ${min} minute${min === 1 ? "" : "s"} left.`;
 }

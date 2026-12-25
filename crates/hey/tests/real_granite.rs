@@ -195,24 +195,13 @@ async fn granite_suite() {
         (st, v["error"]["code"].as_str()),
         (400, Some("invalid_parameter"))
     );
-    let long = "rain cloud water ".repeat(4000);
-    let (st, _, v) = post(
-        "/v1/chat/completions",
-        json!({"model": GRANITE, "max_tokens": 4, "messages": [{"role": "user", "content": long}]}),
-    )
-    .await;
-    assert_eq!(
-        (st, v["error"]["code"].as_str()),
-        (400, Some("context_length_exceeded")),
-        "{v}"
-    );
     let (st, _, v) = post("/v1/embeddings", json!({"model": GRANITE, "input": "x"})).await;
     assert_eq!(
         (st, v["error"]["code"].as_str()),
         (400, Some("unsupported_endpoint"))
     );
     step(
-        "error rows: 404 model_not_found, 400 unsupported_input (image to Granite), 400 invalid_parameter, 400 context_length_exceeded, 400 unsupported_endpoint",
+        "error rows: 404 model_not_found, 400 unsupported_input (image to Granite), 400 invalid_parameter, 400 unsupported_endpoint",
     );
 
     // CLI exit codes.

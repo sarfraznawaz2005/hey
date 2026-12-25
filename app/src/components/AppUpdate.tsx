@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { appUpdate, type AppUpdateInfo } from "../lib/api";
 import { Row } from "./SettingsPage";
-import { Button } from "./ui";
+import { Button, LiveText } from "./ui";
 
 /** Settings > About: this version, a newer one on GitHub, and the Update button (PLAN 43). */
 export function AppUpdate({ version }: { version: string }) {
@@ -39,7 +39,7 @@ export function AppUpdate({ version }: { version: string }) {
     : checked ? "This is the newest version." : null;
   return (
     <>
-      <Row label="Hey" hint={<>Runs MoE models on this PC. Chats and settings stay on this PC.<span role="status" className="block">{text}</span></>}>
+      <Row label="Hey" hint={<>Runs MoE models on this PC. Chats and settings stay on this PC.<LiveText text={text} busy={running} /></>}>
         <span className="text-sm text-muted">{version}</span>
         {r ? <Button disabled={running} onClick={() => act(appUpdate.install)}>Update to {r.version} ({Math.round(r.size / 1e6)} MB)</Button>
           : <Button disabled={checking} onClick={check}>{checking ? "Checking…" : "Check for updates"}</Button>}

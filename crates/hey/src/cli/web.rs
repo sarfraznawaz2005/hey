@@ -7,6 +7,8 @@ use std::time::Duration;
 /// Search keys and the service addresses (tests point them at a fake server).
 #[derive(Clone)]
 pub struct Web {
+    /// Where the user is (setting `location`): goes into searches that name nothing else.
+    pub place: Option<String>,
     pub exa_key: Option<String>,
     pub tavily_key: Option<String>,
     pub exa_url: String,
@@ -19,6 +21,7 @@ pub struct Web {
 impl Default for Web {
     fn default() -> Self {
         Web {
+            place: None,
             exa_key: None,
             tavily_key: None,
             exa_url: "https://api.exa.ai/search".into(),
@@ -581,9 +584,113 @@ pub fn entities(s: &str) -> String {
     out
 }
 
+/// "top news today" yes, "Tesla news" no. Small models copy the user's words and leave the place out.
+/// shortcut: English words only, add a language when users ask for it.
+pub fn is_general(query: &str) -> bool {
+    const TOPIC: &[&str] = &[
+        "news",
+        "headline",
+        "headlines",
+        "weather",
+        "forecast",
+        "temperature",
+    ];
+    const FILLER: &[&str] = &[
+        "s",
+        "the",
+        "is",
+        "what",
+        "whats",
+        "how",
+        "of",
+        "for",
+        "in",
+        "on",
+        "and",
+        "a",
+        "me",
+        "top",
+        "latest",
+        "breaking",
+        "major",
+        "main",
+        "current",
+        "currently",
+        "recent",
+        "important",
+        "biggest",
+        "local",
+        "live",
+        "today",
+        "todays",
+        "tomorrow",
+        "tonight",
+        "now",
+        "right",
+        "this",
+        "day",
+        "week",
+        "morning",
+        "story",
+        "stories",
+        "update",
+        "updates",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let q = query.to_lowercase();
+    let words: Vec<&str> = q
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| TOPIC.contains(w))
+        && words
+            .iter()
+            .all(|w| TOPIC.contains(w) || FILLER.contains(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_searches_without_a_subject_get_the_place() {
+        for q in [
+            "top news today",
+            "today's top news 2026-12-25",
+            "Weather",
+            "major news headlines December 2026",
+        ] {
+            assert!(is_general(q), "{q}");
+        }
+        for q in [
+            "Tesla news",
+            "weather in Lahore",
+            "today",
+            "news Lisbon",
+            "newest Python version",
+            "آج کی خبریں news",
+        ] {
+            assert!(!is_general(q), "{q}");
+        }
+    }
     use axum::{
         Router,
         extract::Form,

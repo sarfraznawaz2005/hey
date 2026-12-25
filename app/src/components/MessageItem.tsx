@@ -1,15 +1,16 @@
-import { useEffect, useState } from "react";
-import { Brain, ChevronDown, ChevronLeft, ChevronRight, Copy, Dices, Download, FastForward, FileText, Image as ImageIcon, Images, Pencil, RefreshCw, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Brain, ChevronDown, ChevronLeft, ChevronRight, Copy, Dices, Download, FastForward, FileText, Image as ImageIcon, Images, Info, Pencil, RefreshCw, Trash2, Volume2, VolumeX, X } from "lucide-react";
 import { Markdown, CopyButton } from "./Markdown";
 import { Button, IconButton, Modal, Tip } from "./ui";
 import { images, savePicture, type ImageJob } from "../lib/api";
 import { progressOf, splitImages, type Picture } from "../lib/images";
-import { splitAttachments, STATS_HELP, statsLine } from "../lib/chat";
+import { splitAttachments, STATS_HELP, statsLine, QUICK_READ } from "../lib/chat";
 import { plainText } from "../lib/exporters";
 import type { Message } from "../lib/types";
 import { cn } from "../lib/cn";
+import { canSpeak, readAloud, speakable, stopReading } from "../lib/speech";
 
-function Thinking({ text, seconds, live }: { text: string; seconds?: number; live: boolean }) {
+function Thinking({ text, seconds, short, live }: { text: string; seconds?: number; short?: boolean; live: boolean }) {
   const [open, setOpen] = useState(false);
   const shown = live || open;
   return (
@@ -20,12 +21,35 @@ function Thinking({ text, seconds, live }: { text: string; seconds?: number; liv
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-muted hover:text-ink"
       >
         <Brain size={15} />
-        <span className={cn(live && "animate-pulse")}>{live ? "Thinking…" : `Thought for ${(seconds ?? 0).toFixed(1)} s`}</span>
+        <span className={cn(live && "animate-pulse")}>{short ? "Short thought to choose a tool" : live ? "Thinking…" : `Thought for ${(seconds ?? 0).toFixed(1)} s`}</span>
         <ChevronDown size={15} className={cn("ml-auto transition-transform", shown && "rotate-180")} />
       </button>
       {/* No height limit and no scrollbars: the box grows with the text, and long words (URLs) wrap too. */}
       {shown && <div data-testid="thinking-text" className="border-t border-line px-3 py-2 text-sm whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">{text}</div>}
     </div>
+  );
+}
+
+/** Reads the answer with a Windows voice. It stops on a second click, for a new answer, and when the message goes away. */
+function ReadAloud({ text, busy }: { text: string; busy: boolean }) {
+  const any = useMemo(() => !!speakable(text), [text]);
+  const [on, setOn] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const live = useRef(false);
+  live.current = on;
+  useEffect(() => { if (busy && live.current) stopReading(); }, [busy]);
+  useEffect(() => () => { if (live.current) stopReading(); }, []);
+  const start = () => {
+    setNote(null);
+    setOn(true);
+    readAloud(text, (err) => { setOn(false); setNote(err ?? null); });
+  };
+  if (!any) return null;
+  return (
+    <>
+      <IconButton label={on ? "Stop reading" : "Read aloud"} active={on} disabled={busy} onClick={on ? stopReading : start}>{on ? <VolumeX size={14} /> : <Volume2 size={14} />}</IconButton>
+      {note && <span role="status">{note}</span>}
+    </>
   );
 }
 
@@ -115,11 +139,13 @@ type Props = {
   onEdit: (text: string) => void;
   onDelete: () => void;
   onContinue: () => void;
+  /** Answer again after reading the whole file. */
+  onReadAll?: () => void;
   /** Make variations / a new seed for a picture in this message. */
   onPicture?: (prompt: string, opts: { n?: number }) => void;
 };
 
-export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwitch, onEdit, onDelete, onContinue, onPicture }: Props) {
+export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwitch, onEdit, onDelete, onContinue, onReadAll, onPicture }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const n = msg.versions.length;
 
@@ -159,20 +185,28 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
 
   const { pictures, text } = splitImages(msg.content);
   const stats = statsLine(msg.stats);
+  /** Only the error is there; App shows it with Retry. */
+  const failed = !!msg.stats?.error && !msg.content;
   const cut = msg.stats?.finish === "length" || msg.stats?.finish === "stopped" || msg.stats?.finish === "error";
   return (
     <div className="group" data-testid="msg-assistant">
-      {msg.reasoning && <Thinking text={msg.reasoning} seconds={msg.stats?.thinking_s} live={!!streaming && !msg.content} />}
+      {msg.stats?.note && (
+        <p role="note" className="mb-3 flex items-start gap-2 rounded-lg border border-accent/25 bg-accent-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-accent" /> <span>{msg.stats.note}{isLast && !streaming && onReadAll && msg.stats.note.includes(QUICK_READ) && <> <button disabled={busy} onClick={onReadAll} className="font-medium text-accent underline disabled:opacity-50">Read everything (slow)</button></>}</span></p>
+      )}
+      {msg.reasoning && <Thinking text={msg.reasoning} seconds={msg.stats?.thinking_s} short={msg.stats?.tool_thought} live={!!streaming && !msg.content} />}
       {!!msg.stats?.tools?.length && (
         <ul className="mb-2 space-y-0.5 text-xs text-muted" aria-label="Tool steps">
-          {msg.stats.tools.map((t, i) => <li key={i} className="truncate font-mono">· {t}</li>)}
+          {msg.stats.tools.map((t, i) => {
+            const [name] = /^[\w-]+/.exec(t) ?? [""]; // each step starts with the name of its tool
+            return <li key={i} className="truncate font-mono">· <span className="font-medium text-accent">{name}</span>{t.slice(name.length)}</li>;
+          })}
         </ul>
       )}
       {msg.stats?.picture_from && pictures.length > 0 && (
         <p className="mb-1 flex items-center gap-1.5 text-xs text-muted" data-testid="picture-from"><Images size={13} className="shrink-0" /> <span className="truncate">{msg.stats.picture_from}</span></p>
       )}
       {pictures.map((p) => <PictureCard key={p.file} pic={p} busy={busy} onPicture={onPicture} />)}
-      {text ? <Markdown text={text} /> : streaming || pictures.length ? null : <p className="text-sm text-muted italic">(empty answer)</p>}
+      {text ? <Markdown text={text} /> : streaming || failed || pictures.length ? null : <p className="text-sm text-muted italic">(empty answer)</p>}
       {streaming && text && <span className="ml-0.5 inline-block h-4 w-2 animate-pulse rounded-sm bg-ink/60 align-middle" aria-hidden />}
       {!streaming && (
         <div className="mt-2 flex flex-wrap items-center gap-1 text-xs text-muted">
@@ -183,14 +217,15 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
               <IconButton label="Next version" disabled={busy || msg.active >= n - 1} onClick={() => onSwitch(msg.active + 1)}><ChevronRight size={14} /></IconButton>
             </span>
           )}
-          <CopyButton text={msg.content} label="Copy" />
-          <CopyButton text={plainText(msg.content)} label="Copy text" />
-          {isLast && <IconButton label="Regenerate" disabled={busy} onClick={onRegenerate}><RefreshCw size={14} /></IconButton>}
-          {isLast && cut && <IconButton label="Continue the answer" disabled={busy} onClick={onContinue}><FastForward size={14} /></IconButton>}
+          {!failed && <CopyButton text={msg.content} label="Copy" />}
+          {!failed && <CopyButton text={plainText(msg.content)} label="Copy text" />}
+          {!failed && canSpeak && <ReadAloud text={text} busy={busy} />}
+          {isLast && !failed && <IconButton label="Regenerate" disabled={busy} onClick={onRegenerate}><RefreshCw size={14} /></IconButton>}
+          {isLast && cut && !failed && <IconButton label="Continue the answer" disabled={busy} onClick={onContinue}><FastForward size={14} /></IconButton>}
           <IconButton label="Delete message" disabled={busy} onClick={onDelete}><Trash2 size={14} /></IconButton>
           {stats && <Tip text={STATS_HELP}><span className="ml-2 tabular-nums" data-testid="stats">{stats}</span></Tip>}
           {msg.stats?.finish === "stopped" && <span className="ml-2">· stopped</span>}
-          {msg.stats?.finish === "error" && <span className="ml-2">· not complete</span>}
+          {msg.stats?.finish === "error" && !failed && <span className="ml-2">· not complete</span>}
           {msg.stats?.finish === "length" && <span className="ml-2">· cut off at the token limit</span>}
         </div>
       )}

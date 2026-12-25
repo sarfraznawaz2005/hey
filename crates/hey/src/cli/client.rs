@@ -49,7 +49,7 @@ async fn healthy(http: &reqwest::Client, base: &str) -> bool {
         Ok(r) if r.status().is_success() => r
             .json::<serde_json::Value>()
             .await
-            .is_ok_and(|v| v["app"] == "hey"),
+            .is_ok_and(|v| v["app"] == hey_core::paths::health_name()),
         _ => false,
     }
 }
@@ -69,7 +69,7 @@ pub fn is_hey(port: u16) -> bool {
     let ask = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     s.write_all(ask.as_bytes()).is_ok()
         && s.take(4096).read_to_string(&mut text).is_ok()
-        && text.contains(r#""app":"hey""#)
+        && text.contains(&format!(r#""app":"{}""#, hey_core::paths::health_name()))
 }
 
 /// The running engine, if any. Does not start one.

@@ -23,12 +23,14 @@ pub fn router(e: Arc<Engine>) -> Router {
     Router::new()
         .route(
             "/health",
-            get(|| async { Json(json!({"status": "ok", "app": "hey"})) }),
+            get(|| async { Json(json!({"status": "ok", "app": hey_core::paths::health_name()})) }),
         )
         .route("/hey/status", get(status))
         .route("/hey/lease", post(lease))
         .route("/hey/unload", post(unload))
         .route("/hey/shutdown", post(shutdown))
+        .route("/hey/read-texts", get(read_texts))
+        .route("/hey/read-texts/delete", post(read_texts_delete))
         .route("/hey/downloads", get(downloads_list).post(downloads_start))
         .route("/hey/downloads/action", post(downloads_action))
         .route("/hey/hf/files", get(hf_files))
@@ -40,7 +42,12 @@ pub fn router(e: Arc<Engine>) -> Router {
         .route("/hey/engine", get(super::update::info))
         .route("/hey/engine/check", post(super::update::check))
         .route("/hey/engine/update", post(super::update::start))
-        .route("/hey/engine/rollback", post(super::update::rollback))
+        .route("/hey/engine/pick", post(super::update::pick))
+        .route(
+            "/hey/engine/compare",
+            get(super::compare::info).post(super::compare::start),
+        )
+        .route("/hey/engine/compare/stop", post(super::compare::stop))
         .route("/v1/models", get(list_models))
         .route("/v1/images/generations", post(images::generations))
         .route("/hey/images", post(images::create))
@@ -341,7 +348,45 @@ async fn lease(State(e): E, body: Bytes) -> Response {
 
 async fn unload(State(e): E) -> Response {
     let ids = e.unload_all().await;
+    let ended = ids.iter().filter(|id| e.end_raise(id)).count();
+    if ended > 0
+        && let Err(err) = e.reload_preset().await
+    {
+        return err.into_response();
+    }
     Json(json!({"unloaded": ids})).into_response()
+}
+
+/// The size of Hey's temporary files: what models have read, and logs.
+async fn read_texts(State(e): E) -> Response {
+    let files = e.read_texts().into_iter().chain(crate::logs::files());
+    let bytes: u64 = files.map(|(_, n)| n).sum();
+    Json(json!({"bytes": bytes})).into_response()
+}
+
+/// Deletes what models have read from the disk. A loaded model writes its texts when it unloads, so that comes first.
+async fn read_texts_delete(State(e): E) -> Response {
+    super::prefix::yield_to(&e).await;
+    // While this ticket lives, no request starts a model.
+    let Ok(_ticket) = e.gate.try_enter("#read-texts") else {
+        let text = "A model is working. Wait for the answer or stop it, then try again.";
+        return ApiError::new(409, "busy", text).into_response();
+    };
+    unload(State(e.clone())).await;
+    e.rules.lock().unwrap().clear();
+    let mut failed = String::new();
+    for (f, _) in e.read_texts() {
+        if let Err(err) = std::fs::remove_file(&f) {
+            failed = format!("Cannot delete {}: {err}", f.display());
+        }
+    }
+    for (f, _) in crate::logs::files() {
+        let _ = std::fs::remove_file(f); // a log in use stays
+    }
+    if !failed.is_empty() {
+        return ApiError::new(500, "delete_failed", failed).into_response();
+    }
+    read_texts(State(e.clone())).await
 }
 
 async fn shutdown(State(e): E) -> Response {
@@ -444,10 +489,10 @@ async fn hf_files(
 ) -> Response {
     let repo = q.get("repo").map(String::as_str).unwrap_or("");
     match downloads::hf_files(&e.http_out, repo).await {
-        Ok((sha, mut files)) => {
+        Ok((sha, mut files, info)) => {
             // The Models page browses chat models: .gguf only.
             files.retain(|f| f.file.to_ascii_lowercase().ends_with(".gguf"));
-            Json(json!({"repo": repo, "commit": sha, "files": files})).into_response()
+            Json(json!({"repo": repo, "commit": sha, "files": files, "info": info})).into_response()
         }
         Err(msg) => ApiError::new(400, "invalid_request", msg).into_response(),
     }
@@ -558,8 +603,11 @@ async fn model_update(State(e): E, body: Bytes) -> Response {
         live.api_default_model = s.api_default_model;
     }
     // A new context goes into the preset; llama-server unloads the model if it runs with the old one.
-    if ctx_changed && let Err(err) = e.reload_preset().await {
-        return err.into_response();
+    if ctx_changed {
+        e.end_raise(id); // the user's new number counts now
+        if let Err(err) = e.reload_preset().await {
+            return err.into_response();
+        }
     }
     Json(json!({"ok": true, "reloaded": ctx_changed})).into_response()
 }
@@ -578,8 +626,13 @@ async fn settings_reload(State(e): E) -> Response {
         (*live, restart) = reload_merge(&live, new);
         (restart, live.default_ctx != old_ctx)
     };
-    if ctx_changed && let Err(err) = e.reload_preset().await {
-        return err.into_response();
+    if ctx_changed {
+        for m in e.models() {
+            e.end_raise(&m.id);
+        }
+        if let Err(err) = e.reload_preset().await {
+            return err.into_response();
+        }
     }
     Json(json!({"ok": true, "restart": restart})).into_response()
 }
@@ -774,21 +827,65 @@ async fn send_upstream(
 
 /// Gets the model ready: reload with a bigger context if asked, else load if needed.
 async fn prepare(
-    e: &Engine,
+    e: &Arc<Engine>,
     m: &Model,
     reload_ctx: Option<u32>,
+    raised: bool,
     timeout: Duration,
     on_tick: impl FnMut(u64),
 ) -> Result<(), ApiError> {
     if let Some(c) = reload_ctx {
-        e.ctx_override.lock().unwrap().insert(m.id.clone(), c);
-        if e.loaded().await.contains(&m.id) {
-            e.unload_and_wait(&m.id).await?;
-        }
-        e.reload_preset().await?;
+        set_ctx(e, m, c, raised, None).await?;
     }
     e.load_and_wait(m, timeout, on_tick).await
 }
+
+/// `raised`: Hey does it by itself, so it ends when the model unloads. `note`: the next answer tells it.
+async fn set_ctx(
+    e: &Arc<Engine>,
+    m: &Model,
+    c: u32,
+    raised: bool,
+    note: Option<String>,
+) -> Result<(), ApiError> {
+    let (e, id) = (e.clone(), m.id.clone());
+    if e.ctx_for(m) >= c {
+        return Ok(()); // another request did it while this one waited
+    }
+    // Its own task: an app that leaves in the middle must not leave half a change.
+    let work = async move {
+        if e.loaded().await.contains(&id) {
+            e.unload_and_wait(&id).await?;
+        }
+        let before = e.ctx_override.lock().unwrap().insert(id.clone(), c);
+        if raised {
+            let mut all = e.raised.lock().unwrap();
+            all.entry(id)
+                .or_insert(super::Raised { before, note: None })
+                .note = note;
+        }
+        e.reload_preset().await
+    };
+    tokio::spawn(work)
+        .await
+        .unwrap_or_else(|err| Err(ApiError::new(500, "engine_error", err.to_string())))
+}
+
+/// `proxy_inner` once more, now with the exact size of the prompt. Its own function, because it is called
+/// from inside `proxy_inner`.
+fn again(
+    e: Arc<Engine>,
+    headers: HeaderMap,
+    body: Bytes,
+    path: &'static str,
+    chat: bool,
+    tokens: u64,
+) -> futures_util::future::BoxFuture<'static, Result<Response, ApiError>> {
+    Box::pin(proxy_inner(e, headers, body, path, chat, Some(tokens)))
+}
+
+/// llama-server itself says something every 30 s too.
+const PING: Duration = Duration::from_secs(15);
 
 fn sse(text: String) -> Result<Bytes, std::io::Error> {
     Ok(Bytes::from(text))
@@ -801,10 +898,14 @@ async fn proxy(
     path: &'static str,
     chat: bool,
 ) -> Response {
-    match proxy_inner(e, headers, body, path, chat).await {
-        Ok(r) => r,
-        Err(err) => err.into_response(),
-    }
+    let first = proxy_inner(e.clone(), headers.clone(), body.clone(), path, chat, None).await;
+    let r = match first {
+        Err(ApiError {
+            tokens: Some(n), ..
+        }) => again(e, headers, body, path, chat, n).await,
+        r => r,
+    };
+    r.unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn proxy_inner(
@@ -813,6 +914,7 @@ async fn proxy_inner(
     body: Bytes,
     path: &'static str,
     chat: bool,
+    exact: Option<u64>,
 ) -> Result<Response, ApiError> {
     if e.llama_down.load(Ordering::SeqCst) {
         return Err(e.engine_err(
@@ -859,6 +961,21 @@ async fn proxy_inner(
         v.as_object_mut().unwrap().remove("hey_load_anyway") == Some(Value::Bool(true));
     let own_chat = chat && headers.contains_key("x-hey-client");
     let ahead = v.as_object_mut().unwrap().remove("hey_read_ahead") == Some(Value::Bool(true));
+    let read_all = v.as_object_mut().unwrap().remove("hey_read_all") == Some(Value::Bool(true));
+    // A graphics card reads a long file in seconds.
+    if own_chat && s.quick_read && !read_all && e.gpu.lock().unwrap().is_none() {
+        let budget = super::quick::budget(&model);
+        let note = e
+            .meaning
+            .shorten(&e, &mut v["messages"], budget, ahead)
+            .await;
+        if ahead && note.is_some() {
+            // The parts depend on the whole question, and that is not typed yet.
+            let last = v["messages"].as_array_mut().and_then(|m| m.last_mut());
+            last.map(|m| m["content"] = "".into());
+        }
+        warnings.extend(note);
+    }
     if !ahead {
         super::prefix::yield_to(&e).await;
     }
@@ -908,6 +1025,9 @@ async fn proxy_inner(
         .map(|(id, _)| id)
         .collect();
     let from_desktop = headers.get("x-hey-client").is_some_and(|c| c == "desktop");
+    if from_desktop && stream {
+        v["return_progress"] = true.into(); // the app shows how long a slow read takes
+    }
     if s.lock_model && !from_desktop {
         let busy = e.gate.state.lock().unwrap().other_active(&model.id);
         if let Some(other) = busy.or_else(|| others.first().map(|o| o.to_string())) {
@@ -920,6 +1040,13 @@ async fn proxy_inner(
         }
     }
 
+    // A raise ends when the model unloads, also when another model pushed it out.
+    let on = loaded || st.get(&model.id).is_some_and(|x| x == "loading");
+    // Not while the gate is busy: then another request may just now load it with more.
+    let idle = !e.gate.state.lock().unwrap().busy();
+    if !on && idle && e.end_raise(&model.id) {
+        e.reload_preset().await?;
+    }
     let cur_ctx = e.ctx_for(&model);
     let mut reload_ctx = None;
     if let Some(n) = want_ctx {
@@ -937,9 +1064,33 @@ async fn proxy_inner(
             ));
         }
     }
-    let ctx = reload_ctx.unwrap_or(cur_ctx);
+    // A request that needs more gets it by itself (PLAN 45). Hey's own chats leave out old questions instead when
+    // they are longer than 32768 (`fit`); only one very long message goes higher.
+    let mut raised = false;
+    let asked = reload_ctx;
+    if let Some(c) = super::fit::raise(&v, exact, reload_ctx.unwrap_or(cur_ctx)) {
+        let c = if own_chat && exact.is_none() {
+            c.min(32768)
+        } else {
+            c
+        };
+        let c = model.cap_ctx(c);
+        if exact.is_some_and(|n| n >= c as u64) {
+            return Err(ApiError::new(
+                400,
+                "context_length_exceeded",
+                format!("Prompt is {} tokens. This model can take {c} at most. Shorten the chat or use another model.", exact.unwrap_or(0)),
+            )
+            .param("messages"));
+        }
+        if c > reload_ctx.unwrap_or(cur_ctx) {
+            reload_ctx = Some(c);
+            raised = true;
+        }
+    }
+    let mut ctx = reload_ctx.unwrap_or(cur_ctx);
 
-    if !loaded || reload_ctx.is_some() {
+    while !loaded || reload_ctx.is_some() {
         // RAM check before a load (PLAN 6.5). Models that unload for this one free their RAM.
         // With models_max 2, one other model may stay: then only the smallest other one counts as freed
         // (llama-server drops the least recently used; the smallest is the safe guess).
@@ -967,7 +1118,27 @@ async fn proxy_inner(
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             free = crate::win::ram().1;
         }
+        if need > free + freed {
+            e.meaning.stop().await;
+            free = crate::win::ram().1;
+        }
         if !s.load_anyway && !load_anyway && need > free + freed {
+            // Less room, as long as the request fits. Only a guess: the normal context may do.
+            if raised {
+                let less = (ctx - 1) / 8192 * 8192;
+                let least = exact.unwrap_or(0) + 1024;
+                if less > asked.unwrap_or(cur_ctx) && less as u64 > least {
+                    (reload_ctx, ctx) = (Some(less), less);
+                    continue;
+                }
+                if exact.is_none() {
+                    (raised, reload_ctx, ctx) = (false, asked, asked.unwrap_or(cur_ctx));
+                    if loaded && asked.is_none() {
+                        break; // nothing to load
+                    }
+                    continue;
+                }
+            }
             let gb = |b: u64| format!("{:.1}", b as f64 / 1e9);
             return Err(ApiError::new(
                 507,
@@ -980,7 +1151,17 @@ async fn proxy_inner(
                 ),
             ));
         }
+        break;
     }
+    let mut note = raised.then(|| {
+        let text = format!(
+            "This chat needs more room, so Hey raised the context of {} to {ctx} tokens for now. Your setting stays {}.",
+            model.display_name(&s),
+            model.ctx(&s)
+        );
+        super::log(&text);
+        text
+    });
 
     if ahead {
         // A picture in the chat is not text: llama-server reads that chat when the message comes.
@@ -989,10 +1170,23 @@ async fn proxy_inner(
             .is_some_and(|m| m.iter().all(|x| !x["content"].is_array()));
         if own_chat && text_only {
             let wait = Duration::from_secs(s.load_timeout_secs as u64);
+            if raised {
+                let Ok(_ticket) = e.gate.try_enter(&format!("{}#reload", model.id)) else {
+                    return Ok(Json(json!({"ok": true})).into_response());
+                };
+                set_ctx(&e, &model, ctx, true, note.take()).await?;
+            }
             super::prefix::read_ahead(e, model, v, wait);
         }
         return Ok(Json(json!({"ok": true})).into_response());
     }
+
+    // A raise by the read-ahead is told with the real message.
+    let note = note.take().or_else(|| {
+        let mut all = e.raised.lock().unwrap();
+        all.get_mut(&model.id).and_then(|r| r.note.take())
+    });
+    warnings.extend(note);
 
     let with_headers = |mut r: Response, ct: Option<HeaderValue>, warnings: &[String]| {
         if let Some(ct) = ct {
@@ -1004,14 +1198,20 @@ async fn proxy_inner(
         r
     };
 
-    // Fast path: the model is ready and no other model is generating.
-    if loaded
-        && reload_ctx.is_none()
+    // Fast path: the model is ready and no other model is generating. A stream for the app goes the other way when
+    // the rules and tools are not read yet: only that way can say how long it takes.
+    let ready = loaded && reload_ctx.is_none();
+    if ready
+        && !(from_desktop && stream && super::prefix::cold(&e, &model, &v).await)
+        && !(stream && chat && !own_chat && super::prefix::rules_due(&e, &model, &v))
         && let Ok(ticket) = e.gate.try_enter(&model.id)
     {
         if own_chat {
             warnings.extend(super::fit::fit(&e, &model, &mut v, ctx).await);
-            super::prefix::ready(&e, &model, &v).await;
+            super::prefix::ready(&e, &model, &mut v, false, &|_| {}).await;
+        } else if chat {
+            super::prefix::settle(&e, &model).await;
+            super::prefix::rules(&e, &model, &mut v).await;
         }
         let r = send_upstream(&e, path, &v, ctx).await?;
         let ct = r.headers().get(header::CONTENT_TYPE).cloned();
@@ -1051,10 +1251,13 @@ async fn proxy_inner(
             .gate
             .enter(&gate_key, Duration::from_secs(5), |_| {})
             .await;
-        prepare(&e, &model, reload_ctx, timeout, |_| {}).await?;
+        prepare(&e, &model, reload_ctx, raised, timeout, |_| {}).await?;
         if own_chat {
             warnings.extend(super::fit::fit(&e, &model, &mut v, ctx).await);
-            super::prefix::ready(&e, &model, &v).await;
+            super::prefix::ready(&e, &model, &mut v, false, &|_| {}).await;
+        } else if chat {
+            super::prefix::settle(&e, &model).await;
+            super::prefix::rules(&e, &model, &mut v).await;
         }
         let r = send_upstream(&e, path, &v, ctx).await?;
         let ct = r.headers().get(header::CONTENT_TYPE).cloned();
@@ -1079,13 +1282,15 @@ async fn proxy_inner(
         if tx.is_closed() {
             return;
         }
-        let _ = tx
-            .send(sse(format!(
-                ": loading model {}, about {est} s\n\n",
-                model.id
-            )))
-            .await;
-        let ticked = prepare(&e, &model, reload_ctx, timeout, |waited| {
+        if !ready {
+            let _ = tx
+                .send(sse(format!(
+                    ": loading model {}, about {est} s\n\n",
+                    model.id
+                )))
+                .await;
+        }
+        let ticked = prepare(&e, &model, reload_ctx, raised, timeout, |waited| {
             let _ = tx.try_send(sse(format!(
                 ": loading model {}, {waited} s of about {est} s\n\n",
                 model.id
@@ -1099,9 +1304,36 @@ async fn proxy_inner(
                     if let Some(w) = super::fit::fit(&e, &model, &mut v, ctx).await {
                         let _ = tx.send(sse(format!(": warning: {w}\n\n"))).await;
                     }
+                    // `ready` reads only the start. The chat after it comes next, so it counts too.
+                    let mut rest = json!({"messages": v["messages"]});
+                    rest["messages"].as_array_mut().map(|m| m.remove(0));
+                    let rest = super::fit::guess(&rest);
+                    let say = |mut p: Value| {
+                        p["total"] = (p["total"].as_u64().unwrap_or(0) + rest).into();
+                        if from_desktop {
+                            let _ = tx.try_send(sse(format!(": progress {p}\n\n")));
+                        }
+                    };
                     tokio::select! {
-                        _ = super::prefix::ready(&e, &model, &v) => {}
+                        _ = super::prefix::ready(&e, &model, &mut v, false, &say) => {}
                         _ = tx.closed() => return, // the client left
+                    }
+                } else if chat {
+                    // Apps give up after some minutes of silence (AgentDesk: 5).
+                    let ping = async {
+                        loop {
+                            tokio::time::sleep(PING).await;
+                            let _ = tx.try_send(sse(": reading your message\n\n".into()));
+                        }
+                    };
+                    let read = async {
+                        super::prefix::settle(&e, &model).await;
+                        super::prefix::rules(&e, &model, &mut v).await;
+                    };
+                    tokio::select! {
+                        _ = read => {}
+                        _ = ping => {}
+                        _ = tx.closed() => return,
                     }
                 }
                 send_upstream(&e, path, &v, ctx).await
@@ -1121,9 +1353,30 @@ async fn proxy_inner(
                 }
             }
             Err(err) => {
+                let mut err = err;
+                if let (Some(n), None) = (err.tokens, exact) {
+                    drop(ticket);
+                    match again(e, headers, body, path, chat, n).await {
+                        Ok(r) => {
+                            if let Some(w) = r.headers().get("x-hey-warning") {
+                                let w = w.to_str().unwrap_or_default();
+                                let _ = tx.send(sse(format!(": warning: {w}\n\n"))).await;
+                            }
+                            let mut up = r.into_body().into_data_stream();
+                            while let Some(c) = up.next().await {
+                                if tx.send(c.map_err(std::io::Error::other)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+                        Err(e) => err = e,
+                    }
+                }
                 let _ = tx
                     .send(sse(format!("data: {}\n\ndata: [DONE]\n\n", err.body())))
                     .await;
+                return;
             }
         }
         drop(ticket);

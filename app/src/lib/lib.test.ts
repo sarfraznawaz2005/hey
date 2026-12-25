@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest";
 import { SseParser } from "./sse";
 import { STEPS, counted, verdict } from "./modeltest";
 import { checkParam, paramFields } from "./params";
-import { buildBody, dayGroup, splitAttachments, statsFrom, statsLine, titleFrom } from "./chat";
-import { parseImport, plainText, toJson, toMarkdown } from "./exporters";
+import { buildBody, dayGroup, slowRead, splitAttachments, timeLeft, statsFrom, statsLine, titleFrom } from "./chat";
+import { groupFiles, saneTotal } from "./hf";
+import { plainText, toMarkdown } from "./exporters";
 import type { Chat, Message, ModelInfo } from "./types";
 
 const chat: Chat = { id: 1, title: "Rain", model: "moe", system_prompt: "Be short", params: { temperature: 0.5, top_k: 3.5 }, thinking: true, pinned: false, created_at: 1, updated_at: 1 };
@@ -52,7 +53,9 @@ describe("request body", () => {
   });
   it("puts the system prompt first and maps thinking per model kind", () => {
     const b = buildBody(chat, h, model("toggle"), false, new Date(2026, 11, 22, 23, 59));
-    const base = "You are Hey, an assistant running offline on the user's Windows PC. You have no internet access in this chat, so say so when asked for live information. Your answer is shown with Markdown and math (LaTeX) support.";
+    const place = buildBody(chat, h, model("none"), false, new Date(), false, false, " Karachi, Pakistan ").messages as { content: string }[];
+    expect(place[0].content).toContain("support. The user is in Karachi, Pakistan. For news, weather and prices");
+    const base = "You are Hey, an assistant running offline on the user's Windows PC. Your name is Hey: when the user asks who or what you are, say that you are Hey. You have no internet access in this chat, so say so when asked for live information. Your answer is shown with Markdown and math (LaTeX) support.";
     expect(b.messages).toEqual([{ role: "system", content: `${base}\n\nBe short` }, { role: "user", content: "What is the date today?" }, { role: "assistant", content: expect.stringMatching(/^Today is .*\d\.$/) }, { role: "user", content: "hi" }, { role: "assistant", content: "hello" }, { role: "user", content: "What is the date today?" }, { role: "assistant", content: "Today is Tuesday, 2026-12-22." }, { role: "user", content: "why?" }]);
     // Old thoughts go along: the tool step has its own, the answer the rest.
     const step = { role: "assistant", content: "", reasoning_content: "I search.", tool_calls: [] };
@@ -83,7 +86,7 @@ describe("request body", () => {
     expect(roles(true)).toEqual(["system", "user", "assistant", h[0].role, "assistant", "tool", "assistant"]);
     expect(roles(false)).toEqual(["system", "user", "assistant", h[0].role, "assistant"]);
     const alone = (buildBody({ ...chat, system_prompt: null }, h, model("none"), false, new Date(2027, 0, 1), true).messages as { content: string }[])[0].content;
-    expect(alone).toBe("You are Hey, an assistant running offline on the user's Windows PC. Your answer is shown with Markdown and math (LaTeX) support.");
+    expect(alone).toBe("You are Hey, an assistant running offline on the user's Windows PC. Your name is Hey: when the user asks who or what you are, say that you are Hey. Your answer is shown with Markdown and math (LaTeX) support.");
   });
 });
 
@@ -129,7 +132,17 @@ describe("model test", () => {
   });
 });
 
-describe("export and import", () => {
+describe("files of a found model", () => {
+  it("joins the parts of a split file, small first, picture reader last", () => {
+    const f = (file: string, size: number) => ({ file, size, sha256: null });
+    const g = groupFiles([f("mmproj-F16.gguf", 1), f("BF16/Q-BF16-00001-of-00002.gguf", 30), f("BF16/Q-BF16-00002-of-00002.gguf", 20), f("Q-Q4.gguf", 18)]);
+    expect(g.map((x) => [x.name, x.size, x.files.length])).toEqual([["Q-Q4.gguf", 18, 1], ["Q-BF16", 50, 2], ["mmproj-F16.gguf", 1, 1]]);
+    expect(saneTotal(30, g)).toBe(30);
+    expect(saneTotal(1, g)).toBeNull(); // the number of a small helper file
+  });
+});
+
+describe("export", () => {
   const msgs = [msg(1, "user", "Show code"), { ...msg(2, "assistant", "Here:\n\n```python\nprint(1)\n```"), versions: [{ content: "v1", reasoning: null, stats: null }] }];
   it("markdown has every message with roles and intact code blocks", () => {
     const md = toMarkdown(chat, msgs);
@@ -141,18 +154,6 @@ describe("export and import", () => {
   it("markdown links pictures to the files in the pictures folder", () => {
     const md = toMarkdown(chat, [msg(3, "assistant", "![fox](hey-image:fox-1.png)\n\nA fox.")], "C:\\Users\\me\\Hey\\images");
     expect(md).toContain("## Assistant\n\n![fox](<file:///C:/Users/me/Hey/images/fox-1.png>)\n\nA fox.");
-  });
-  it("JSON round trip keeps messages and versions, resets ids", () => {
-    const back = parseImport(toJson(chat, msgs));
-    expect(back.chat.title).toBe("Rain");
-    expect(back.chat.id).toBe(0);
-    expect(back.messages.map((m) => m.content)).toEqual(["Show code", msgs[1].content]);
-    expect(back.messages[1].versions).toHaveLength(1);
-    expect(back.messages.every((m) => m.id === 0)).toBe(true);
-  });
-  it("rejects files that are not Hey exports", () => {
-    expect(() => parseImport("nope")).toThrow("not JSON");
-    expect(() => parseImport('{"a":1}')).toThrow("not a Hey chat export");
   });
   it("plain text drops markdown marks", () => {
     expect(plainText("## Hi\n**bold** and `x`\n- item\n[link](http://a)")).toBe("Hi\nbold and x\n• item\nlink");
@@ -223,5 +224,53 @@ describe("voice input", () => {
     expect(insertAt("keep", 4, 4, "  ")).toEqual({ value: "keep", caret: 4 });
     expect(clock(7.4)).toBe("0:07");
     expect(clock(125)).toBe("2:05");
+  });
+});
+
+describe("slowRead", () => {
+  const at = (total: number, cache: number, processed: number, time_ms: number) => ({ total, cache, processed, time_ms });
+  it("tells the time left from the measured speed", () => {
+    expect(slowRead(at(2246, 0, 0, 0), undefined, 0)).toBeUndefined(); // no speed yet
+    // 12.6 tokens a second, as Nemotron on a small PC
+    const r = slowRead(at(2246, 0, 256, 20320), undefined, 0)!;
+    expect(r.tokens).toBe(2246);
+    expect(Math.round(r.end / 1000)).toBe(158);
+    expect(timeLeft(r.end)).toBe("About 3 minutes left.");
+    // Goes on until the end once shown, also when the next part starts.
+    expect(slowRead(at(2300, 2246, 2246, 0), r, 0)).toBe(r);
+    expect(timeLeft(slowRead(at(2246, 0, 2200, 170000), r, 0)!.end)).toBe("Almost done.");
+  });
+  it("stays quiet for a fast PC and for a text that is known", () => {
+    expect(slowRead(at(22000, 0, 2048, 1200), undefined, 0)).toBeUndefined();
+    expect(slowRead(at(22740, 22162, 22418, 9000), undefined, 0)!.tokens).toBe(578); // 20 s: only the new part counts
+    expect(slowRead(at(22740, 22500, 22700, 5000), undefined, 0)).toBeUndefined();
+  });
+});
+
+import { isPage, pageOf } from "./preview";
+import { pickVoice, speakable } from "./speech";
+describe("page preview", () => {
+  it("puts the CSS and JavaScript blocks of the answer into the page", () => {
+    const page = '<html><head><link rel="stylesheet" href="style.css"><script src="https://cdn.x/a.js"></script></head><body><script src="script.js"></script></body></html>';
+    const answer = "```html\n" + page + "\n```\n```json\n{}\n```\n```css\nb { color: red }\n```\n```javascript\nlet a = '$& $1';\n```";
+    const out = pageOf(page, answer);
+    expect(out).toContain("<style>\nb { color: red }\n</style>");
+    expect(out).toContain("<script>\nlet a = '$& $1';\n</script>");
+    expect(out).toContain('src="https://cdn.x/a.js"');
+    expect(pageOf(page, page)).toBe(page);
+  });
+  it("is offered for pages and drawings only", () => {
+    expect([isPage("<b>", "html"), isPage("<svg/>", "svg"), isPage("<!DOCTYPE html>", ""), isPage("x", "js"), isPage("a", "")]).toEqual([true, true, true, false, false]);
+  });
+});
+describe("read aloud", () => {
+  it("leaves out code, pictures and table lines", () => {
+    expect(speakable("## Hi\n**bold**\n```js\nlet a\n```\n![p](x.png)\n| a | b |\n|---|---|\n| 1 | 2 |")).toBe("Hi\nbold\na   b\n1   2");
+    expect(speakable("```js\nonly code\n```")).toBe("");
+  });
+  it("never takes a voice that sends the text away", () => {
+    const v = (name: string, lang: string, localService: boolean, def = false) => ({ name, lang, localService, default: def }) as SpeechSynthesisVoice;
+    expect(pickVoice([v("net", "en-US", false, true), v("de", "de-DE", true), v("en", "en-GB", true)], "en-US")?.name).toBe("en");
+    expect(pickVoice([v("net", "en-US", false, true)], "en-US")).toBeUndefined();
   });
 });

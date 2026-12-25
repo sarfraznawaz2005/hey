@@ -1,0 +1,77 @@
+import { useEffect, useState } from "react";
+import { Download as DownloadIcon, ExternalLink, Loader2, TriangleAlert } from "lucide-react";
+import { models as api, win } from "../lib/api";
+import { groupFiles, saneTotal } from "../lib/hf";
+import type { DownloadSource, HfFile, HfInfo } from "../lib/types";
+import { count, fit } from "./ModelsPage";
+import { Button, gb, Modal, Tag } from "./ui";
+
+/** What Hugging Face knows about a found model, and its files. Only facts that are there show; all of it is plain text. */
+export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string; ram: number | null; onClose: () => void; onDownload: (title: string, sources: DownloadSource[]) => void }) {
+  const [got, setGot] = useState<{ files: HfFile[]; info: HfInfo } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.hfRepo(repo).then((r) => live && setGot(r), (e) => live && setErr(e instanceof Error ? e.message : String(e)));
+    return () => { live = false; };
+  }, [repo]);
+  const i = got?.info;
+  const groups = groupFiles(got?.files ?? []);
+  const total = saneTotal(i?.params ?? null, groups);
+  const sizes = groups.filter((g) => !g.reader).map((g) => g.size); // small to big, a split model counts all its parts
+  const facts: [string, string | null | undefined][] = i ? [
+    ["Made by", repo.split("/")[0]],
+    ["Based on", i.base_model],
+    ["Parameters", total ? count(total) : null],
+    ["Download size", !sizes.length ? null : sizes.length === 1 ? gb(sizes[0]) : `${gb(sizes[0])} to ${gb(sizes.at(-1)!)}. You choose one of ${sizes.length} below.`],
+    ["Type", i.moe ? "MoE: fast without a graphics card" : "Not known yet. Hey checks it before the download."],
+    ["Architecture", i.arch],
+    ["Longest context", i.context ? `${i.context.toLocaleString("en-US")} tokens` : null],
+    ["License", i.license],
+    ["Last change", i.updated?.slice(0, 10)],
+    ["Downloads", i.downloads.toLocaleString("en-US")],
+    ["Likes", i.likes.toLocaleString("en-US")],
+  ] : [];
+  const tags = i ? [
+    i.thinking && "Thinking", i.tools && "Tools", groups.some((g) => g.reader) && "Vision",
+    /abliterated|uncensored/i.test(repo) && "Uncensored", /(^|[^a-z])(code|coder|coding)([^a-z]|$)/i.test(repo) && "Coding",
+  ].filter((t) => typeof t === "string") : [];
+  return (
+    <Modal open onOpenChange={(o) => !o && onClose()} title={repo} wide>
+      {!got && !err && <p role="status" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" /> Reading the details…</p>}
+      {err && <p role="alert" className="text-sm text-danger">{err}</p>}
+      {i && (
+        <>
+          {tags.length > 0 && <div className="mb-3 flex flex-wrap gap-1">{tags.map((t) => <Tag key={t} name={t} />)}</div>}
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+            {facts.map(([k, v]) => v && <div key={k} className="contents"><dt className="text-muted">{k}</dt><dd className="[overflow-wrap:anywhere]">{v}</dd></div>)}
+          </dl>
+          {i.gated && <p className="mt-3 flex items-start gap-1.5 text-xs text-warn"><TriangleAlert size={13} className="mt-0.5 shrink-0" /> You must accept the terms of this model on Hugging Face first, and add your token in Settings &gt; Downloads.</p>}
+          <h3 className="mt-4 mb-1 text-sm font-semibold">Files</h3>
+          <p className="mb-2 text-xs text-muted">All are the same model. A bigger file gives better answers, but it is slower and needs more RAM. Q4_K_M is a good choice.</p>
+          {groups.length === 0 && <p className="text-sm text-muted">This repo has no .gguf files.</p>}
+          <ul className="divide-y divide-line rounded-lg border border-line">
+            {groups.map((g) => {
+              const f = ram && !g.reader ? fit(g.size, ram) : null;
+              return (
+                <li key={g.files[0]} className="flex items-center gap-2 px-3 py-1.5 text-sm">
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate" title={g.files[0]}>{g.name}</span>
+                    <span className={f?.level === "big" ? "text-xs text-danger" : f?.level === "tight" ? "text-xs text-warn" : "text-xs text-muted"}>
+                      {gb(g.size)}{g.files.length > 1 && ` in ${g.files.length} parts`}{g.reader ? " · extra file for pictures" : f ? ` · ${{ good: "Runs well on this PC", tight: "Runs, but close other apps first", big: "Too big for this PC" }[f.level]}` : ""}
+                    </span>
+                  </span>
+                  <Button aria-label={`Download ${g.name}`} className="h-7" onClick={() => onDownload(g.name, g.files.map((file) => ({ repo, file, ...(g.files.length > 1 && { folder: g.name }) })))}><DownloadIcon size={13} /> Download</Button>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+      <div className="mt-4 flex justify-between gap-2">
+        <Button variant="ghost" onClick={() => win.openLink(`https://huggingface.co/${repo}`).catch(() => {})}><ExternalLink size={14} /> Open on Hugging Face</Button>
+        <Button onClick={onClose}>Close</Button>
+      </div>
+    </Modal>
+  );
+}

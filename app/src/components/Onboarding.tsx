@@ -6,7 +6,7 @@ import { CATALOG } from "../lib/catalog";
 import { statsFrom, statsLine } from "../lib/chat";
 import type { ModelInfo } from "../lib/types";
 import { fit } from "./ModelsPage";
-import { Button, gb } from "./ui";
+import { Button, fieldCls, gb, Switch } from "./ui";
 
 type Pc = { cpu: string; threads: number; ram_total: number; ram_free: number; disk_free: number | null; models_dir: string };
 const STEPS = ["Welcome", "Models folder", "A model", "Options", "Test"] as const;
@@ -41,6 +41,7 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
   const [offers, setOffers] = useState<ReturnType<typeof pickOffers> | null>(null);
   const [online, setOnline] = useState(true);
   const [asked, setAsked] = useState<string | null>(null);
+  const [place, setPlace] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [answer, setAnswer] = useState<{ text: string; stats: string } | null>(null);
   // Voice model offer (PLAN 16): null = not checked yet, "have" = installed, else its live size.
@@ -55,7 +56,7 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
   }, [step, vm]);
   useEffect(() => {
     prefs.pcInfo().then(setPc, (e) => setErr(String(e)));
-    prefs.get().then((p) => setSys(p.system), () => {});
+    prefs.get().then((p) => { setSys(p.system); setPlace(String(p.location ?? "")); }, () => {});
   }, []);
   // Step "A model" with no model: suggestions for this PC, with their live size.
   useEffect(() => {
@@ -104,7 +105,7 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
       }
       setAnswer({ text, stats: statsLine(statsFrom(timings, null, null, "stop")) || `${((performance.now() - t0) / 1000).toFixed(1)} s` });
     });
-  const finish = () => run("finish", async () => { await prefs.set("onboarded", "true"); onDone(); });
+  const finish = () => run("finish", async () => { await prefs.set("location", place.trim() || "none"); await prefs.set("onboarded", "true"); onDone(); });
 
   return (
     <div role="dialog" aria-modal="true" aria-label="Set up Hey" className="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 p-4">
@@ -113,7 +114,7 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
         <div className="mt-2 min-h-48 overflow-y-auto text-sm">
           {step === 0 && (
             <>
-              <h2 className="text-lg font-medium">Welcome to Hey</h2>
+              <h2 className="text-lg font-semibold">Welcome to Hey</h2>
               <p className="mt-2 text-muted">Hey runs AI models on this PC. Nothing leaves it.</p>
               {pc ? (
                 <ul className="mt-4 space-y-1">
@@ -122,11 +123,14 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
                   {pc.disk_free !== null && <li>Free disk space for models: {gb(pc.disk_free)}</li>}
                 </ul>
               ) : <p className="mt-4 flex items-center gap-2 text-muted"><Loader2 size={14} className="animate-spin" /> Looking at this PC…</p>}
+              <label className="mt-4 block font-medium" htmlFor="place">Where are you? (optional)</label>
+              <input id="place" maxLength={80} placeholder="Karachi, Pakistan" value={place} onChange={(e) => setPlace(e.target.value)} className={fieldCls} />
+              <p className="mt-1 text-xs text-muted">For local news, weather and prices. It stays on this PC, but a web search can contain it.</p>
             </>
           )}
           {step === 1 && (
             <>
-              <h2 className="text-lg font-medium">Where are your models?</h2>
+              <h2 className="text-lg font-semibold">Where are your models?</h2>
               <p className="mt-2 text-muted">Hey uses the .gguf files in this folder. If you have models already, pick their folder: no download needed.</p>
               <p className="mt-3 rounded-lg bg-panel px-3 py-2 break-all">{pc?.models_dir}</p>
               <Button className="mt-3" disabled={!!busy} onClick={pickFolder}>{busy === "folder" && <Loader2 size={14} className="animate-spin" />} Pick another folder…</Button>
@@ -135,7 +139,7 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
           )}
           {step === 2 && (
             <>
-              <h2 className="text-lg font-medium">{models.length ? "You have a model" : "Get a model"}</h2>
+              <h2 className="text-lg font-semibold">{models.length ? "You have a model" : "Get a model"}</h2>
               {models.length ? (
                 <p className="mt-2 text-muted">Hey will use {pick.display_name}. You can add more on the Models page.</p>
               ) : offers === null ? (
@@ -158,32 +162,32 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
           )}
           {step === 3 && (
             <>
-              <h2 className="text-lg font-medium">Options</h2>
+              <h2 className="text-lg font-semibold">Options</h2>
               <p className="mt-2 text-muted">You can change these later in Settings.</p>
               {(["path", "login"] as const).map((w) => {
                 const on = w === "path" ? !!sys?.path : sys?.login !== "off" && !!sys;
                 const label = w === "path" ? "Use hey in any terminal (adds it to your PATH)" : "Start Hey when I log in";
                 return (
-                  <label key={w} className="mt-3 flex items-center gap-3">
-                    <input type="checkbox" checked={on} disabled={!sys || !!busy} onChange={(e) => toggle(w, e.target.checked)} />
-                    {label}
-                  </label>
+                  <div key={w} className="mt-3 flex items-center gap-3">
+                    <span className="flex-1">{label}</span>
+                    <Switch label={label} on={on} disabled={!sys || !!busy} onChange={(v) => toggle(w, v)} />
+                  </div>
                 );
               })}
               {vm && vm.state !== "have" && (
-                <label className="mt-3 flex items-center gap-3">
-                  <input type="checkbox" checked={vm.state === "started"} disabled={vm.state === "started"} onChange={() => {
+                <div className="mt-3 flex items-center gap-3">
+                  <span className="flex-1">Speak your messages: download the voice model ({VOICE_MODELS[0].name}{vm.size ? `, ${gb(vm.size)}` : ""}){vm.state === "started" ? " – downloading" : ""}</span>
+                  <Switch label="Download the voice model" on={vm.state === "started"} disabled={vm.state === "started"} onChange={() => {
                     modelApi.download({ repo: VOICE_REPO, file: VOICE_MODELS[0].file, kind: "voice" }).then(() => setVm({ ...vm, state: "started" }), (e) => setErr(String(e)));
                   }} />
-                  Speak your messages: download the voice model ({VOICE_MODELS[0].name}{vm.size ? `, ${gb(vm.size)}` : ""}){vm.state === "started" ? " – downloading" : ""}
-                </label>
+                </div>
               )}
               <p className="mt-3 text-muted">The API for other apps is on, for this PC only (http://127.0.0.1).</p>
             </>
           )}
           {step === 4 && (
             <>
-              <h2 className="text-lg font-medium">Try it</h2>
+              <h2 className="text-lg font-semibold">Try it</h2>
               {models.length ? (
                 <>
                   <p className="mt-2 text-muted">Hey asks {pick.display_name} to say hello. The first answer loads the model, which can take a minute.</p>

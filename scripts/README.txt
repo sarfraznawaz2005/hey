@@ -4,10 +4,18 @@ Hey - local MoE AI models on your PC
 This folder is the whole app. There is no installer. You can copy the folder anywhere
 (not into C:\Program Files, because Hey writes to the models folder).
 
+First start:
+  Unzip the whole zip first, then start Hey.exe.
+  Windows can say "Windows protected your PC", because Hey has no paid signature.
+  Click "More info", then "Run anyway".
+  Hey's window needs "WebView2 Runtime" from Microsoft. Windows 11 has it, and most
+  Windows 10 PCs too. If it is missing, Hey tells you and offers the setup file.
+
   Hey.exe            the desktop chat window (start this)
   cli\hey.exe        the command line tool and the engine
   *.dll              Microsoft Visual C++ runtime files that Hey needs
-  engine\llama\      llama.cpp (llama-server), the model runner
+  engine\            llama.cpp for chats, and the programs for pictures, voice and text in images
+  LICENSES\          the licenses of all parts
   models\            put your .gguf MoE models here
 
 Ways to use Hey:
@@ -34,7 +42,9 @@ Settings (gear in the app's sidebar): start at login, keep the API on (backgroun
 mode), add hey to PATH, API port and key, other PCs on the network, and more.
 
 In the app you can attach images to any model. A model that cannot see gets the text in
-the image (50 languages, not Urdu, Arabic or Hindi). It is read on this PC.
+the image (50 languages, not Urdu, Arabic or Hindi). It is read on this PC. Scanned PDFs work
+the same way. For maths and physics pictures, get the formula reader first (Settings > Images,
+200 MB). Long files: "Search by meaning" (Settings > Models, 115 MB) finds more.
 
 Attach files with -f (text, code, csv, json, pdf, docx; images for vision models):
   cli\hey.exe -f report.pdf "sum this up"
@@ -91,6 +101,9 @@ Desktop: start Hey.exe. It starts the engine by itself. Enter sends, Shift+Enter
 makes a new line. Ctrl+N new chat, Ctrl+K search, Ctrl+Shift+C copy the last answer,
 Esc stops an answer.
 
+Under an answer: the speaker reads it with a Windows voice. "Preview" on HTML code
+shows the page in a closed box. In a new chat, pick a role (saved instructions).
+
 Tray icon: click = quick chat window (click again to close), right click = menu
 (model, API address, Quit). The close button hides Hey to the tray; use Quit to stop
 it and free the RAM. Hey.exe --tray starts it hidden in the tray.
@@ -107,8 +120,9 @@ Face search, or any URL. Downloads continue after a restart. From the command li
   cli\hey.exe config set close_to_tray false        the close button quits Hey
   cli\hey.exe config set global_hotkey Alt+Space    a key that opens the quick window
 
-Engine updates: Settings > Engine > Check for updates. Hey tests a new engine with your
-smallest model before it switches, and "Go back" returns to the build before it.
+Engines: Hey has its own engine, llama.cpp with faster reading. Settings > Engine > Check for
+updates can add a newer original llama.cpp; Hey tests it with your smallest model first. The
+Hey engine always stays in the list. "Compare engines" shows which one is faster on this PC.
 
 Moving Hey: quit it, move the whole folder, start Hey.exe. If PATH or start at login
 pointed at the old folder, Hey shows a "Fix it" button.

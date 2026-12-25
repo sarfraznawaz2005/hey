@@ -1,10 +1,10 @@
 // UI smoke tests on the web part: send, stop, regenerate, edit, export. The engine and DB are fakes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { EngineBuilds as Builds } from "./lib/api";
+import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ portUser: null as string | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "ok" | "slow" | "ram" | "crash", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -31,6 +31,7 @@ vi.mock("./lib/api", async () => {
     },
     updateChat: async (id: number, p: Partial<Chat>) => { Object.assign(store.chats.find((c) => c.id === id)!, p); },
     deleteChat: async (id: number) => { store.chats = store.chats.filter((c) => c.id !== id); store.msgs = store.msgs.filter((m) => m.chat_id !== id); },
+    deleteChats: async (ids: number[]) => { store.chats = store.chats.filter((c) => c.pinned || !ids.includes(c.id)); },
     saveMessage: async (m: Partial<Message>) => {
       const full = { id: 0, reasoning: null, stats: null, versions: [], active: 0, created_at: clock, ...m } as Message;
       if (full.id) store.msgs = store.msgs.map((x) => (x.id === full.id ? full : x));
@@ -44,12 +45,11 @@ vi.mock("./lib/api", async () => {
     },
     deleteMessage: async (id: number) => { store.msgs = store.msgs.filter((m) => m.id !== id); },
     deleteMessagesAfter: async (chatId: number, seq: number) => { store.msgs = store.msgs.filter((m) => m.chat_id !== chatId || m.seq <= seq); },
-    importChat: async () => { throw new Error("unused"); },
   };
   async function* chatStream(body: Record<string, unknown>, signal: AbortSignal) {
     store.bodies.push(structuredClone(body));
     // Tool test: the first round asks for the planned tools, in pieces like llama-server streams them.
-    if (body.tools && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
+    if (store.mode !== "thought" && body.tools && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
       for (const [i, name] of store.toolPlan.entries()) {
         yield { type: "tool_call" as const, index: i, id: `c${i}`, name };
         yield { type: "tool_call" as const, index: i, args: name === "generate_image" ? '{"prompt": "a red fox"' : '{"path"' };
@@ -57,6 +57,13 @@ vi.mock("./lib/api", async () => {
       }
       yield { type: "finish" as const, reason: "tool_calls" };
       return;
+    }
+    if (store.mode === "raised") yield { type: "warning" as const, text: "This chat needs more room, so Hey raised the context of Test MoE to 32768 tokens for now. Your setting stays 8192." };
+    if (store.mode === "quick" && !body.hey_read_all) yield { type: "warning" as const, text: "Quick read: Hey read the parts of your file that fit your question (2500 of 33000 characters), not all of it." };
+    if (store.mode === "thought") yield { type: "reasoning" as const, text: "No tool needed." };
+    if (store.mode === "reading") {
+      yield { type: "progress" as const, p: { total: 2246, cache: 0, processed: 256, time_ms: 20320 } };
+      await new Promise((r) => setTimeout(r, 300));
     }
     if (store.mode === "ram") throw new ApiError("Model 'moe' needs about 9.0 GB free RAM, 2.0 GB free.", 507, "insufficient_memory");
     const n = store.bodies.length;
@@ -77,6 +84,7 @@ vi.mock("./lib/api", async () => {
     hide: async () => { store.calls.push("hide"); },
     pin: async (on: boolean) => { store.calls.push(`pin ${on}`); },
     hold: async (on: boolean) => { store.calls.push(`hold ${on}`); },
+    preview: async (html: string) => { store.calls.push(`preview ${html}`); return "about:blank"; },
     openLink: async (u: string) => { store.calls.push(`link ${u}`); },
     openFull: async (id: number) => { store.calls.push(`full ${id}`); },
   };
@@ -87,6 +95,7 @@ vi.mock("./lib/api", async () => {
     setWeb: async (on: boolean) => { store.webOn = on; store.calls.push(`web ${on}`); },
     call: async (chatId: number, name: string, args: string, webOnly: boolean) => {
       store.calls.push(`tool ${name} ${args}${webOnly ? " web-only" : ""}`);
+      if (store.mode === "fail") return { text: "Error: no", bad_args: false, summary: `${name} .` };
       if (name !== "run_shell") return { text: "a.txt", bad_args: false, summary: `${name} .` };
       // Like Rust: the question goes to the window and the call waits for the answer.
       const a = await new Promise<string>((r) => {
@@ -109,6 +118,8 @@ vi.mock("./lib/api", async () => {
     load: async (id: string) => { store.calls.push(`load ${id}`); },
     readAhead: async (b: Record<string, unknown>) => { store.ahead.push(b); },
     unload: async () => { store.calls.push("unload"); },
+    readTexts: async () => 1.4e9,
+    deleteReadTexts: async () => { store.calls.push("delete read texts"); return 0; },
     rename: async (id: string, n: string | null) => { store.calls.push(`rename ${id} ${n}`); if (n) store.names[id] = n; else delete store.names[id]; },
     setDefault: async (id: string, f: string) => { store.calls.push(`default ${f} ${id}`); },
     setCtx: async (id: string, ctx: number | null) => { store.calls.push(`ctx ${id} ${ctx}`); return { reloaded: true }; },
@@ -126,6 +137,7 @@ vi.mock("./lib/api", async () => {
     download: async (src: { repo?: string; file?: string; folder?: string; kind?: string }) => { store.calls.push(`download ${src.repo} ${src.file} ${src.folder ?? "-"}${src.kind ? ` ${src.kind}` : ""}`); return {}; },
     control: async () => ({}),
     hfFiles: async (repo: string) => CATALOG.filter((c) => c.repo === repo).flatMap((c) => [c.file, c.mmproj ?? ""]).filter(Boolean).map((file) => ({ file, size: 5e9, sha256: null })),
+    hfRepo: async () => ({ files: [{ file: "x/dense-Q4-00001-of-00002.gguf", size: 9e9, sha256: null }, { file: "x/dense-Q4-00002-of-00002.gguf", size: 9e9, sha256: null }], info: { params: 30e9, arch: "qwen3moe", context: 40960, moe: true, thinking: true, tools: true, license: "mit", base_model: null, updated: "2026-01-02T00:00:00Z", gated: false, downloads: 5, likes: 1 } }),
     hfSearch: async () => [{ id: "org/dense-GGUF", downloads: 5, likes: 1 }],
   };
   const basePrefs = () => ({ onboarded: true, voice: true, voice_max_secs: 120, api_port: 4747, idle_unload_minutes: 5, close_to_tray: true, start_in_tray: false, update_check: true, confirm_delete: true, read_ahead: false, models_max: 1, threads: 0, params: {}, allowed_origins: [], tool_trust: {}, api_key: null,
@@ -154,10 +166,13 @@ vi.mock("./lib/api", async () => {
     pcInfo: async () => ({ cpu: "Intel Core i5-8250U", threads: 8, ram_total: 34e9, ram_free: 15e9, disk_free: 200e9, models_dir: "C:\\Hey\\models" }),
   };
   const engines = {
+    compared: async () => store.compare,
+    compare: async () => { store.calls.push("compare"); return (store.compare = { state: "running", model: "Ling", llama: "b13710", done: 1, total: 4, read: [[80], []], write: [[17], []], read_faster: null, write_faster: null, equal: false, error: null }); },
+    compareStop: async () => { store.calls.push("compare stop"); return (store.compare = { ...store.compare!, state: "stopped" }); },
     info: async () => store.builds,
     check: async () => { store.calls.push("engine check"); store.builds = { ...store.builds, llama: { ...store.builds.llama, newest: { tag: "b20000", size: 28e6 }, newer: true } }; return store.builds; },
     update: async (kind: string) => { store.calls.push(`engine update ${kind}`); store.builds = { ...store.builds, job: { kind: "llama", tag: "b20000", state: "testing", done: 28e6, size: 28e6, error: null } }; return store.builds; },
-    rollback: async (kind: string) => { store.calls.push(`engine rollback ${kind}`); store.builds = { ...store.builds, job: null, llama: { ...store.builds.llama, now: "b13526", before: "b20000", newest: { tag: "b20000", size: 28e6 }, newer: true } }; return store.builds; },
+    pick: async (kind: string, build: string | null) => { store.calls.push(`engine pick ${kind} ${build}`); store.builds = { ...store.builds, job: null, llama: { ...store.builds.llama, now: build } }; return store.builds; },
   };
   const images = {
     models: async () => (store.pics ? [{ id: "sd_turbo.gguf", size_bytes: 2e9, status: { value: "unloaded" }, default: true }] : []),
@@ -178,22 +193,24 @@ vi.mock("./lib/api", async () => {
     cancel: async () => { store.calls.push("voice cancel"); },
   };
   const savePicture = async (f: string) => { store.calls.push(`save picture ${f}`); return `C:\\x\\${f}`; };
-  const attachFile = async (f: File, ocr = false) => ocr ? store.ocr(f) : (f.type.startsWith("image/") ? { name: f.name, kind: "image", content: `![${f.name}](<C:\\Hey\\attached\\${f.name}>)` } : { name: f.name, kind: "text", content: "File " + f.name + ":\n```\n" + (await f.text()) + "\n```" });
+  const attachFile = async (f: File, ocr = false) => ocr || f.name.endsWith(".pdf") ? store.ocr(f) : (f.type.startsWith("image/") ? { name: f.name, kind: "image", content: `![${f.name}](<C:\\Hey\\attached\\${f.name}>)` } : { name: f.name, kind: "text", content: "File " + f.name + ":\n```\n" + (await f.text()) + "\n```" });
   const appUpdate = {
     info: async () => store.update,
     check: async () => { store.calls.push("app check"); if (store.updateErr) throw store.updateErr; return store.update; },
     install: async () => { store.calls.push("app install"); return (store.update = { ...store.update, state: "downloading", done: 35e6 }); },
   };
-  return { ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ port: store.portUser ? 14747 : 4747, wanted_port: 4747, port_user: store.portUser, loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
+  return { stopAttach: async () => { store.calls.push("attach stop"); store.halt(); }, FORMULA_FILES: ["a.onnx", "b.onnx"], formulasReady: async () => store.formulas, searchReady: async () => false, ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ port: store.portUser ? 14747 : 4747, wanted_port: 4747, port_user: store.portUser, loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
 });
 
 import App from "./App";
+import { dropDraft } from "./components/Composer";
 import { byFit, fit, guessTags } from "./components/ModelsPage";
 import { pickOffers } from "./components/Onboarding";
 import { CATALOG } from "./lib/catalog";
 
 beforeEach(() => {
-  Object.assign(store, { portUser: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, long: false, halt: () => {}, gate: null, ahead: [], builds: { llama: { now: "b13526", before: null, custom: null, newest: null, newer: false }, sd: { now: "master-1282-96eeca1", before: null, custom: null, newest: null, newer: false }, job: null } });
+  for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
+  Object.assign(store, { portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -208,29 +225,155 @@ async function sendText(text: string) {
   fireEvent.keyDown(box, { key: "Enter" });
 }
 
+describe("unsent text", () => {
+  const chat = (id: number, title: string) => ({ id, title, model: "moe", source: "app", system_prompt: null, params: {}, thinking: null, pinned: false, created_at: id, updated_at: id }) as Chat;
+  const box = async () => (await screen.findByRole("textbox", { name: "Message" })) as HTMLTextAreaElement;
+  it("stays with its chat after Settings and another chat, with its files, until it is sent", async () => {
+    store.chats.push(chat(91, "One"), chat(92, "Two"));
+    store.nextId = 200;
+    render(<App />);
+    fireEvent.change(await box(), { target: { value: "new chat text" } });
+    fireEvent.click(await screen.findByRole("button", { name: "One" }));
+    await waitFor(async () => expect((await box()).value).toBe(""));
+    fireEvent.change(await box(), { target: { value: "text for one" } });
+    const file = new File(["hi"], "notes.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByTestId("file-input"), { target: { files: [file] } });
+    await screen.findByText(/notes\.txt/);
+    fireEvent.click(screen.getByRole("button", { name: "Two" }));
+    await waitFor(async () => expect((await box()).value).toBe(""));
+    expect(screen.queryByText(/notes\.txt/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { name: "Settings" });
+    fireEvent.click(screen.getByRole("button", { name: "One" }));
+    await waitFor(async () => expect((await box()).value).toBe("text for one"));
+    expect(screen.getByText(/notes\.txt/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^New chat/ }));
+    await waitFor(async () => expect((await box()).value).toBe("new chat text"));
+    fireEvent.keyDown(await box(), { key: "Enter" });
+    await waitFor(() => expect(store.bodies.length).toBeGreaterThan(0));
+    await waitFor(async () => expect((await box()).disabled).toBe(false));
+    expect((await box()).value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: /^New chat/ }));
+    await waitFor(async () => expect((await box()).value).toBe(""));
+  });
+});
+
+describe("page preview", () => {
+  it("opens the page in a frame that is cut off from Hey", async () => {
+    store.chats.push({ id: 91, title: "Page", model: "moe", source: "app", system_prompt: null, params: {}, thinking: null, pinned: false, created_at: 1, updated_at: 1 } as unknown as Chat);
+    store.msgs.push({ id: 1, chat_id: 91, seq: 1, role: "assistant", content: "```html\n<b>hi</b>\n```\n```js\nlet a\n```", reasoning: null, stats: null, versions: [], active: 0, created_at: 1 });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Page" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Preview" })); // one button: not for the js block
+    const frame = await screen.findByTitle("Preview of the page");
+    expect(store.calls).toContain("preview <b>hi</b>");
+    // Never allow-same-origin: the frame has Tauri's call key, and only the "null" origin stops it.
+    expect(frame.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+  });
+});
+
+describe("saved roles", () => {
+  it("is saved in Chat settings, picked in a new chat and sent; delete asks first", async () => {
+    render(<App />);
+    const pick = await screen.findByRole("combobox", { name: "Role" });
+    fireEvent.change(pick, { target: { value: "new:" } });
+    const dialog = await screen.findByRole("dialog", { name: /chat/i });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: /Instructions/ }), { target: { value: "Translate to English." } });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Role name" }), { target: { value: "Translator" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save as role" }));
+    await waitFor(() => expect(store.calls).toContain("set role.Translator=Translate to English."));
+    cleanup();
+    store.prefs = { roles: { Translator: "Translate to English." } };
+    render(<App />);
+    await screen.findByRole("option", { name: "Translator" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Role" }), { target: { value: "role:Translator" } });
+    await sendText("Hallo");
+    await waitFor(() => expect(JSON.stringify(store.bodies.at(-1))).toContain("Translate to English."));
+    await waitFor(() => expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: /^Chat settings/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete role" }));
+    expect(store.calls.some((x) => x === "set role.Translator=none")).toBe(false);
+    fireEvent.click(within(await screen.findByRole("dialog", { name: /Delete the role/ })).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(store.calls).toContain("set role.Translator=none"));
+  });
+});
+
+describe("stars and delete all", () => {
+  it("a star keeps a chat on top and safe from Delete all, which asks first", async () => {
+    const old = (id: number, title: string) => ({ id, title, model: "moe", source: "app", system_prompt: null, params: {}, thinking: null, pinned: false, created_at: id, updated_at: id }) as Chat;
+    store.chats.push(old(91, "Keep me"), old(92, "Old one"), old(93, "Old two"));
+    render(<App />);
+    const menu = async (chat: string) => {
+      const b = await screen.findByRole("button", { name: `Actions for ${chat}` });
+      await act(async () => { fireEvent.pointerDown(b, { button: 0, ctrlKey: false, pointerType: "mouse" }); });
+    };
+    await menu("Keep me");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Star" }));
+    expect(await screen.findByRole("heading", { name: "Starred" })).toBeTruthy();
+    await menu("Keep me");
+    fireEvent.keyDown(await screen.findByRole("menuitem", { name: "Remove the star" }), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Old two" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete all chats without a star" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete 2 chats?" });
+    expect(store.chats).toHaveLength(3);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete all" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Old one" })).toBeNull());
+    expect(store.chats.map((c) => c.title)).toEqual(["Keep me"]);
+    expect((screen.getByRole("button", { name: "Delete all chats without a star" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
 describe("engine updates, moved folder and clean-up", () => {
   const settings = async (page: string) => {
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
     fireEvent.click(await screen.findByRole("button", { name: page }));
   };
-  it("checks, updates with a test, shows a failed test, and goes back", async () => {
+  it("compares both engines, shows the run and the result, and can stop", async () => {
     render(<App />);
     await settings("Engine");
-    expect((await screen.findAllByText("b13526")).length).toBe(1);
+    fireEvent.click(await screen.findByRole("button", { name: "Compare engines" }));
+    expect(await screen.findByText("Comparing with Ling: round 2 of 4…")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(await screen.findByText("You stopped the comparison.")).toBeTruthy();
+    expect(screen.queryByRole("table")).toBeNull(); // only one engine was measured
+    fireEvent.click(screen.getByRole("button", { name: "Compare again" }));
+    await screen.findByRole("button", { name: "Stop" });
+    store.compare = { ...store.compare!, state: "done", done: 4, read: [[82, 84], [64, 64]], write: [[17.7, 17.7], [16.8, 18.1]], read_faster: "hey" };
+    expect((await screen.findByRole("row", { name: /llama.cpp b13710/ }, { timeout: 3000 })).textContent).toBe("llama.cpp b1371064.017.5");
+    expect(screen.getByText("Reading is 30% faster with the Hey engine. Writing: no clear difference.")).toBeTruthy();
+    store.compare = { ...store.compare!, state: "running" };
+    fireEvent.click(screen.getByRole("button", { name: "Compare again" }));
+    await screen.findByRole("button", { name: "Stop" });
+    store.compare = { ...store.compare!, state: "failed", read: [[], []], write: [[], []], error: "This model is too big." };
+    expect(await screen.findByText("This model is too big.", {}, { timeout: 3000 })).toBeTruthy();
+  });
+  it("checks, updates with a test, shows a failed test, and goes back to the Hey engine", async () => {
+    render(<App />);
+    await settings("Engine");
+    expect(((await screen.findByLabelText("Chat engine")) as HTMLSelectElement).selectedOptions[0].text).toBe("Hey engine b13526 (fast reading)");
+    expect((screen.getByLabelText("Picture engine") as HTMLSelectElement).selectedOptions[0].text).toMatch(/^Built-in master-/);
     expect(store.calls).not.toContain("engine check"); // never asks GitHub by itself
     fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Update to b20000 (28 MB)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Download llama.cpp b20000 (28 MB)" }));
     expect(await screen.findByText(/^Testing b20000 with your smallest model/)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Check for updates" }) as HTMLButtonElement).disabled).toBe(true);
     store.builds = { ...store.builds, job: { ...store.builds.job!, state: "failed", error: "It did not start." } };
     expect(await screen.findByText(/b20000 was not installed, the old build stays. It did not start./, {}, { timeout: 3000 })).toBeTruthy();
+    store.builds = { ...store.builds, llama: { ...store.builds.llama, builds: ["b20000"] }, job: { ...store.builds.job!, state: "done", error: null } };
     cleanup();
-    store.builds = { ...store.builds, job: null, llama: { now: "b20000", before: "b13526", custom: null, newest: null, newer: false } };
     render(<App />);
     await settings("Engine");
-    fireEvent.click(await screen.findByRole("button", { name: "Go back to b13526" }));
-    expect(await screen.findByRole("button", { name: "Go back to b20000" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /^Update to b20000/ })).toBeNull(); // one button per version
+    expect(await screen.findByText(/b20000 passed the test and is in the list now./)).toBeTruthy(); // the Hey engine stays
+    cleanup();
+    store.builds = { ...store.builds, job: null, llama: { now: "b20001", bundled: "b13526", fast: true, builds: ["b20001", "b20000"], custom: null, newest: { tag: "b20001", size: 28e6 }, newer: false } };
+    render(<App />);
+    await settings("Engine");
+    const pick = (await screen.findByLabelText("Chat engine")) as HTMLSelectElement;
+    expect(pick.value).toBe("b20001");
+    fireEvent.change(pick, { target: { value: "" } }); // two updates later the Hey engine is still there
+    await waitFor(() => expect(store.calls).toContain("engine pick llama null"));
+    await waitFor(() => expect(pick.value).toBe(""));
+    expect([...pick.options].map((o) => o.text)).toEqual(["Hey engine b13526 (fast reading)", "llama.cpp b20001", "llama.cpp b20000"]);
   });
 
   it("app update: checks on a click, shows what is new, the progress and an error", async () => {
@@ -255,6 +398,18 @@ describe("engine updates, moved folder and clean-up", () => {
     expect(await screen.findByText("The file is damaged.", {}, { timeout: 3000 })).toBeTruthy();
     fireEvent.click(screen.getByRole("switch", { name: "Look for a new version" }));
     await waitFor(() => expect(store.calls).toContain("set update_check=false"));
+  });
+
+  it("temporary files show their size and are deleted after a question", async () => {
+    render(<App />);
+    await settings("About");
+    await screen.findByText("1.4 GB");
+    fireEvent.click(screen.getByRole("button", { name: "Delete now" }));
+    expect(store.calls).not.toContain("delete read texts");
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(store.calls).toContain("delete read texts"));
+    await screen.findByText("0 MB");
+    expect((screen.getByRole("button", { name: "Delete now" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("a moved Hey folder shows one Fix button", async () => {
@@ -364,6 +519,7 @@ describe("pictures", () => {
     expect(third.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "user", "assistant", "tool", "assistant", "user"]);
     expect(third.messages[4].tool_calls).toHaveLength(1);
     expect(third.messages[6].content).toBe("[picture made by Hey: a red fox]\n\nAnswer number 2");
+    await waitFor(() => expect(store.msgs).toHaveLength(4), { timeout: 3000 }); // else it goes on into the next test
   });
 
   it("Stop ends a command that runs, and the message box is on again without an error", async () => {
@@ -437,18 +593,13 @@ describe("pictures", () => {
     expect(second.messages.at(-1)).toMatchObject({ role: "tool", content: "The tool list_dir is not available in this chat." });
   });
 
-  it("a model without tools: a draw request becomes the prompt; no image model: Create image is off", async () => {
+  it("a model without tools: a draw request becomes the prompt", async () => {
     Object.assign(store, { pics: true });
     render(<App />);
     await sendText("Draw a cat on a sofa");
     expect(await screen.findByText(/This model cannot use tools/, {}, { timeout: 3000 })).toBeTruthy();
     expect(store.calls).toContain("image Draw a cat on a sofa n=1");
     expect(store.bodies).toHaveLength(0);
-    cleanup();
-    Object.assign(store, { pics: false });
-    render(<App />);
-    const btn = await screen.findByRole("button", { name: /^Create image: get an image model/ });
-    expect(btn.hasAttribute("disabled")).toBe(true);
   });
 });
 
@@ -576,6 +727,58 @@ describe("attachments", () => {
     expect(within(screen.getByTestId("msg-user")).getByRole("list", { name: "Attached files" }).textContent).toBe("bill.jpg (text read from this image)");
   });
 
+  it("search by meaning: one download in Settings > Models", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(within(await screen.findByRole("navigation", { name: "Settings pages" })).getByRole("button", { name: "Models" }));
+    const row = (await screen.findByText("Search by meaning")).closest("div")!.parentElement!;
+    fireEvent.click(await waitFor(() => { const b = within(row).getByRole("button", { name: "Download" }) as HTMLButtonElement; expect(b.disabled).toBe(false); return b; }));
+    await waitFor(() => expect(store.calls.filter((c) => c.endsWith(" search"))).toHaveLength(1));
+  });
+
+  it("maths in a picture: offers the formula reader when it is missing, and shows formulas as maths", async () => {
+    store.formulas = false;
+    store.ocr = async (f: File) => ({ name: f.name, kind: "text", ocr: "Solve\n$$4^{x}+8=0$$", content: "x" });
+    render(<App />);
+    await sendText("");
+    pick([new File(["x"], "algebra.png", { type: "image/png" })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Text read from the image" }));
+    expect((await screen.findByRole("dialog", { name: "algebra.png" })).querySelector(".katex")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Get the formula reader" }));
+    const row = (await screen.findByText("Read formulas in pictures")).closest("div")!.parentElement!;
+    const get = within(row).getByRole("button", { name: "Download" });
+    await waitFor(() => expect(get).toHaveProperty("disabled", false));
+    fireEvent.click(get);
+    await waitFor(() => expect(store.calls.filter((c) => c.endsWith(" formula"))).toHaveLength(2));
+  });
+
+  it("a scanned PDF shows the page it reads; Stop keeps the pages so far and says so", async () => {
+    store.ocr = async () => {
+      store.events["hey://attach-page"]({ page: 2, pages: 12 });
+      await new Promise<void>((r) => { store.halt = r; });
+      return { name: "exam.pdf", kind: "text", content: "File exam.pdf (text read from the scanned pages 1 to 2 of 12):\n```\nPage 1:\nQ1\n```", ocr: "Page 1:\nQ1", note: "exam.pdf: only the first 2 of 12 pages were read." };
+    };
+    render(<App />);
+    await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(document.querySelector("input[type=file]")!, { target: { files: [new File(["x"], "exam.pdf", { type: "application/pdf" })] } });
+    expect((await screen.findByText(/Reading page 2 of 12/)).textContent).toContain("Stop and use the pages so far");
+    // Another page and back: the line and Stop are still there.
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await waitFor(() => expect(screen.queryByText(/Reading page/)).toBeNull());
+    act(() => store.events["hey://new-chat"](null));
+    expect(await screen.findByText(/Reading page 2 of 12/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "solve" } });
+    expect((screen.getByRole("button", { name: /^Send/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Stop and use the pages so far" }));
+    expect(await screen.findByText("exam.pdf: only the first 2 of 12 pages were read.")).toBeTruthy();
+    expect(store.calls).toContain("attach stop");
+    expect(screen.queryByText(/Reading page/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Text read from the pages" }));
+    expect((await screen.findByRole("dialog")).textContent).toContain("Q1");
+    expect((screen.getByRole("textbox", { name: "Message", hidden: true }) as HTMLTextAreaElement).value).toBe("solve");
+  });
+
   it("an image with no text gives a message and no attachment", async () => {
     store.ocr = async () => { throw "cat.png: No text found. To ask about the picture itself, pick a vision model on the Models page."; };
     render(<App />);
@@ -601,10 +804,10 @@ describe("attachments", () => {
   it("warns before sending an attachment that does not fit the context", async () => {
     render(<App />);
     await sendText("");
-    pick([new File(["x".repeat(40000)], "big.txt")]);
+    pick([new File(["x".repeat(140000)], "big.txt")]);
     await screen.findByRole("button", { name: "Remove big.txt" });
     fireEvent.click(screen.getByRole("button", { name: "Send (Enter)" }));
-    expect((await screen.findByRole("alert")).textContent).toMatch(/about 10\.0k tokens, but only 8\.2k of 8\.2k are free/);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/about 35\.0k tokens, but only 32\.8k of 32\.8k are free/);
     expect(store.bodies).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
     await screen.findByText("Answer number 1");
@@ -634,10 +837,22 @@ describe("settings pages (PLAN 8.4)", () => {
     await waitFor(() => expect(sw("Add hey to PATH").getAttribute("aria-checked")).toBe("true"));
     fireEvent.click(sw("Add hey to PATH"));
     await waitFor(() => expect(sw("Add hey to PATH").getAttribute("aria-checked")).toBe("false"));
-    page("Background");
+    page("API");
     fireEvent.click(sw("Keep the API on"));
     await waitFor(() => expect(sw("Keep the API on").getAttribute("aria-checked")).toBe("true"));
     expect(store.calls).toEqual(["set confirm_delete=false", "set confirm_delete=true", "system login=true", "system path=true", "system path=false", "system background=true"]);
+  });
+
+  it("the Tools page has what the app and the CLI share: web search, its keys and tool trust", async () => {
+    await open();
+    page("Tools");
+    fireEvent.click(screen.getByRole("switch", { name: "Web search without tools" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Trust run_shell" }), { target: { value: "deny" } });
+    await waitFor(() => expect(store.calls).toEqual(["set web_tools=true", "set tool_trust.run_shell=deny"]));
+    expect(screen.getByLabelText("Exa API key")).toBeTruthy();
+    page("CLI");
+    expect(screen.queryByRole("switch", { name: "Web search without tools" })).toBeNull();
+    expect(screen.getByRole("switch", { name: "CLI tools on by default" })).toBeTruthy();
   });
 
   it("a bad value shows the error; a port change offers an engine restart; LAN makes a key first", async () => {
@@ -667,7 +882,7 @@ describe("settings pages (PLAN 8.4)", () => {
     await screen.findByText(/^Saved in Windows Credential Manager/);
     expect(store.calls).toEqual(["hf hf_x"]);
     page("Models");
-    const temp = screen.getByRole("textbox", { name: "temperature" });
+    const temp = screen.getByRole("textbox", { name: "Temperature" });
     fireEvent.change(temp, { target: { value: "0.6" } });
     fireEvent.blur(temp);
     fireEvent.click(screen.getByRole("button", { name: "Change…" }));
@@ -724,6 +939,7 @@ describe("settings pages (PLAN 8.4)", () => {
   it("Keep the model loaded: one switch; the minutes show only while it is off", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByText("Models", { selector: "nav[aria-label='Settings pages'] button" }));
     const sw = await screen.findByRole("switch", { name: "Keep the model loaded while Hey runs" });
     expect(sw.getAttribute("aria-checked")).toBe("false");
     expect(screen.getByRole("textbox", { name: "Unload after minutes" })).toBeTruthy();
@@ -753,6 +969,7 @@ describe("first-run setup (PLAN 8.5)", () => {
     const dlg = await screen.findByRole("dialog", { name: "Set up Hey" });
     expect((await within(dlg).findByText(/Intel Core i5-8250U/)).textContent).toContain("8 threads");
     expect(within(dlg).getByText(/Memory: 34.0 GB/)).toBeTruthy();
+    fireEvent.change(within(dlg).getByRole("textbox", { name: /Where are you/ }), { target: { value: "Karachi, Pakistan" } });
     fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
     fireEvent.click(within(dlg).getByRole("button", { name: /Pick another folder/ }));
     await waitFor(() => expect(store.calls).toEqual(["set models_dir=D:\\LLMTest\\models", "restart"]));
@@ -760,7 +977,7 @@ describe("first-run setup (PLAN 8.5)", () => {
     fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
     expect(within(dlg).getByText(/Hey will use Test MoE/)).toBeTruthy();
     fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
-    fireEvent.click(within(dlg).getByRole("checkbox", { name: /Use hey in any terminal/ }));
+    fireEvent.click(within(dlg).getByRole("switch", { name: /Use hey in any terminal/ }));
     await waitFor(() => expect(store.calls).toContain("system path=true"));
     fireEvent.click(within(dlg).getByRole("button", { name: "Next" }));
     fireEvent.click(within(dlg).getByRole("button", { name: "Send a test message" }));
@@ -768,6 +985,7 @@ describe("first-run setup (PLAN 8.5)", () => {
     fireEvent.click(within(dlg).getByRole("button", { name: "Finish" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Set up Hey" })).toBeNull());
     expect(store.calls).toContain("set onboarded=true");
+    expect(store.calls).toContain("set location=Karachi, Pakistan");
     unmount();
     render(<App />);
     await screen.findByRole("textbox", { name: "Message" });
@@ -810,6 +1028,54 @@ describe("desktop chat", () => {
     expect(store.bodies[0]).toMatchObject({ model: "moe", chat_template_kwargs: { enable_thinking: false } });
   });
 
+  it("a thought with thinking off says that it chooses a tool; without tools it is a normal thought", async () => {
+    Object.assign(store, { toolModel: true, mode: "thought" });
+    render(<App />);
+    await sendText("hi");
+    await screen.findByText("Answer number 1");
+    expect(await screen.findByRole("button", { name: "Short thought to choose a tool" })).toBeTruthy();
+    expect(store.msgs.at(-1)!.stats!.tool_thought).toBe(true);
+    cleanup();
+    Object.assign(store, { toolModel: false, chats: [], msgs: [] });
+    render(<App />);
+    await sendText("hi");
+    expect(await screen.findByRole("button", { name: /^Thought for/ })).toBeTruthy();
+  });
+
+  it("a slow read shows a bubble with the time left, until the answer starts", async () => {
+    store.mode = "reading";
+    render(<App />);
+    await sendText("hi");
+    const note = await screen.findByRole("note");
+    expect(note.textContent).toMatch(/about 2,246 tokens first.*About 3 minutes left\./);
+    await screen.findByText("Answer number 1");
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
+  it("a raised context shows as an info bubble that stays with the answer", async () => {
+    store.mode = "raised";
+    render(<App />);
+    await sendText("a long text");
+    await screen.findByText("Answer number 1");
+    expect((await screen.findByRole("note")).textContent).toContain("Your setting stays 8192");
+    await waitFor(() => expect(store.msgs.at(-1)!.stats!.note).toContain("raised the context"));
+    expect(store.msgs.at(-1)!.content).toBe("Answer number 1");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a quick read shows a note, and its button reads the whole file, also for the next questions", async () => {
+    store.mode = "quick";
+    render(<App />);
+    await sendText("what does the file say");
+    fireEvent.click(await screen.findByRole("button", { name: "Read everything (slow)" }));
+    await waitFor(() => expect(store.bodies.at(-1)!.hey_read_all).toBe(true));
+    await waitFor(() => expect(store.msgs.at(-1)!.versions.length).toBe(2));
+    expect(screen.queryByRole("note")).toBeNull();
+    await sendText("and now");
+    await waitFor(() => expect(store.bodies.length).toBe(3));
+    expect(store.bodies.at(-1)!.hey_read_all).toBe(true);
+  });
+
   it("stop keeps the partial answer and marks it stopped", async () => {
     store.mode = "slow";
     render(<App />);
@@ -831,6 +1097,7 @@ describe("desktop chat", () => {
     await screen.findByText(/^Answer/);
     const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
     expect(box.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /^New chat/ }) as HTMLButtonElement).disabled).toBe(true);
     box.blur(); // a real browser does this by itself
     fireEvent.click(screen.getByRole("button", { name: "Stop (Esc)" }));
     await waitFor(() => expect(box.disabled).toBe(false));
@@ -999,7 +1266,105 @@ describe("desktop chat", () => {
   }, 10000);
 });
 
+describe("UI points of 2026-12-25", () => {
+  it("the same failed tool step is not run again, and the second time Hey stops", async () => {
+    Object.assign(store, { mode: "fail", toolModel: true, toolsOn: true, toolPlan: ["list_dir", "list_dir", "list_dir", "list_dir"] });
+    render(<App />);
+    await sendText("list");
+    expect(await screen.findByText(/same failed step again and again/)).toBeTruthy();
+    expect(store.calls.filter((c) => c.startsWith("tool list_dir"))).toHaveLength(1);
+  });
+
+  it("a failure after tool steps, on another page, stays in the chat with its steps; Retry makes no second answer", async () => {
+    Object.assign(store, { mode: "fail", toolModel: true, toolsOn: true, toolPlan: ["list_dir", "list_dir", "list_dir"] });
+    const view = render(<App />);
+    await sendText("list");
+    fireEvent.click(screen.getByRole("button", { name: "Models" }));
+    await waitFor(() => expect(store.msgs).toHaveLength(2));
+    expect(store.msgs[1].stats!.error!.message).toMatch(/same failed step/);
+    view.unmount(); // a restart of Hey
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "list" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/same failed step/);
+    expect(screen.getByRole("list", { name: "Tool steps" }).textContent).toContain("list_dir");
+    expect(screen.queryByRole("button", { name: "Continue the answer" })).toBeNull();
+    store.mode = "thought"; // this fake answers without tools
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/Answer number/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(store.msgs).toHaveLength(2);
+    expect(store.msgs[1].versions).toHaveLength(1);
+  });
+
+  it("a failed answer is not sent to the model; a failed new version keeps the good answer", async () => {
+    render(<App />);
+    store.mode = "ram";
+    await sendText("one");
+    await screen.findByRole("alert");
+    store.mode = "ok";
+    await sendText("two");
+    await screen.findByText(/Answer number/);
+    expect((store.bodies.at(-1)!.messages as { content: string }[]).filter((m) => !m.content)).toEqual([]);
+    expect(JSON.stringify(store.bodies.at(-1))).not.toContain("free RAM");
+    store.mode = "ram";
+    fireEvent.click(await screen.findByRole("button", { name: "Regenerate" }));
+    await waitFor(() => expect(store.msgs.at(-1)!.stats!.error).toBeTruthy());
+    expect(store.msgs.at(-1)!.content).toMatch(/Answer number/);
+    expect(store.msgs.at(-1)!.versions).toHaveLength(1);
+  });
+
+  it("the working chat has a sign, and a click goes back to it from Models; Chat on a model does not break it", async () => {
+    store.mode = "slow";
+    render(<App />);
+    await sendText("long one");
+    await screen.findByText("Answer");
+    expect(screen.getByRole("img", { name: "Hey is working" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Models" }));
+    fireEvent.click((await screen.findAllByRole("button", { name: "Chat" }))[0]);
+    expect(await screen.findByText(/still writing an answer/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^long one/ }));
+    expect(await screen.findByText("Answer")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Stop/ }));
+    await waitFor(() => expect(screen.queryByRole("img", { name: "Hey is working" })).toBeNull());
+    expect(store.msgs.at(-1)!.content).toBe("Answer ");
+  });
+
+  it("the location setting goes to the model", async () => {
+    store.prefs = { location: "Karachi, Pakistan" };
+    render(<App />);
+    await sendText("Hi");
+    await waitFor(() => expect(JSON.stringify(store.bodies.at(-1))).toContain("The user is in Karachi, Pakistan."));
+  });
+
+  it("a found model opens a window with facts and one row for a split file; an empty field clears the list", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    const q = await screen.findByPlaceholderText(/For example: qwen3/);
+    fireEvent.change(q, { target: { value: "dense" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    fireEvent.click(await screen.findByRole("button", { name: /org\/dense-GGUF/ }));
+    const d = await screen.findByRole("dialog", { name: "org/dense-GGUF" });
+    expect(await within(d).findByText("30.0B")).toBeTruthy();
+    expect(d.textContent).toContain("in 2 parts");
+    expect(within(d).getByText("Download size").nextSibling!.textContent).toBe("18.0 GB"); // both parts
+    expect(d.textContent).toContain("mit");
+    fireEvent.click(within(d).getByRole("button", { name: "Download dense-Q4" }));
+    const ask = await screen.findByRole("dialog", { name: /Download dense-Q4/ });
+    expect((await within(ask).findAllByText(/dense-Q4\/x\/dense-Q4-0000/)).length).toBe(2);
+    fireEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
+    fireEvent.change(q, { target: { value: "" } });
+    expect(screen.queryByRole("button", { name: /org\/dense-GGUF/ })).toBeNull();
+  });
+});
+
 describe("quick window", () => {
+  it("shows the news example and no role", async () => {
+    store.label = "quick";
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "What is top news today" })).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Role" })).toBeNull();
+  });
+
   it("has the less used buttons in one menu, and shows Tools as a button only while on", async () => {
     store.label = "quick";
     store.toolModel = true;
@@ -1098,7 +1463,7 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Reset to recommended" }));
     await waitFor(() => expect(store.calls).toContain('params Qwen3-30B-A3B-Q4_K_M {"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0}'));
     expect(store.calls).toContain("ctx Qwen3-30B-A3B-Q4_K_M 16384");
-    expect((within(panel).getByRole("textbox", { name: "temperature for Qwen3 30B" }) as HTMLInputElement).value).toBe("0.7");
+    expect((within(panel).getByRole("textbox", { name: "Temperature for Qwen3 30B" }) as HTMLInputElement).value).toBe("0.7");
   });
 
   it("shows every field of an installed model", async () => {
@@ -1211,7 +1576,7 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     await openModels();
     const sec = screen.getByRole("region", { name: "Image models" });
     const row = (await within(sec).findByText("sd_turbo.gguf")).closest("li")!;
-    expect(row.textContent).toContain("image");
+    expect(row.textContent).toContain("Image");
     expect(row.textContent).toContain("2.0 GB");
     expect(row.textContent).toContain("Default");
   });

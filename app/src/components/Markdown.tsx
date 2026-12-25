@@ -3,8 +3,10 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Eye } from "lucide-react";
 import { win } from "../lib/api";
+import { isPage, pageOf } from "../lib/preview";
+import { Modal } from "./ui";
 import type { HighlighterCore } from "shiki/core";
 
 // Code colors: a small set of languages, JS regex engine (no WebAssembly), loaded on first use.
@@ -57,14 +59,30 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
     <button
       aria-label={label}
       onClick={() => navigator.clipboard.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1200); })}
-      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted hover:bg-hover hover:text-ink"
+      className={smallBtn}
     >
       {done ? <Check size={14} /> : <Copy size={14} />} {done ? "Copied" : label}
     </button>
   );
 }
 
-function CodeBlock({ code, lang }: { code: string; lang: string }) {
+const smallBtn = "inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted hover:bg-hover hover:text-ink";
+
+/** Shows a page that the model wrote. It runs in a closed box: see `Preview` in main.rs. */
+function PreviewButton({ code, answer }: { code: string; answer: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  return (
+    <>
+      <button onClick={() => win.preview(pageOf(code, answer)).then(setUrl, () => {})} className={smallBtn}><Eye size={14} /> Preview</button>
+      <Modal open={!!url} onOpenChange={(o) => !o && setUrl(null)} title="Preview" big>
+        <iframe title="Preview of the page" src={url ?? undefined} sandbox="allow-scripts allow-forms" referrerPolicy="no-referrer" className="h-[65vh] w-full rounded-lg border border-line bg-white" />
+        <p className="mt-2 text-xs text-muted">The page runs in a closed box: no internet, no files, and it forgets what it saved. A page that loads parts from the internet can look wrong here.</p>
+      </Modal>
+    </>
+  );
+}
+
+function CodeBlock({ code, lang, answer }: { code: string; lang: string; answer: string }) {
   const [html, setHtml] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
@@ -75,7 +93,10 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
     <div className="overflow-hidden rounded-lg border border-line bg-panel">
       <div className="flex items-center justify-between border-b border-line px-3 py-1">
         <span className="font-mono text-xs text-muted">{lang || "text"}</span>
-        <CopyButton text={code} label="Copy code" />
+        <span className="flex">
+          {isPage(code, lang) && <PreviewButton code={code} answer={answer} />}
+          <CopyButton text={code} label="Copy code" />
+        </span>
       </div>
       {/* shiki output is escaped HTML built from the code text, with colors only */}
       {html ? <div className="[&_pre]:!bg-transparent" dangerouslySetInnerHTML={{ __html: html }} /> : <pre>{code}</pre>}
@@ -100,7 +121,7 @@ const brToBreak = () => function walk(n: Node) {
   n.children?.forEach(walk);
 };
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text: answer }: { text: string }) {
   return (
     <div className="prose-hey">
       <ReactMarkdown
@@ -111,13 +132,13 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
           code: ({ className, children }) => {
             const m = /language-([\w+-]+)/.exec(className ?? "");
             const text = String(children ?? "");
-            if (m || text.includes("\n")) return <CodeBlock code={text.replace(/\n$/, "")} lang={m?.[1]?.toLowerCase() ?? ""} />;
+            if (m || text.includes("\n")) return <CodeBlock code={text.replace(/\n$/, "")} lang={m?.[1]?.toLowerCase() ?? ""} answer={answer} />;
             return <code>{children as ReactNode}</code>;
           },
           a: ({ href, children }) => <a href={href} title={href} onClick={(e) => { e.preventDefault(); if (href) win.openLink(href).catch(() => {}); }}>{children}</a>,
         }}
       >
-        {mathToDollars(text)}
+        {mathToDollars(answer)}
       </ReactMarkdown>
     </div>
   );

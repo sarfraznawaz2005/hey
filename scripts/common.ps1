@@ -60,6 +60,23 @@ function Ocr-Source {
     return $mine
 }
 
+# Hey's faster reading code for processors with AVX2 (PLAN 49): replaces one file of the pinned llama engine. It only fits that
+# build, so ggml-base.dll must be the pinned one. A newer engine from the app has its own folder and stays original.
+$LlamaBase = '76284c800ba90a423230704c6a324c0689b26796af1f9af12a0bcec0072ea9eb'
+$LlamaHaswell = '0e967336890b2209424854b6b22d7d38e29c1617bfa34ce0f44fb7e42dcb0e60'
+function Add-FastReading($dir) {
+    $from = Join-Path $Root 'engine-patch\ggml-cpu-haswell.dll'
+    $to = Join-Path $dir 'ggml-cpu-haswell.dll'
+    if (-not (Test-Path $to) -or (Get-FileHash (Join-Path $dir 'ggml-base.dll')).Hash -ne $LlamaBase) { return }
+    if ((Get-FileHash $to).Hash -eq (Get-FileHash $from).Hash) { return }
+    try {
+        # The original stays next to it: the user can choose it in Settings > Engine.
+        if ((Get-FileHash $to).Hash -eq $LlamaHaswell) { Copy-Item $to (Join-Path $dir 'ggml-cpu-haswell.original') -Force }
+        Copy-Item $from $to -Force
+    }
+    catch { Write-Host "Reading stays slower: $to is in use. Close Hey and run this again." -ForegroundColor Yellow }
+}
+
 # The folder with an engine: the env variable, engine\<name> in the project, the local copy on this PC,
 # else the pinned release is downloaded to engine\<name>.
 function Engine-Source($name) {
@@ -67,6 +84,7 @@ function Engine-Source($name) {
     $set = [Environment]::GetEnvironmentVariable($e.Env)
     if ($set) { return $set }
     $mine = Join-Path $Root "engine\$name"
+    if ($name -eq 'llama') { Add-FastReading $mine }
     foreach ($d in $mine, $e.Local) { if ($d -and (Test-Path (Join-Path $d $e.Exe))) { return $d } }
     $url = "https://github.com/$($e.Repo)/releases/download/$($e.Tag)/$($e.File)"
     Write-Host "Downloading $name ($($e.MB) MB): $url" -ForegroundColor Cyan
@@ -82,6 +100,7 @@ function Engine-Source($name) {
     if (Test-Path $mine) { Remove-Item -Recurse -Force $mine }
     Move-Item $exe.DirectoryName $mine
     Remove-Item -Recurse -Force $tmp
+    if ($name -eq 'llama') { Add-FastReading $mine }
     return $mine
 }
 

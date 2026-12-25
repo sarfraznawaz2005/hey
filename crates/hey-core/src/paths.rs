@@ -11,6 +11,12 @@ fn env_dir(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// What /health answers as `app`. The dev version has its own name: both may use the same port setting,
+/// and one must never take the other's engine for its own.
+pub fn health_name() -> &'static str {
+    if is_dev() { "hey-dev" } else { "hey" }
+}
+
 fn app_name() -> &'static str {
     if is_dev() { "Hey-dev" } else { "Hey" }
 }
@@ -90,6 +96,16 @@ pub fn default_whisper_dir() -> PathBuf {
 /// ONNX Runtime and the PP-OCRv6 files: text from images (PLAN 33).
 pub fn ocr_dir() -> PathBuf {
     env_dir("HEY_OCR_DIR").unwrap_or_else(|| app_dir().join("engine").join("ocr"))
+}
+
+/// Pix2Text: formulas from images, an extra download (PLAN 64).
+pub fn formula_dir() -> PathBuf {
+    env_dir("HEY_FORMULA_DIR").unwrap_or_else(|| app_dir().join("formula-models"))
+}
+
+/// Granite Embedding: search by meaning, an extra download (PLAN 66).
+pub fn search_dir() -> PathBuf {
+    env_dir("HEY_SEARCH_DIR").unwrap_or_else(|| app_dir().join("search-model"))
 }
 
 pub fn default_voice_models_dir() -> PathBuf {

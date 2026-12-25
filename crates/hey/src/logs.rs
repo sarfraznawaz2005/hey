@@ -28,6 +28,17 @@ fn append_to(dir: &Path, name: &str, line: &str, max: u64) {
     }
 }
 
+/// The log files with their sizes.
+pub fn files() -> Vec<(std::path::PathBuf, u64)> {
+    std::fs::read_dir(hey_core::paths::logs_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| Some((f.path(), f.metadata().ok()?.len())))
+        .filter(|(p, _)| p.extension().is_some_and(|x| x == "log" || x == "1"))
+        .collect()
+}
+
 /// A panic goes into `name` too: a hidden process has no console to show it.
 pub fn panic_to(name: &'static str) {
     let old = std::panic::take_hook();

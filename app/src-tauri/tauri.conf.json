@@ -19,6 +19,7 @@
         "default-src": "'self'",
         "connect-src": "ipc: http://ipc.localhost http://127.0.0.1:*",
         "img-src": "'self' data: blob:",
+        "frame-src": "http://heypreview.localhost",
         "style-src": "'self' 'unsafe-inline'",
         "font-src": "'self' data:"
       }

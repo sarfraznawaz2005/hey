@@ -382,6 +382,16 @@ pub fn global_hotkey(
     }
 }
 
+/// A plain Windows message with OK and Cancel, for when Hey has no window of its own. True = OK.
+pub fn ask(text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as w;
+    let flags = w::MB_OKCANCEL | w::MB_ICONWARNING | w::MB_SETFOREGROUND;
+    let (text, title) = (wide(text), wide("Hey"));
+    // SAFETY: both texts end with a zero and live until the call returns.
+    let r = unsafe { w::MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), flags) };
+    r == w::IDOK
+}
+
 /// Opens a web page in the user's browser. The address can come from a model, so only http and https pass.
 pub fn open_url(url: &str) -> Result<(), String> {
     let u = web_url(url)?;
@@ -601,6 +611,60 @@ pub fn free_bytes(dir: &std::path::Path) -> Option<u64> {
         )
     };
     (ok != 0).then_some(free)
+}
+
+/// Turns NTFS compression off for a file or folder. For a new file: in a compressed folder a new file gets it too. A model does not
+/// get smaller, but loads about 4 times slower (measured: 9.6 s against 2.5 s). An error is fine: other file systems.
+pub fn no_compression(file: &impl std::os::windows::io::AsRawHandle) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::COMPRESSION_FORMAT_NONE;
+    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_COMPRESSION};
+    let (format, mut n) = (COMPRESSION_FORMAT_NONE, 0u32);
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_COMPRESSION,
+            (&raw const format).cast(),
+            size_of_val(&format) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut n,
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+pub fn compressed(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_COMPRESSED;
+    std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_COMPRESSED != 0)
+}
+
+/// For a folder only the mark for its new files changes. A big file takes minutes. True when it worked.
+pub fn uncompress(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS; // opens folders too
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    o.open(path).is_ok_and(|f| no_compression(&f))
+}
+
+/// The bytes a file really takes on the disk.
+pub fn disk_size(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
+    // u32::MAX is also a possible real size: then the file system gives an error or not, and we skip the file.
+    (low != u32::MAX).then_some((high as u64) << 32 | low as u64)
+}
+
+/// This thread uses the processor and the disk only when nobody else needs them.
+pub fn background_thread() {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
 }
 
 /// A text value from the registry (HKCU, or HKLM when `machine`). None when missing.
@@ -928,6 +992,31 @@ pub fn cred_delete(target: &str) {
     use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
     let t = wide(target);
     unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) };
+}
+
+#[cfg(test)]
+mod compression_tests {
+    #[test]
+    fn a_new_file_in_a_compressed_folder_is_not_compressed() {
+        use std::os::windows::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("hey-ntfs-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ok = std::process::Command::new("compact")
+            .arg("/c")
+            .arg(&d)
+            .output();
+        assert!(ok.unwrap().status.success());
+        let p = d.join("m.part");
+        let mut o = std::fs::OpenOptions::new();
+        let f = o.create(true).read(true).write(true).open(&p).unwrap();
+        let compressed = || std::fs::metadata(&p).unwrap().file_attributes() & 0x800 != 0;
+        let before = compressed();
+        super::no_compression(&f);
+        let after = compressed();
+        drop(f);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!((before, after), (true, false));
+    }
 }
 
 #[cfg(test)]

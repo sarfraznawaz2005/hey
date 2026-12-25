@@ -25,7 +25,7 @@ async fn models_list_has_stable_ids_and_hey_fields() {
     );
     assert_eq!(a["moe"], true);
     assert_eq!(a["capabilities"]["thinking"], "toggle");
-    assert_eq!(a["context_length"], 32768);
+    assert_eq!(a["context_length"], 8192);
     assert_eq!(a["loaded"], false);
     let b = v["data"]
         .as_array()
@@ -234,7 +234,18 @@ async fn row_out_of_range_400() {
 /// A long chat of Hey itself loses its oldest questions; other apps keep the plain error (PLAN 39).
 #[tokio::test]
 async fn long_own_chat_leaves_out_the_oldest_messages() {
-    let h = start(|s| s.default_ctx = 2048).await;
+    // The model itself can take 2048 at most, so the context cannot go up (PLAN 45).
+    let h = start(|s| {
+        s.default_ctx = 2048;
+        let p = std::path::PathBuf::from(s.models_dir.as_ref().unwrap()).join("moe-b.gguf");
+        let mut b = std::fs::read(&p).unwrap();
+        let key = b"granitehybrid.context_length";
+        let at = b.windows(key.len()).position(|w| w == key).unwrap() + key.len() + 4;
+        assert_eq!(b[at..at + 4], 32768u32.to_le_bytes());
+        b[at..at + 4].copy_from_slice(&2048u32.to_le_bytes());
+        std::fs::write(p, b).unwrap();
+    })
+    .await;
     let long = |n: usize| {
         let mut m = vec![
             json!({"role": "system", "content": "sys"}),
@@ -545,6 +556,69 @@ async fn bigger_ctx_reloads_and_is_capped() {
         before + 1,
         "only the generation, no reload"
     );
+}
+
+/// PLAN 45: a request that needs more context gets it by itself, until the model unloads.
+#[tokio::test]
+async fn a_long_request_raises_the_context_for_now() {
+    let h = start(|_| {}).await;
+    let ask = async |text: &str, stream: bool| {
+        let mut b = chat("moe-b", json!({"stream": stream}));
+        b["messages"][0]["content"] = text.into();
+        let r = h.http.post(format!("{}/v1/chat/completions", h.base));
+        let r = r.json(&b).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let w = r.headers().get("x-hey-warning");
+        let w = w.map_or(String::new(), |w| w.to_str().unwrap().to_string());
+        (w, r.text().await.unwrap())
+    };
+    let ctx = || {
+        let p = std::fs::read_to_string(&h.engine.preset_path).unwrap();
+        let p = p.split("[moe-b]\nc = ").nth(1).unwrap().to_string();
+        p.lines().next().unwrap().to_string()
+    };
+    // Known before the load: one load only.
+    let long = "word ".repeat(14_000);
+    let (w, _) = ask(&long, false).await;
+    assert!(w.contains("raised the context of"), "{w}");
+    assert!(w.contains("to 32768 tokens for now. Your setting stays 8192."));
+    assert_eq!(ctx(), "32768");
+    let loads = |ev: Vec<String>| ev.iter().filter(|x| *x == "load moe-b").count();
+    assert_eq!(loads(h.fake.events()), 1);
+    // The user hears it once. A short request does not load the model again.
+    assert_eq!(ask(&long, false).await.0, "");
+    assert_eq!(ask("hi", false).await.0, "");
+    assert_eq!(loads(h.fake.events()), 1);
+    // Another model pushed it out: the next load has the user's own context.
+    h.post("/v1/chat/completions", chat("moe-a", json!({})))
+        .await;
+    assert_eq!(ask("hi", false).await.0, "");
+    assert_eq!(ctx(), "8192");
+}
+
+/// The guess was too low: llama-server says how long the prompt is, and Hey tries once more.
+#[tokio::test]
+async fn a_too_long_prompt_is_sent_again_with_more_context() {
+    for (loaded, stream) in [(true, false), (true, true), (false, false), (false, true)] {
+        let h = start(|_| {}).await;
+        if loaded {
+            h.set_loaded("moe-b");
+        }
+        let mut b = chat("moe-b", json!({"stream": stream}));
+        b["messages"][0]["content"] = "GROWS".into();
+        let r = h.http.post(format!("{}/v1/chat/completions", h.base));
+        let r = r.json(&b).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let head = format!("{:?}", r.headers().get("x-hey-warning"));
+        let body = r.text().await.unwrap();
+        let all = format!("{head}{body}");
+        assert!(
+            all.contains("to 24576 tokens for now"),
+            "{loaded} {stream} {all}"
+        );
+        assert!(!all.contains("context_length_exceeded"), "{all}");
+        assert!(body.contains("content"), "{all}");
+    }
 }
 
 #[tokio::test]
@@ -969,12 +1043,12 @@ async fn model_ctx_and_params_save_and_a_ctx_change_reloads() {
 
 #[tokio::test]
 async fn a_new_default_context_reaches_the_model_without_a_restart() {
-    let h = start(|s| s.default_ctx = 8192).await;
+    let h = start(|s| s.default_ctx = 4096).await;
     let preset = || std::fs::read_to_string(&h.engine.preset_path).unwrap();
-    // The settings file has the normal default (32768).
+    // The settings file has the normal default (8192).
     let (st, _, v) = h.post("/hey/settings/reload", json!({})).await;
     assert_eq!(st, 200, "{v}");
-    assert!(preset().contains("[moe-b]\nc = 32768"), "{}", preset());
+    assert!(preset().contains("[moe-b]\nc = 8192"), "{}", preset());
     assert!(h.fake.events().contains(&"reload".to_string()));
     let (st, _, v) = h
         .post("/hey/models/update", json!({"id": "moe-b", "ctx": "abc"}))
@@ -1046,6 +1120,32 @@ async fn read_ahead_loads_and_reads_but_never_gets_in_the_way() {
     assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
 }
 
+/// The app gets the progress of the read before the chat itself; other clients do not (TASK-142).
+#[tokio::test]
+async fn the_app_hears_how_far_a_slow_read_is() {
+    for client in ["desktop", "cli"] {
+        let h = start(|_| {}).await;
+        h.set_loaded("moe-a");
+        let ask = async || {
+            let b = json!({"model": "moe-a", "stream": true, "messages": [
+                {"role": "system", "content": format!("{client} {}", "rule ".repeat(400))}, {"role": "user", "content": "hi"}]});
+            let r = h.http.post(format!("{}/v1/chat/completions", h.base));
+            let r = r.header("x-hey-client", client).json(&b).send().await;
+            r.unwrap().text().await.unwrap()
+        };
+        let text = ask().await;
+        assert!(h.fake.events().contains(&"read start".to_string()));
+        assert_eq!(text.contains(": progress {"), client == "desktop", "{text}");
+        assert!(
+            !text.contains("loading model") && text.contains("[DONE]"),
+            "{text}"
+        );
+        let sent = h.fake.last_body.lock().unwrap().clone();
+        assert_eq!(sent["return_progress"] == true, client == "desktop");
+        assert!(!ask().await.contains(": progress {"), "read already");
+    }
+}
+
 /// Granite 3.x gets a template that knows tool calls (PLAN 36); other models keep their own.
 #[tokio::test]
 async fn granite3_gets_a_template_with_tool_calls() {
@@ -1061,6 +1161,15 @@ async fn granite3_gets_a_template_with_tool_calls() {
     .await;
     let p = h.engine.preset_text();
     assert_eq!(p.matches("chat-template-file = ").count(), 1, "{p}");
+    assert!(p.contains("\nstop-timeout = 60\n"), "{p}"); // time to save them
+    // The user can keep read texts off the disk.
+    h.engine.settings.write().unwrap().prompt_disk = false;
+    let off = h.engine.preset_text();
+    assert!(off.contains("\ncache-ram = 1024\n") && !off.contains("cache-disk"));
+    assert!(
+        p.contains("\ncache-disk = ") && p.contains("\ncache-disk-max-size = 4096\n"),
+        "{p}"
+    );
     let g3 = p.split("[g3]").nth(1).unwrap().split("\n[").next().unwrap();
     let file = g3.split("chat-template-file = ").nth(1).unwrap().trim();
     h.engine.write_preset().unwrap();
@@ -1069,6 +1178,17 @@ async fn granite3_gets_a_template_with_tool_calls() {
             .unwrap()
             .contains("message['tool_calls']")
     );
+}
+
+/// A chat with 8 answers that began with "hi".
+fn long_chat(system: &str) -> serde_json::Value {
+    let mut all = vec![json!({"role": "system", "content": system})];
+    for _ in 0..8 {
+        all.push(json!({"role": "user", "content": "hi"}));
+        all.push(json!({"role": "assistant", "content": "hello"}));
+    }
+    all.push(json!({"role": "user", "content": "more"}));
+    all.into()
 }
 
 /// The first message after a load gets the start of Hey's chats from disk (PLAN 30).
@@ -1106,6 +1226,23 @@ async fn chat_start_is_read_once_and_then_comes_from_disk() {
     ask(long.clone(), true, false).await;
     assert!(steps().is_empty(), "once per load");
 
+    // PLAN 55: a long chat pushes the start out. The next new chat gets it back, in its own slot.
+    let slot = || h.fake.last_body.lock().unwrap()["id_slot"].clone();
+    let chat = json!({"model": "moe-a", "messages": long_chat(&long)});
+    for _ in 0..2 {
+        let r = h.http.post(format!("{}/v1/chat/completions", h.base));
+        let r = r.header("x-hey-client", "desktop").json(&chat).send().await;
+        assert_eq!(r.unwrap().status(), 200);
+        assert!(
+            steps().is_empty() && slot().is_null(),
+            "a chat stays where it is"
+        );
+        ask(long.clone(), true, false).await;
+        assert_eq!((steps(), slot()), (vec!["slot restore".into()], json!(1)));
+        ask(long.clone(), true, false).await;
+        assert!(steps().is_empty() && slot().is_null());
+    }
+
     h.engine.unload_and_wait("moe-a").await.unwrap();
     let text = ask(long.clone(), true, true).await;
     assert!(text.contains(": reading your message"), "{text}");
@@ -1118,4 +1255,198 @@ async fn chat_start_is_read_once_and_then_comes_from_disk() {
     h.engine.unload_and_wait("moe-a").await.unwrap();
     ask(long, true, false).await;
     assert_eq!(steps(), ["slot restore", "read start", "slot save"]);
+}
+
+/// PLAN 66: the search by meaning is an extra. It runs only for the last question about a long file, and old messages
+/// stay the same.
+#[tokio::test]
+async fn a_long_file_is_searched_by_meaning() {
+    let h = start(|_| {}).await;
+    let file = |cat: &str| {
+        let t: String = (0..300)
+            .map(|i| format!("Line {i} says nothing new today.\n\n"))
+            .collect();
+        let t = t.replace("Line 212 says", &format!("{cat} Line 212 says"));
+        hey::attach::block("a.txt", &t)
+    };
+    let ask = async |msgs: serde_json::Value| {
+        h.fake.events.lock().unwrap().clear();
+        let r = h
+            .http
+            .post(format!("{}/v1/chat/completions", h.base))
+            .header("x-hey-client", "desktop")
+            .json(&json!({"model": "moe-a", "messages": msgs}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let sent = h.fake.last_body.lock().unwrap().clone();
+        let embeds = h
+            .fake
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("embed"))
+            .count();
+        (sent["messages"].clone(), embeds)
+    };
+    let user = |t: String| json!({"role": "user", "content": t});
+    let katze = |cat: &str| user(format!("{}\n\nWo ist die Katze?", file(cat)));
+    let has = |m: &serde_json::Value| m["content"].to_string().contains("on the roof");
+
+    // Not downloaded: words only. A question asked then keeps its parts later.
+    let old = katze("The cat is on the roof!");
+    let (words, n) = ask(json!([old])).await;
+    assert!(n == 0 && !has(&words[0]));
+
+    // The helper does not answer: the same as without it, also when it is back.
+    let set = |url: String| *h.engine.meaning.fake.lock().unwrap() = Some(url);
+    set("http://127.0.0.1:9".into());
+    let (m, _) = ask(json!([old])).await;
+    assert_eq!(m, words);
+    set(h.engine.upstream.read().unwrap().clone());
+    let (m, n) = ask(json!([old])).await;
+    assert_eq!((m, n), (words, 0));
+
+    // No long file: no work.
+    assert_eq!(ask(json!([user("Wo ist die Katze?".into())])).await.1, 0);
+
+    let new = katze("The cat sits on the roof.");
+    let (first, n) = ask(json!([new])).await;
+    assert!(n > 2 && has(&first[0]), "{n}");
+    assert_eq!(ask(json!([new])).await, (first.clone(), 0));
+    // The next question: one text to work on, and the first message is the same.
+    let (m, n) =
+        ask(json!([new, {"role": "assistant", "content": "x"}, user("Danke".into())])).await;
+    assert_eq!(
+        (&m[0], &m[2]["content"], n),
+        (&first[0], &json!("Danke"), 1)
+    );
+}
+
+/// PLAN 48: Hey's own chats send only the parts of a long file that fit. Other apps get what they send.
+#[tokio::test]
+async fn a_long_file_is_read_in_parts() {
+    let h = start(|_| {}).await;
+    let mut text: String = (0..300)
+        .map(|i| format!("Line {i} says nothing new today.\n\n"))
+        .collect();
+    text += "The invoice is number 7731.";
+    let content = format!("{}\n\nWhich invoice?", hey::attach::block("a.txt", &text));
+    let ask = async |own: bool, all: bool| {
+        let mut b = json!({"model": "moe-a", "messages": [{"role": "user", "content": content}]});
+        if all {
+            b["hey_read_all"] = true.into();
+        }
+        let mut r = h
+            .http
+            .post(format!("{}/v1/chat/completions", h.base))
+            .json(&b);
+        if own {
+            r = r.header("x-hey-client", "desktop");
+        }
+        let r = r.send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let note = r.headers().contains_key("x-hey-warning");
+        let sent = h.fake.last_body.lock().unwrap().clone();
+        assert!(sent.get("hey_read_all").is_none());
+        (note, sent["messages"].to_string())
+    };
+    let (note, sent) = ask(true, false).await;
+    assert!(note && sent.contains("7731") && sent.len() < 4000, "{sent}");
+    let whole = |x: &(bool, String)| !x.0 && x.1.len() > 9000;
+    assert!(whole(&ask(true, true).await));
+    assert!(whole(&ask(false, false).await));
+    h.engine.settings.write().unwrap().quick_read = false;
+    assert!(whole(&ask(true, false).await));
+}
+
+/// PLAN 47: agents of other apps change their tools and open new chats; their long rules are read once.
+#[tokio::test]
+async fn rules_of_other_apps_are_read_alone() {
+    let h = start(|_| {}).await;
+    // What the fake llama-server did, and the slot the chat asked for.
+    let ask = async |tools: &[&str], rules: &str, user: &str, stream: bool| {
+        let tool = |n: &&str| json!({"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {}}}});
+        let tools: Vec<_> = tools.iter().map(tool).collect();
+        let mut body = json!({"model": "moe-a", "stream": stream, "tools": tools, "messages": [
+            {"role": "system", "content": rules}, {"role": "user", "content": user}]});
+        if user == "later" {
+            body["messages"] = long_chat(rules);
+        }
+        let r = (h
+            .http
+            .post(format!("{}/v1/chat/completions", h.base))
+            .json(&body))
+        .send();
+        let r = r.await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.text().await.unwrap();
+        let mut ev = h.fake.events.lock().unwrap();
+        let steps: Vec<String> = (ev.drain(..))
+            .filter(|x| x.starts_with("slot") || x.starts_with("read"))
+            .collect();
+        let slot = h.fake.last_body.lock().unwrap()["id_slot"].clone();
+        (steps.join(", "), slot)
+    };
+    let none = (String::new(), json!(null));
+    let long = "agent rules ".repeat(500);
+    assert_eq!(ask(&["a"], "short", "hi", false).await, none);
+    // One stop before the tools, one before the chat.
+    let all = "read rules, slot save, read start, slot save";
+    let first = ask(&["a"], &long, "hi", true).await;
+    assert_eq!(first, (all.into(), json!(null)));
+    assert_eq!(
+        ask(&["b", "a"], &long, "hi", false).await,
+        none,
+        "once per load"
+    );
+
+    // The same chat after a load: llama-server has all of it in its own file.
+    h.engine.unload_and_wait("moe-a").await.unwrap();
+    assert_eq!(ask(&["b", "a"], &long, "hi", false).await, none);
+    // A new chat, or other tools: the start comes back, in a slot that holds no chat.
+    assert_eq!(
+        ask(&["a"], &long, "new", true).await,
+        ("slot restore".into(), json!(1))
+    );
+    h.engine.unload_and_wait("moe-a").await.unwrap();
+    assert_eq!(
+        ask(&["c", "a"], &long, "new", true).await,
+        ("slot restore, read start, slot save".into(), json!(1))
+    );
+
+    // A code in the rules, new for each chat: the second chat finds the place, the third gets the start back.
+    let rules = |code: &str| {
+        format!(
+            "{}<code {code}>{}",
+            "same ".repeat(1000),
+            "rest ".repeat(1000)
+        )
+    };
+    let steps = async |code: &str| ask(&["a"], &rules(code), "hi", true).await.0;
+    assert_eq!(steps("x1").await, all);
+    assert_eq!(steps("y2").await, format!("read rules, slot save, {all}"));
+    assert_eq!(steps("z3").await, format!("slot restore, {all}"));
+
+    // PLAN 55: after a long chat a new one gets the rules from the disk, also without tools.
+    let plain = "plain rules ".repeat(500);
+    let first = ask(&[], &plain, "hi", true).await.0;
+    assert_eq!(first, "read start, slot save");
+    let new = ask(&[], &plain, "new", true).await;
+    assert_eq!(new, none, "llama-server still has them");
+    let back = ("slot restore".into(), json!(1));
+    // Each time the long chat was used again, llama-server may have dropped them again.
+    for _ in 0..2 {
+        assert_eq!(ask(&[], &plain, "later", true).await, none);
+        assert_eq!(ask(&[], &plain, "hi", true).await, back);
+        assert_eq!(ask(&[], &plain, "hi", true).await, none, "a retry");
+    }
+
+    // Nothing of other apps on the disk: no file, and a read of its own after each load.
+    h.engine.settings.write().unwrap().prompt_disk = false;
+    h.engine.unload_and_wait("moe-a").await.unwrap();
+    let read = ("read rules, read start".into(), json!(null));
+    assert_eq!(ask(&["b", "a"], &long, "hi", false).await, read);
 }

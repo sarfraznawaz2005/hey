@@ -38,3 +38,7 @@ export function shortSteps(msgs: Record<string, unknown>[]): Record<string, unkn
 }
 
 export const MAX_STEPS = 20;
+
+/** Same rule and words as `is_failure` and `AGAIN` in the CLI's tools.rs. */
+export const isFailure = (text: string) => /^(Error|exit code (?!0\b))/.test(text);
+export const AGAIN = "Error: you ran exactly this just now and it failed, so it was not run again. Do it in a different way, or tell the user what you know.";

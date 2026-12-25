@@ -11,6 +11,8 @@ pub struct ApiError {
     pub code: &'static str,
     pub message: String,
     pub param: Option<String>,
+    /// "Prompt too long": its size in tokens. The gateway then tries once more with a bigger context.
+    pub tokens: Option<u64>,
 }
 
 impl ApiError {
@@ -20,6 +22,7 @@ impl ApiError {
             code,
             message: message.into(),
             param: None,
+            tokens: None,
         }
     }
     pub fn param(mut self, p: impl Into<String>) -> ApiError {
@@ -373,12 +376,14 @@ pub fn map_upstream_error(status: u16, body: &[u8], ctx: u32) -> ApiError {
         let head = n.map_or("The prompt is too long".to_string(), |n| {
             format!("Prompt is {n} tokens")
         });
-        return ApiError::new(
+        let mut err = ApiError::new(
             400,
             "context_length_exceeded",
             format!("{head}. Context is {c}. Raise the context in Settings (or hey -c) or shorten the chat."),
         )
         .param("messages");
+        err.tokens = n;
+        return err;
     }
     let text = if msg.is_empty() {
         String::from_utf8_lossy(body).chars().take(500).collect()

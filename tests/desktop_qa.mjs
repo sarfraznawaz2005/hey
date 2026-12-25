@@ -10,7 +10,7 @@ const { chromium } = require("playwright-core");
 
 const shots = join(process.env.TEMP, "claude-shots");
 mkdirSync(shots, { recursive: true });
-const browser = await chromium.connectOverCDP("http://127.0.0.1:9333");
+const browser = await chromium.connectOverCDP(`http://127.0.0.1:${process.env.HEY_QA_PORT || 9333}`);
 const label = (p) => p.evaluate(() => window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label).catch(() => null);
 const pages = browser.contexts()[0].pages();
 const want = process.env.HEY_QA_WIN || "main";
@@ -37,6 +37,28 @@ const steps = {
     await page.evaluate((l) => window.__TAURI_INTERNALS__.invoke("qa_windows", { focus: l }), arg);
     await page.waitForTimeout(400);
     await steps.windows();
+  },
+  // Safety of the Preview box (PLAN 59): a page the model wrote must not run Hey commands, in the box or in place of Hey's own page.
+  // Run it on a build with the real CSP (cargo build -p hey-desktop --features tauri/custom-protocol).
+  async preview_safe() {
+    const home = page.url();
+    const invoke = (c, a) => page.evaluate(([c, a]) => window.__TAURI_INTERNALS__.invoke(c, a), [c, a]);
+    const name = `PROBE-${Date.now()}`;
+    const code = (n) => `<p>x</p><script>try { __TAURI_INTERNALS__.invoke("create_chat", { chat: { title: "${n}", model: null, system_prompt: null, params: {}, thinking: null } }).catch(() => {}); } catch {}</script>`;
+    const url = await invoke("preview_set", { html: code(name + "-box") });
+    await page.evaluate((u) => { const f = document.createElement("iframe"); f.sandbox = "allow-scripts allow-forms"; f.src = u; document.body.append(f); }, url);
+    await page.waitForTimeout(3000);
+    const box = page.frames().find((f) => f.url() === url);
+    const ran = (await box?.evaluate(() => document.body.innerText)) === "x";
+    const top = await invoke("preview_set", { html: code(name + "-top") });
+    await page.goto(top).catch((e) => out(String(e).split("\n")[0]));
+    await page.waitForTimeout(3000);
+    const shown = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "");
+    await page.goto(home);
+    await page.waitForTimeout(3000);
+    const made = (await invoke("list_chats", { query: null })).filter((c) => c.title.startsWith(name));
+    for (const c of made) await invoke("delete_chat", { id: c.id });
+    out({ "box loaded": ran, "shown in place of Hey": shown.slice(0, 60), "chats it made (must be none)": made.map((c) => c.title) });
   },
   async state() {
     out({ url: page.url(), main: (await page.locator("main").innerText()).slice(0, 1500), side: (await page.locator("aside").innerText()).slice(0, 600) });
@@ -89,11 +111,6 @@ const steps = {
     await page.getByRole("button", { name: new RegExp("Actions for " + chat, "i") }).click();
     await page.getByRole("menuitem", { name: item }).click();
     await page.waitForTimeout(400);
-    out(await page.locator("body").innerText());
-  },
-  async import() {
-    await page.locator('input[type="file"]').setInputFiles(arg);
-    await page.waitForTimeout(1000);
     out(await page.locator("body").innerText());
   },
   async params() {

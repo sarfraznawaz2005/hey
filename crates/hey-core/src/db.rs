@@ -301,6 +301,13 @@ impl Db {
         }
     }
 
+    /// The desktop list: chats of the `hey` command stay in the terminal (`hey chats list`).
+    pub fn list_app_chats(&self, query: Option<&str>) -> R<Vec<Chat>> {
+        let mut list = self.list_chats(query)?;
+        list.retain(|c| c.source != "cli");
+        Ok(list)
+    }
+
     pub fn get_chat(&self, id: i64) -> R<Option<(Chat, Vec<Message>)>> {
         let chat = self
             .0
@@ -376,6 +383,23 @@ impl Db {
             .map(|_| ())
     }
 
+    /// Deletes CLI chats that nobody used for 30 days, but no starred one (user choice). Returns how many.
+    pub fn delete_old_cli_chats(&self, now: i64) -> R<usize> {
+        self.0.execute(
+            "DELETE FROM chats WHERE source = 'cli' AND pinned = 0 AND updated_at < ?1",
+            [now - 30 * 86_400_000],
+        )
+    }
+
+    /// Deletes these chats, but never a starred one: the star may be newer than the list the user saw.
+    pub fn delete_chats(&self, ids: &[i64]) -> R<()> {
+        let tx = self.0.unchecked_transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM chats WHERE id = ?1 AND pinned = 0", [id])?;
+        }
+        tx.commit()
+    }
+
     /// File names of all attached pictures that some message links (also in older versions of an answer).
     pub fn attachments(&self) -> R<HashSet<String>> {
         let mut st = self.0.prepare(
@@ -421,28 +445,6 @@ impl Db {
                 params![chat_id, seq],
             )
             .map(|_| ())
-    }
-
-    /// Recreates an exported chat (Hey JSON) as a new chat. All or nothing.
-    pub fn import_chat(&self, c: &Chat, msgs: &[Message]) -> R<Chat> {
-        let tx = self.0.unchecked_transaction()?;
-        let chat = self.create_chat(c)?;
-        for m in msgs {
-            write_message(
-                &tx,
-                &Message {
-                    id: 0,
-                    chat_id: chat.id,
-                    ..m.clone()
-                },
-            )?;
-        }
-        tx.execute(
-            "UPDATE chats SET updated_at = ?2 WHERE id = ?1",
-            params![chat.id, chat.updated_at],
-        )?;
-        tx.commit()?;
-        Ok(chat)
     }
 }
 
@@ -862,6 +864,42 @@ mod tests {
         db.save_message(&msg(a.id, "user", "again")).unwrap(); // a message moves a chat to the top
         assert_eq!(db.last_cli_chat().unwrap().unwrap().id, a.id);
         assert_eq!(db.get_chat(c.id).unwrap().unwrap().0.source, "app");
+        // The desktop list and its search leave them out; `hey chats list` has them.
+        let all = db.list_chats(None).unwrap();
+        let app = db.list_app_chats(None).unwrap();
+        assert!(app.iter().any(|x| x.id == c.id) && app.iter().all(|x| x.source == "app"));
+        assert_eq!(all.len(), app.len() + 2);
+        assert_eq!(db.list_chats(Some("again")).unwrap().len(), 1);
+        assert!(db.list_app_chats(Some("again")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_old_cli_chats_without_a_star_go_away() {
+        let db = Db::open(&tmp("old")).unwrap();
+        let day = 86_400_000;
+        let now = now_ms();
+        for (title, source, pinned, age) in [
+            ("old cli", "cli", false, 31),
+            ("new cli", "cli", false, 29),
+            ("star cli", "cli", true, 90),
+            ("old app", "app", false, 90),
+        ] {
+            let c = Chat {
+                source: source.into(),
+                pinned,
+                ..chat(title)
+            };
+            let id = db.create_chat(&c).unwrap().id;
+            db.0.execute(
+                "UPDATE chats SET updated_at = ?2 WHERE id = ?1",
+                [id, now - age * day],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.delete_old_cli_chats(now).unwrap(), 1);
+        let left = db.list_chats(None).unwrap();
+        assert_eq!(left.len(), 3);
+        assert!(left.iter().all(|c| c.title != "old cli"));
     }
 
     #[test]
@@ -902,6 +940,21 @@ mod tests {
     }
 
     #[test]
+    fn delete_chats_keeps_starred_and_unlisted_ones() {
+        let db = Db::open(&tmp("bulk")).unwrap();
+        let [a, star, new] = ["a", "star", "new"].map(|t| db.create_chat(&chat(t)).unwrap().id);
+        let patch = ChatPatch {
+            pinned: Some(true),
+            ..Default::default()
+        };
+        db.update_chat(star, &patch).unwrap();
+        db.delete_chats(&[a, star]).unwrap();
+        let mut left: Vec<i64> = db.list_chats(None).unwrap().iter().map(|c| c.id).collect();
+        left.sort();
+        assert_eq!(left, [star, new]);
+    }
+
+    #[test]
     fn order_patch_versions_and_import() {
         let db = Db::open(&tmp("ops")).unwrap();
         let a = db.create_chat(&chat("a")).unwrap();
@@ -929,12 +982,5 @@ mod tests {
         assert_eq!(msgs[1].active, 1);
         db.delete_messages_after(b.id, 1).unwrap();
         assert_eq!(db.get_chat(b.id).unwrap().unwrap().1.len(), 1);
-        let copy = db.import_chat(&chat("imported"), &msgs).unwrap();
-        let (c, m) = db.get_chat(copy.id).unwrap().unwrap();
-        assert_eq!(c.title, "imported");
-        assert_eq!(
-            m.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
-            ["q1", "v2"]
-        );
     }
 }

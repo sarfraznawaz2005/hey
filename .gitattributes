@@ -3,3 +3,5 @@
 *.ps1 text eol=crlf
 # Test files must stay byte for byte the same.
 crates/hey/tests/fixtures/** -text
+# The engine patch and its shell script break with Windows line ends.
+engine-patch/** -text

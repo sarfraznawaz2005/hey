@@ -91,14 +91,17 @@ pub async fn stop(s: &Settings) -> i32 {
         eprintln!("The engine did not answer: {e}");
         return ERROR;
     }
-    for _ in 0..80 {
+    let start = std::time::Instant::now();
+    let limit = crate::engine::SAVE_SECS + 20; // it may save a long text first
+    while start.elapsed().as_secs() < limit {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if client::running(s).await.is_none() {
+        // It stops answering first, then saves; the file goes last.
+        if client::running(s).await.is_none() && !hey_core::paths::engine_file().exists() {
             println!("The engine stopped.");
             return OK;
         }
     }
-    eprintln!("The engine did not stop in 20 s.");
+    eprintln!("The engine did not stop in {limit} s.");
     ERROR
 }
 
@@ -505,7 +508,7 @@ pub async fn pull(s: &Settings, words: &[String]) -> i32 {
     }
 }
 
-/// `hey chats list | show <id> | export <id> [--md]` (PLAN 4.3). Reads hey.db directly; no engine needed.
+/// `hey chats list | show <id> | export <id> [--md] | delete <id>` (PLAN 4.3). Reads hey.db directly; no engine needed.
 pub fn chats(words: &[String]) -> i32 {
     let db = match hey_core::db::Db::open_default() {
         Ok(d) => d,
@@ -563,7 +566,6 @@ pub fn chats(words: &[String]) -> i32 {
                 print!("{}", super::run::to_markdown(&c, &msgs));
                 OK
             }
-            // The same Hey JSON as the desktop export, so the desktop can import it.
             Ok((c, msgs)) => {
                 println!(
                     "{}",
@@ -576,8 +578,29 @@ pub fn chats(words: &[String]) -> i32 {
             }
             Err(code) => code,
         },
+        ["delete", id] => match get(id) {
+            Ok((c, _)) => {
+                print!("Delete \"{}\" for good? [y/N] ", c.title);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                let mut a = String::new();
+                let _ = std::io::stdin().read_line(&mut a);
+                if !matches!(a.trim().to_lowercase().as_str(), "y" | "yes") {
+                    println!("It stays.");
+                    return OK;
+                }
+                if let Err(e) = db.delete_chat(c.id) {
+                    eprintln!("{e}");
+                    return ERROR;
+                }
+                println!("Deleted.");
+                OK
+            }
+            Err(code) => code,
+        },
         _ => {
-            eprintln!("Use: hey chats list | hey chats show <id> | hey chats export <id> [--md]");
+            eprintln!(
+                "Use: hey chats list | hey chats show <id> | hey chats export <id> [--md] | hey chats delete <id>"
+            );
             USAGE
         }
     }

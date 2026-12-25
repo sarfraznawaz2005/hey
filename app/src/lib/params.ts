@@ -12,6 +12,9 @@ export const PARAMS: { key: ParamKey; label: string; min: number; max: number; s
   { key: "max_tokens", label: "Max answer tokens", min: 1, max: 131072, step: 1, whole: true, hint: "Stop the answer after this many tokens." },
 ];
 
+/** The ones that a model, and all models together, can have a value for (hey-core settings.rs PARAMS). */
+export const SAMPLERS = PARAMS.slice(0, 5);
+
 /** Error text for a typed value, or null when it is valid. Empty text means "use the default". */
 export function checkParam(key: ParamKey, text: string): string | null {
   const p = PARAMS.find((x) => x.key === key)!;

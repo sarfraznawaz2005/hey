@@ -1,30 +1,16 @@
 // Models page (PLAN 7.4-7.6): installed models, downloads, suggested models, Hugging Face search, any URL.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DropdownMenu } from "radix-ui";
 import { Check, Download as DownloadIcon, FlaskConical, FolderOpen, Link, Loader2, MessageSquare, MoreHorizontal, Pause, Pencil, Play, Search, SlidersHorizontal, Trash2, TriangleAlert, X } from "lucide-react";
-import { Button, Chip, Confirm, IconButton, Modal, gb } from "./ui";
+import { Button, Chip, Confirm, fieldCls, gb, IconButton, itemCls, menuCls, Modal, Tag } from "./ui";
+import { ModelDetails } from "./ModelDetails";
 import { engineStatus, images, models as api, prefs, type ImageModel } from "../lib/api";
 import { CATALOG, IMAGE_CATALOG, UNCENSORED_NOTE, catalogPath, type CatalogEntry } from "../lib/catalog";
-import type { Download, DownloadSource, HfFile, ModelInfo, Peek } from "../lib/types";
+import type { Download, DownloadSource, ModelInfo, Peek } from "../lib/types";
 import { cn } from "../lib/cn";
+import { PARAMS } from "../lib/params";
 import { ModelTest, VERDICT_COLOR } from "./ModelTest";
 import { counted, passed, savedTest, verdict, type TestResult } from "../lib/modeltest";
-
-/** Fixed colors, the same on every card, so a user learns them once. Other tags are grey. */
-export const TAG_COLORS: Record<string, string> = {
-  Tested: "bg-accent-soft text-accent",
-  General: "bg-slate-100 text-slate-700",
-  Coding: "bg-sky-100 text-sky-800",
-  Vision: "bg-violet-100 text-violet-800",
-  Thinking: "bg-teal-100 text-teal-800",
-  Fastest: "bg-emerald-100 text-emerald-800",
-  Tools: "bg-pink-100 text-pink-800",
-  Uncensored: "bg-orange-100 text-orange-800",
-};
-
-function Tag({ name, children }: { name: string; children?: ReactNode }) {
-  return <span className={cn("rounded px-1.5 py-0.5 text-[11px] leading-none", TAG_COLORS[name] ?? "bg-panel text-muted")}>{children ?? name}</span>;
-}
 
 /**
  * Does a model of `bytes` fit this PC? Need = file + about 1.5 GB (context memory and llama-server).
@@ -57,8 +43,6 @@ function Fit({ bytes, ram }: { bytes: number; ram: number | null }) {
     </p>
   );
 }
-
-const itemCls = "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-panel";
 
 /** 30532122624 -> "30.5B" */
 export const count = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : `${Math.round(n / 1e6)}M`);
@@ -121,7 +105,9 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
   const [q, setQ] = useState("");
   const [found, setFound] = useState<{ id: string; downloads: number }[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [openRepo, setOpenRepo] = useState<{ repo: string; files: HfFile[] | null; error: string | null } | null>(null);
+  /** The found model whose details are open. */
+  const [details, setDetails] = useState<string | null>(null);
+  const asked = useRef("");
   const [url, setUrl] = useState("");
   const [folder, setFolder] = useState("");
   const done = useRef(new Set<string>());
@@ -200,21 +186,14 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
   const search = async () => {
     if (!q.trim()) return;
     setSearching(true);
-    setOpenRepo(null);
+    asked.current = q;
     try {
-      setFound(await api.hfSearch(q));
+      const r = await api.hfSearch(q);
+      if (asked.current === q) setFound(r); // not when the field was emptied meanwhile
     } catch (e) {
       fail(e);
     }
     setSearching(false);
-  };
-
-  const showRepo = (repo: string) => {
-    if (openRepo?.repo === repo) return setOpenRepo(null);
-    setOpenRepo({ repo, files: null, error: null });
-    api.hfFiles(repo)
-      .then((files) => setOpenRepo((o) => (o?.repo === repo ? { ...o, files } : o)))
-      .catch((e) => setOpenRepo((o) => (o?.repo === repo ? { ...o, error: e instanceof Error ? e.message : String(e) } : o)));
   };
 
   const saveName = (m: ModelInfo, name: string) => {
@@ -368,12 +347,15 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                   <Button disabled={!!m.error} onClick={() => guard(m.id, () => setTesting({ m, saved: null }))}>
                     <FlaskConical size={14} /> {tested ? "Test again" : "Test"}
                   </Button>
+                  <Button variant="ghost" aria-expanded={tuning === m.id} onClick={() => setTuning(tuning === m.id ? null : m.id)}>
+                    <SlidersHorizontal size={14} /> Model settings
+                  </Button>
                   <DropdownMenu.Root>
                     <DropdownMenu.Trigger asChild>
                       <Button variant="ghost" aria-label={`More for ${m.display_name}`}><MoreHorizontal size={16} /></Button>
                     </DropdownMenu.Trigger>
                     <DropdownMenu.Portal>
-                      <DropdownMenu.Content align="start" sideOffset={4} className="z-50 w-56 rounded-lg border border-line bg-bg p-1 shadow-soft">
+                      <DropdownMenu.Content align="start" sideOffset={4} className={cn(menuCls, "w-56")}>
                         <DropdownMenu.Item className={itemCls} onSelect={() => act(m.id, () => api.setDefault(m.id, "cli"), `The CLI (hey) now uses ${m.display_name} by default.`)}>
                           <Check size={14} /> Set as CLI default
                         </DropdownMenu.Item>
@@ -389,9 +371,6 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                       </DropdownMenu.Content>
                     </DropdownMenu.Portal>
                   </DropdownMenu.Root>
-                  <Button variant="ghost" aria-expanded={tuning === m.id} onClick={() => setTuning(tuning === m.id ? null : m.id)}>
-                    <SlidersHorizontal size={14} /> Model settings
-                  </Button>
                 </div>
                 {tuning === m.id && <ModelSettingsPanel m={m} entry={entryFor(m)} ram={ram} onSaved={onChanged} toast={toast} fail={fail} />}
               </li>
@@ -445,7 +424,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                 aria-label="Search Hugging Face"
                 placeholder="For example: qwen3 30b a3b"
                 value={q}
-                onChange={(e) => setQ(e.target.value)}
+                onChange={(e) => { setQ(e.target.value); if (!e.target.value.trim()) { asked.current = ""; setFound(null); } }}
                 className="h-8 w-full rounded-lg border border-line bg-bg pr-2 pl-8 text-sm outline-none focus:border-accent"
               />
             </div>
@@ -457,26 +436,10 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
             <ul className="mt-3 flex flex-col divide-y divide-line rounded-xl border border-line">
               {found.map((r) => (
                 <li key={r.id}>
-                  <button className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-panel" aria-expanded={openRepo?.repo === r.id} onClick={() => showRepo(r.id)}>
+                  <button className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-panel" aria-haspopup="dialog" onClick={() => setDetails(r.id)}>
                     <span className="truncate font-medium">{r.id}</span>
                     <span className="ml-auto shrink-0 text-xs text-muted">{r.downloads.toLocaleString()} downloads</span>
                   </button>
-                  {openRepo?.repo === r.id && (
-                    <div className="px-3 pb-3">
-                      {!openRepo.files && !openRepo.error && <p className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" /> Reading the file list…</p>}
-                      {openRepo.error && <p className="text-sm text-danger">{openRepo.error}</p>}
-                      {openRepo.files?.length === 0 && <p className="text-sm text-muted">This repo has no .gguf files.</p>}
-                      <ul className="flex flex-col gap-1">
-                        {openRepo.files?.map((f) => (
-                          <li key={f.file} className="flex items-center gap-2 text-sm">
-                            <span className="truncate">{f.file}</span>
-                            <span className="ml-auto shrink-0 text-xs text-muted">{gb(f.size)}</span>
-                            <Button className="h-7" onClick={() => ask(f.file.split("/").pop()!, [{ repo: r.id, file: f.file }])}><DownloadIcon size={13} /> Download</Button>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
                 </li>
               ))}
             </ul>
@@ -500,12 +463,14 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
               placeholder="Folder (optional)"
               value={folder}
               onChange={(e) => setFolder(e.target.value)}
-              className="h-8 w-44 rounded-lg border border-line bg-bg px-2 text-sm outline-none focus:border-accent"
+              className={cn(fieldCls, "w-44")}
             />
             <Button type="submit" disabled={!url.trim()}><DownloadIcon size={14} /> Download</Button>
           </form>
         </section>
       </div>
+
+      {details && <ModelDetails repo={details} ram={ram} onClose={() => setDetails(null)} onDownload={(title, sources) => { setDetails(null); ask(title, sources); }} />}
 
       <Modal open={!!pending} onOpenChange={(o) => !o && setPending(null)} title={`Download ${pending?.title ?? ""}?`} wide>
         {pending && !pending.peeks && !pending.error && <p className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" /> Checking the file…</p>}
@@ -569,6 +534,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
 }
 
 const SAMPLERS = ["temperature", "top_p", "top_k", "min_p", "repeat_penalty"] as const;
+const label = (k: string) => PARAMS.find((p) => p.key === k)!.label;
 
 /** RAM for a model with `ctx` tokens: the same formula as the engine's RAM check (file + KV cache + 0.5 GB). */
 export const ramFor = (m: ModelInfo, ctx: number) => m.size_bytes + (m.kv_bytes_per_token ?? 0) * ctx + 512 * 2 ** 20;
@@ -618,10 +584,10 @@ function ModelSettingsPanel({ m, entry, ram, onSaved, toast, fail }: { m: ModelI
       <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
         {SAMPLERS.map((k) => (
           <label key={k} className="text-xs text-muted">
-            {k}
-            <input aria-label={`${k} for ${m.display_name}`} value={vals[k]} placeholder={rec[k]?.toString() ?? "default"}
+            {label(k)}
+            <input aria-label={`${label(k)} for ${m.display_name}`} value={vals[k]} placeholder={rec[k]?.toString() ?? "default"}
               onChange={(e) => setVals({ ...vals, [k]: e.target.value })} onBlur={() => saveParams(vals)}
-              className="mt-0.5 h-8 w-full rounded-lg border border-line bg-bg px-2 text-sm text-ink" />
+              className={cn(fieldCls, "mt-0.5 w-full text-ink")} />
           </label>
         ))}
       </div>
@@ -662,9 +628,9 @@ function ImageModels({ downloads, onDownload }: { downloads: Download[]; onDownl
           {list.map((m) => (
             <li key={m.id} className="flex items-center gap-2 px-4 py-3">
               <span className="min-w-0 flex-1 truncate text-sm font-medium">{m.id}</span>
-              <Chip>image</Chip>
+              <Chip>Image</Chip>
               <Chip>{gb(m.size_bytes)}</Chip>
-              {m.status.value === "loaded" && <Chip>loaded</Chip>}
+              {m.status.value === "loaded" && <Chip accent>Loaded</Chip>}
               {m.default ? <span className="inline-flex items-center gap-1 text-xs text-muted"><Check size={13} /> Default</span> : <Button onClick={() => setDefault(m.id)}>Use as default</Button>}
             </li>
           ))}

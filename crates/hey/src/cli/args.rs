@@ -16,6 +16,8 @@ pub struct Opts {
     pub continue_last: bool,
     pub chat: Option<String>,
     pub tools: Option<bool>,
+    /// Read long files completely, not only the parts that fit the question.
+    pub full: bool,
     pub yes: bool,
     pub json: bool,
     pub no_stream: bool,
@@ -86,7 +88,7 @@ fn command(words: &[String]) -> Option<Cmd> {
             Cmd::Pull(words[1..].to_vec())
         }
         ["chats", "list"] => Cmd::Chats(words[1..].to_vec()),
-        ["chats", "show", id] if is_id(id) => Cmd::Chats(words[1..].to_vec()),
+        ["chats", "show" | "delete", id] if is_id(id) => Cmd::Chats(words[1..].to_vec()),
         ["chats", "export", id] | ["chats", "export", id, "--md"] if is_id(id) => {
             Cmd::Chats(words[1..].to_vec())
         }
@@ -205,6 +207,7 @@ pub fn parse(args: &[String]) -> Result<Cmd, Usage> {
             "-f" | "--file" => o.files.push(value(&mut i)?),
             "-C" | "--continue" => o.continue_last = true,
             "--chat" => o.chat = Some(value(&mut i)?),
+            "--full" => o.full = true,
             "-x" | "--tools" => o.tools = Some(true),
             "--no-tools" => o.tools = Some(false),
             "-y" | "--yes" => o.yes = true,
@@ -248,6 +251,7 @@ COMMANDS (only when the command is the whole line, or with its exact words)
   hey chats list                  your CLI chats (newest first)
   hey chats show <id>             print one chat
   hey chats export <id> [--md]    the chat as Hey JSON, or as markdown with --md
+  hey chats delete <id>           delete a chat (asks first)
   hey -p <text>                   always a question, even if it looks like a command
   hey :<command> ...              always a command (example: hey :models)
   "hey models are cool" is a question; "hey models" is the command.
@@ -263,6 +267,9 @@ OPTIONS (put them before the question)
   -c, --ctx <n>             context size; larger than loaded = reload; capped at the model max
   -f, --file <path>         attach a file (repeat for more): text, code, csv, json, pdf, docx;
                             images (png, jpg, webp) for vision models
+  --full                    read long files completely. Without it, and without a graphics
+                            card, the model gets only the parts that fit the question,
+                            because reading is slow. -q and --json always read all
   -C, --continue            continue your last CLI chat     --chat <id>  continue that chat
   -x, --tools               let the model use tools on this PC: run PowerShell, read, write,
                             edit, find, move and delete files (to the Recycle Bin), search
@@ -358,6 +365,11 @@ mod tests {
             "config files in linux are where"
         );
         assert!(matches!(p("chats list").unwrap(), Cmd::Chats(_)));
+        assert!(matches!(p("chats delete 12").unwrap(), Cmd::Chats(_)));
+        assert_eq!(
+            prompt("chats delete all of them").prompt,
+            "chats delete all of them"
+        );
         assert!(matches!(p("chats export 12 --md").unwrap(), Cmd::Chats(_)));
         assert_eq!(prompt("chats are fun").prompt, "chats are fun");
         assert!(matches!(p("image a red cat").unwrap(), Cmd::Image(_)));

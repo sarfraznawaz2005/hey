@@ -456,7 +456,10 @@ impl Session {
                     let day = crate::win::day_of(m.created_at);
                     super::tools::add_date(&mut messages, &day);
                     messages.push(json!({"role": "user", "content": m.content}));
-                } else if m.role == "assistant" {
+                } else if m.role == "assistant"
+                    && (m.stats["error"].is_null() || !m.content.is_empty())
+                {
+                    // Not a failed answer of the app: it holds only the error.
                     let steps = m.stats["history"].as_array().cloned().unwrap_or_default();
                     let thought = last_thought(m.reasoning.as_deref().unwrap_or(""), &steps);
                     messages.push(answer(&m.content, thought));
@@ -518,6 +521,19 @@ impl Session {
         }
     }
 
+    /// A warning of the engine. A raised context is only information.
+    fn engine_says(&self, w: &str) {
+        if w.starts_with("Quick read:") {
+            if !self.o.quiet {
+                eprintln!("{}", self.st.dim(&format!("{w} --full reads all.")));
+            }
+        } else if !w.contains("raised the context") {
+            self.warn(w);
+        } else if !self.o.quiet {
+            eprintln!("{}", self.st.dim(w));
+        }
+    }
+
     fn setup_tools(&mut self) {
         let want = self.o.tools.unwrap_or(self.s.cli_tools);
         // web_search and web_fetch are on without -x (setting web_tools, PLAN 23); --no-tools turns all off.
@@ -551,6 +567,7 @@ impl Session {
                 terminal_asker(),
             );
             t.web.exa_key = self.s.exa_api_key.clone().filter(|k| !k.is_empty());
+            t.web.place = self.s.location.clone();
             t.web.tavily_key = self.s.tavily_api_key.clone().filter(|k| !k.is_empty());
             self.tools = Some(t);
         }
@@ -580,7 +597,7 @@ impl Session {
             .or_else(|| self.chat.as_ref().and_then(|c| c.system_prompt.clone()));
         let note = self.tools.as_ref().map(|t| t.system_note());
         // Always Hey's own note first (PLAN 24), then the user's prompt, then the tools note.
-        let base = super::tools::base_note(note.is_some());
+        let base = super::tools::base_note(note.is_some(), self.s.location.as_deref());
         let sys: Vec<String> = [Some(base), sys, note].into_iter().flatten().collect();
         msgs.push(json!({"role": "system", "content": sys.join("\n\n")}));
         let steps = self.tools.is_some();
@@ -613,6 +630,10 @@ impl Session {
         }
         if let Some(n) = o.ctx {
             body.insert("hey_ctx".into(), n.into());
+        }
+        // Scripts do not see the note about a quick read, so they get the complete text.
+        if o.full || o.quiet || o.json {
+            body.insert("hey_read_all".into(), true.into());
         }
         if let Some(t) = &self.tools {
             body.insert("tools".into(), super::tools::schemas_for(t.web_only));
@@ -719,7 +740,7 @@ impl Session {
                 .flat_map(|w| w.split(" | "))
                 .filter(|w| !w.starts_with("Reloaded"))
             {
-                self.warn(w);
+                self.engine_says(w);
             }
         };
         let mut r = Round::default();
@@ -774,7 +795,7 @@ impl Session {
                 let line = String::from_utf8_lossy(&line).trim_end().to_string();
                 if let Some(w) = line.strip_prefix(": warning: ") {
                     spinner.stop();
-                    self.warn(w);
+                    self.engine_says(w);
                     continue;
                 }
                 if let Some(comment) = line.strip_prefix(':') {
@@ -857,6 +878,7 @@ impl Session {
         self.messages
             .push(json!({"role": "user", "content": content}));
         let mut steps = 0;
+        let (mut failed_call, mut repeated) = (String::new(), 0);
         let mut tokens = 0u64;
         let (code, last) = loop {
             let r = match self.round(steps == 0).await {
@@ -901,6 +923,16 @@ impl Session {
                 if self.o.verbose {
                     eprintln!("{}", self.st.dim(&format!("  {name} arguments: {args}")));
                 }
+                // The same step right after it failed: small models do this again and again.
+                let key = format!("{name}{args}");
+                if key == failed_call {
+                    repeated += 1;
+                    if repeated > 1 {
+                        stop_err = Some("The model tried the same failed step again and again, so hey stopped. Ask in other words, or ask for less.".to_string());
+                    }
+                    self.messages.push(json!({"role": "tool", "tool_call_id": tc["id"], "content": super::tools::AGAIN}));
+                    continue;
+                }
                 let (quiet, st) = (self.o.quiet, &self.st);
                 let tools = self.tools.as_mut().unwrap();
                 let out = tools
@@ -910,6 +942,11 @@ impl Session {
                         }
                     })
                     .await;
+                failed_call = if super::tools::is_failure(&out.text) {
+                    key
+                } else {
+                    String::new()
+                };
                 if out.bad_args {
                     tools.bad_args += 1;
                     if tools.bad_args > 1 {
@@ -996,6 +1033,7 @@ impl Session {
                     source: "cli".into(),
                 };
                 self.chat = Some(db.create_chat(&c).map_err(|e| e.to_string())?);
+                let _ = db.delete_old_cli_chats(hey_core::db::now_ms());
             }
             let id = self.chat.as_ref().unwrap().id;
             let msg =

@@ -165,6 +165,7 @@ pub async fn tool_call(
                     asker(win.clone(), chat_id, st.waiting.clone()),
                 );
                 t.web.exa_key = s.exa_api_key.filter(|k| !k.is_empty());
+                t.web.place = s.location;
                 t.web.tavily_key = s.tavily_api_key.filter(|k| !k.is_empty());
                 Arc::new(ChatTools {
                     tools: tokio::sync::Mutex::new(t),

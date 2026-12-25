@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Brain, Check, ChevronDown, FileText, FolderOpen, Globe, ImagePlus, Loader2, Mic, MoreHorizontal, Paintbrush, Paperclip, SlidersHorizontal, Square, TriangleAlert, Wrench, X } from "lucide-react";
-import { attachFile, onEvent, tools, voice, type Attachment, type VoiceInfo } from "../lib/api";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowUp, Brain, Check, ChevronDown, FileText, FolderOpen, Globe, ImagePlus, Loader2, Mic, MoreHorizontal, Paperclip, SlidersHorizontal, Square, TriangleAlert, Wrench, X } from "lucide-react";
+import { attachFile, formulasReady, onEvent, stopAttach, tools, voice, type Attachment, type VoiceInfo } from "../lib/api";
 import { clock, insertAt } from "../lib/voice";
 import { DropdownMenu } from "radix-ui";
-import { Button, Chip, IconButton, Modal, Tip, gb } from "./ui";
+import { Markdown } from "./Markdown";
+import { Button, Chip, gb, IconButton, itemCls, menuCls, Modal, Tag, Tip } from "./ui";
 import type { ThinkLevel } from "../lib/chat";
 import type { ModelInfo } from "../lib/types";
 import { cn } from "../lib/cn";
 
 const PICKED = "Selected text";
+/** A formula in the text of a picture. "$5 and $6" is money. */
+const FORMULA = /\$+[^$\n]*[\\^_][^$\n]*\$+/;
 const LANGUAGES = ["English", "Urdu", "Hindi", "Arabic", "Spanish", "French", "German", "Portuguese", "Italian", "Turkish", "Russian", "Chinese", "Japanese"];
 /** The language of Windows, for example "Spanish". */
 const homeLanguage = () => {
@@ -35,7 +38,7 @@ export function ModelPicker({ models, value, onChange, disabled }: { models: Mod
         </button>
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content side="top" align="start" sideOffset={6} className="z-50 max-h-96 w-80 overflow-y-auto rounded-xl border border-line bg-bg p-1 shadow-soft">
+        <DropdownMenu.Content side="top" align="start" sideOffset={6} className={cn(menuCls, "max-h-96 w-80 overflow-y-auto")}>
           {models.length === 0 && <p className="p-3 text-sm text-muted">No models found. Put .gguf files in the models folder.</p>}
           {models.map((m) => (
             <DropdownMenu.Item
@@ -47,15 +50,15 @@ export function ModelPicker({ models, value, onChange, disabled }: { models: Mod
               <span className="flex items-center gap-2 text-sm font-medium">
                 {m.id === value ? <Check size={14} className="text-accent" /> : <span className="w-3.5" />}
                 <span className="truncate">{m.display_name}</span>
-                {m.loaded && <span className="ml-auto size-2 rounded-full bg-green-600" aria-label="loaded" />}
+                {m.loaded && <span className="ml-auto size-2 rounded-full bg-emerald-500" aria-label="loaded" />}
               </span>
               <span className="flex flex-wrap gap-1 pl-5.5">
                 {m.params.label && <Chip>{m.params.label}</Chip>}
                 <Chip>{gb(m.size_bytes)}</Chip>
-                {m.capabilities.thinking !== "none" && <Chip>thinking</Chip>}
-                {m.capabilities.vision && <Chip>vision</Chip>}
-                {m.capabilities.tools && <Chip>tools</Chip>}
-                {!m.moe && <Chip warn>not MoE: slow on CPU</Chip>}
+                {m.capabilities.thinking !== "none" && <Tag name="Thinking" />}
+                {m.capabilities.vision && <Tag name="Vision" />}
+                {m.capabilities.tools && <Tag name="Tools" />}
+                {!m.moe && <Chip warn>Not MoE: slow</Chip>}
                 {m.error && <Chip warn>{m.error}</Chip>}
               </span>
             </DropdownMenu.Item>
@@ -82,30 +85,74 @@ type Props = {
   onSend: (text: string) => void;
   /** A long message that is not sent yet ("" when short: that is read in under a second). */
   onDraft: (text: string) => void;
+  chatId: number;
   /** Text the user selected in another app: it becomes an attachment with quick actions. */
   picked: { text: string } | null;
   onStop: () => void;
   onModel: (id: string) => void;
   onThink: (level: ThinkLevel) => void;
   onSettings: () => void;
-  /** An image model is installed: the Create image button works. */
-  canDraw: boolean;
   /** The mic button with no voice model: open Settings > Voice to get one. */
-  onVoiceSetup: () => void;
+  /** Opens the settings page where the missing part can be downloaded. */
+  onSetup: (page: "Voice" | "Images") => void;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
 };
 
-export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models, model, think, ctxUsed, onSend, onDraft, picked, onStop, onModel, onThink, onSettings, canDraw, onVoiceSetup, inputRef }: Props) {
-  const [text, setText] = useState("");
-  const [files, setFiles] = useState<Attachment[]>([]);
+/** Unsent text and files of each chat (0 = the new chat), kept while Hey runs. */
+const drafts = new Map<number, { text: string; files: Attachment[] }>();
+/** A new chat can get the number of a deleted one: it must not get its text too. */
+export const dropDraft = (chatId: number) => { drafts.delete(chatId); };
+/** Files that are being read, by chat. Not in the component: a scan takes minutes, and the user can visit another page. */
+let works: { chat: number }[] = [];
+/** The last page of a scanned PDF that is read now. */
+let lastPage: { page: number; pages: number } | null = null;
+/** Messages about read files for a chat that is not on the screen. */
+const notes = new Map<number, string>();
+const heard = new Set<() => void>();
+const tell = () => heard.forEach((f) => f());
+/** The selected text that is in the box already: it must not come back after a visit to Settings. */
+let taken: object | null = null;
+
+export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy, models, model, think, ctxUsed, onSend, onDraft, picked, onStop, onModel, onThink, onSettings, onSetup, inputRef }: Props) {
+  const [text, setText] = useState(() => drafts.get(chatId)?.text ?? "");
+  const [files, setFiles] = useState<Attachment[]>(() => drafts.get(chatId)?.files ?? []);
   const [note, setNote] = useState<string | null>(null);
-  /** Files that are being read now; Send waits for them. */
+  /** Files that are being read now for this chat; Send waits for them. */
   const [reading, setReading] = useState(0);
+  const [page, setPage] = useState(lastPage);
   const [shown, setShown] = useState<Attachment | null>(null);
   const [tooBig, setTooBig] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const vision = !!model?.capabilities.vision;
+  const [formulas, setFormulas] = useState(true);
+  const maths = files.some((f) => f.ocr && /[=∫√∑≤≥≠²³]/.test(f.ocr));
+  useEffect(() => { if (maths) formulasReady().then(setFormulas, () => {}); }, [maths]);
+  const boxOf = useRef(chatId);
+  useEffect(() => {
+    const look = () => {
+      const at = boxOf.current;
+      setReading(works.filter((w) => w.chat === at).length);
+      setPage(lastPage);
+      if (drafts.get(at)?.files.length) setFiles(drafts.get(at)!.files);
+      if (notes.has(at)) { setNote(notes.get(at)!); notes.delete(at); }
+    };
+    heard.add(look);
+    look();
+    return () => { heard.delete(look); };
+  }, [chatId]);
+  useLayoutEffect(() => {
+    if (boxOf.current === chatId) return;
+    boxOf.current = chatId;
+    setText(drafts.get(chatId)?.text ?? "");
+    setFiles(drafts.get(chatId)?.files ?? []);
+    setTooBig(null);
+    setNote(null);
+  }, [chatId]);
+  useEffect(() => {
+    if (text || files.length) drafts.set(chatId, { text, files });
+    else drafts.delete(chatId);
+  }, [text, files]); // eslint-disable-line react-hooks/exhaustive-deps
   // Voice input (PLAN 16): one recording at a time; the text goes in at the cursor, never sent by itself.
   const [vinfo, setVinfo] = useState<VoiceInfo | null>(null);
   const [mic, setMic] = useState<{ state: "rec" | "busy"; secs: number; level: number } | null>(null);
@@ -115,6 +162,7 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
     voice.info().then(setVinfo, () => {});
     const subs = [
       onEvent<{ level: number; secs: number }>("hey://voice-level", (p) => setMic((m) => (m?.state === "rec" ? { ...m, ...p } : m))),
+      onEvent<{ page: number; pages: number }>("hey://attach-page", (p) => { lastPage = p; tell(); }),
       onEvent("hey://voice-max", () => { if (micRef.current?.state === "rec") stopMic(); }),
     ];
     return () => subs.forEach((p) => p?.then((off) => off()).catch(() => {}));
@@ -123,7 +171,7 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
     setNote(null);
     const info = await voice.info().catch(() => vinfo);
     setVinfo(info);
-    if (!info?.models.length) return onVoiceSetup();
+    if (!info?.models.length) return onSetup("Voice");
     try {
       await voice.start();
       setMic({ state: "rec", secs: 0, level: 0 });
@@ -171,21 +219,29 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
   }, [text, area]);
   const add = async (list: FileList | File[]) => {
     setNote(null);
+    const at = boxOf.current;
     for (const f of Array.from(list)) {
       // A model that cannot see gets the text in the image (PLAN 33).
       const ocr = f.type.startsWith("image/") && !vision;
-      setReading((n) => n + 1);
+      const work = { chat: at };
+      works = [...works, work];
+      tell();
       try {
-        const a = await attachFile(f, ocr);
-        setFiles((x) => [...x, a]);
+        const { note: part, ...a } = await attachFile(f, ocr);
+        if (part) notes.set(at, part);
+        // Into the draft: the user can be in another chat or on another page now.
+        drafts.set(at, { text: drafts.get(at)?.text ?? "", files: [...(drafts.get(at)?.files ?? []), a] });
       } catch (e) {
-        setNote(String(e));
+        notes.set(at, String(e));
       }
-      setReading((n) => n - 1);
+      works = works.filter((w) => w !== work);
+      lastPage = null;
+      tell();
     }
   };
   useEffect(() => {
-    if (!picked) return;
+    if (!picked || picked === taken) return;
+    taken = picked;
     setText("");
     setTooBig(null);
     setFiles([{ name: PICKED, kind: "text", content: pickedBlock(picked.text) }]);
@@ -202,23 +258,20 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
     const c = content();
     // About 4 characters per token; images count as 1k each (PLAN 8.3: warn before sending).
     const need = Math.ceil(files.reduce((n, f) => n + (f.kind === "image" ? 4000 : f.content.length), text.length) / 4);
-    if (!anyway && ctx > 0 && files.length && ctxUsed + need > ctx) {
-      setTooBig(`The attachments need about ${kTokens(need)} tokens, but only ${kTokens(Math.max(0, ctx - ctxUsed))} of ${kTokens(ctx)} are free. The model will not see all of it.`);
+    if (!anyway && most > 0 && files.length && ctxUsed + need > most) {
+      setTooBig(`The attachments need about ${kTokens(need)} tokens, but only ${kTokens(Math.max(0, most - ctxUsed))} of ${kTokens(most)} are free. The model will not see all of it.`);
       return;
     }
     setTooBig(null);
     onSend(c);
+    dropDraft(chatId);
     setText("");
     setFiles([]);
   };
   const kind = model?.capabilities.thinking ?? "none";
   const ctx = model?.context_length ?? 0;
-  const startPicture = () => {
-    setText((t) => (/^\/image\b/i.test(t) ? t.replace(/^\/image\s*/i, "") : `/image ${t}`));
-    area.current?.focus();
-  };
+  const most = Math.max(ctx, model?.max_context ?? 0); // the engine raises the context up to here (PLAN 45)
   const canTool = !!model?.capabilities.tools;
-  const itemCls = "flex items-center gap-2 rounded-md px-2 py-1.5 outline-none data-[disabled]:opacity-45 data-[highlighted]:bg-panel";
   const check = (Icon: typeof Brain, label: string, on: boolean, set: (on: boolean) => void, disabled = false) => (
     <DropdownMenu.CheckboxItem key={label} checked={on} onCheckedChange={set} onSelect={(e) => e.preventDefault()} disabled={disabled} className={itemCls}>
       <Icon size={15} className="text-muted" /> <span className="flex-1">{label}</span>
@@ -240,11 +293,16 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
             <li key={i} className="flex items-center gap-1.5 rounded-lg border border-line bg-panel py-1 pr-1 pl-1.5 text-xs">
               {f.url ? <img src={f.url} alt="" className="size-8 rounded object-cover" /> : <FileText size={14} className="text-muted" />}
               <span className="max-w-40 truncate">{f.name}</span>
-              {f.ocr && <button className="rounded text-accent hover:underline" onClick={() => setShown(f)}>Text read from the image</button>}
+              {f.ocr && <button className="rounded text-accent hover:underline" onClick={() => setShown(f)}>{/\.pdf$/i.test(f.name) ? "Text read from the pages" : "Text read from the image"}</button>}
               <IconButton label={`Remove ${f.name}`} className="size-6" onClick={() => setFiles((x) => x.filter((_, j) => j !== i))}><X size={12} /></IconButton>
             </li>
           ))}
         </ul>
+      )}
+      {maths && !formulas && (
+        <p role="status" className="px-2 pb-1 text-xs text-warn">
+          Is there maths in the picture? Powers and fractions can be wrong. <button className="underline" onClick={() => onSetup("Images")}>Get the formula reader</button>
+        </p>
       )}
       {files.length === 1 && files[0].name === PICKED && !text && (
         <div aria-label="What to do with the text" role="group" className="mb-1 flex flex-wrap items-center gap-1.5 px-1">
@@ -256,10 +314,12 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
           </select>
         </div>
       )}
-      {reading > 0 && <p role="status" className="flex items-center gap-1.5 px-2 pb-1 text-xs text-muted"><Loader2 size={13} className="animate-spin" /> Reading the file…</p>}
+      {reading > 0 && <p role="status" className="flex items-center gap-1.5 px-2 pb-1 text-xs text-muted"><Loader2 size={13} className="animate-spin" /> {page ? <>Reading page {page.page} of {page.pages}… <button className="text-accent underline" onClick={() => { stopAttach().catch(() => {}); }}>Stop and use the pages so far</button></> : "Reading the file…"}</p>}
       <Modal open={!!shown} onOpenChange={() => setShown(null)} title={shown?.name ?? ""}>
-        <p className="mb-2 text-sm text-muted">The model gets this text, not the picture. Check it for mistakes.</p>
-        <pre className="max-h-[60vh] overflow-auto rounded-lg border border-line bg-panel p-3 text-sm whitespace-pre-wrap [tab-size:4]">{shown?.ocr}</pre>
+        <p className="mb-2 text-sm text-muted">The model gets this text, not the picture of it. Check it for mistakes.</p>
+        {FORMULA.test(shown?.ocr ?? "")
+          ? <div className="max-h-[60vh] overflow-auto rounded-lg border border-line bg-panel p-3 text-sm"><Markdown text={shown!.ocr!.replace(new RegExp(FORMULA, "g"), (f) => `$$${f.replace(/^\$+|\$+$/g, "")}$$`).replace(/\n/g, "\n\n")} /></div>
+          : <pre className="max-h-[60vh] overflow-auto rounded-lg border border-line bg-panel p-3 text-sm whitespace-pre-wrap [tab-size:4]">{shown?.ocr}</pre>}
       </Modal>
       {note && <p role="status" className="px-2 pb-1 text-xs text-danger">{note}</p>}
       {tooBig && (
@@ -298,22 +358,6 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
       />
       <div className="mt-1 flex items-center gap-1">
         <ModelPicker models={models} value={model?.id ?? null} onChange={onModel} disabled={busy} />
-        <IconButton label="Attach files: text, code, csv, json, pdf, docx (or drop or paste them)" disabled={busy} onClick={() => fileInput.current?.click()}><Paperclip size={16} /></IconButton>
-        {!compact && <IconButton label={vision ? "Attach images" : "Attach images: this model gets the text in them"} disabled={busy} onClick={() => imageInput.current?.click()}><ImagePlus size={16} /></IconButton>}
-        {vinfo?.on && (
-          mic?.state === "busy" ? (
-            <span role="status" className="inline-flex h-8 items-center gap-1.5 px-2 text-xs text-muted"><Loader2 size={15} className="animate-spin" /> Transcribing…</span>
-          ) : mic ? (
-            <span className="inline-flex items-center gap-1.5">
-              <IconButton label="Stop recording (Enter)" onClick={stopMic} className="bg-danger text-white hover:bg-danger/85 hover:text-white"><Mic size={16} /></IconButton>
-              <span className="text-xs text-danger tabular-nums" data-testid="mic-time">{clock(mic.secs)}</span>
-              <span className="h-1.5 w-12 overflow-hidden rounded-full bg-line" aria-label="Microphone level"><span className="block h-full bg-danger transition-[width]" style={{ width: `${Math.round(mic.level * 100)}%` }} /></span>
-              <IconButton label="Cancel recording (Esc)" onClick={cancelMic}><X size={14} /></IconButton>
-            </span>
-          ) : (
-            <IconButton label={vinfo.models.length ? "Speak your message" : "Download a voice model to speak your message"} disabled={busy} onClick={startMic}><Mic size={16} /></IconButton>
-          )
-        )}
         {think ? (
           <Tip text="How long the model thinks before it answers. Longer is better for hard questions, but slower.">
             <select aria-label="Thinking" value={think} onChange={(e) => onThink(e.target.value as ThinkLevel)} className={cn("h-8 rounded-lg bg-transparent px-1 text-sm hover:bg-hover", think !== "off" && "text-accent")}>
@@ -326,6 +370,8 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
         ) : (
           <IconButton label="This model has no thinking mode" disabled><Brain size={16} /></IconButton>
         )}
+        <IconButton label="Attach files: text, code, csv, json, pdf, docx (or drop or paste them)" disabled={busy} onClick={() => fileInput.current?.click()}><Paperclip size={16} /></IconButton>
+        {!compact && <IconButton label={vision ? "Attach images" : "Attach images: this model gets the text in them"} disabled={busy} onClick={() => imageInput.current?.click()}><ImagePlus size={16} /></IconButton>}
         {!compact && <IconButton
           label={!model?.capabilities.tools ? "This model cannot search the web" : toolsOn ? "Web search is part of the tools (wrench on)" : webOn ? "Web search on: the model can search the web and read pages" : "Web search off"}
           active={(webOn || toolsOn) && !!model?.capabilities.tools}
@@ -347,14 +393,6 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
         {!compact && toolsOn && canTool && (
           <IconButton label="Open the tools work folder" onClick={() => tools.openFolder().catch(() => {})}><FolderOpen size={16} /></IconButton>
         )}
-        {!compact && <IconButton
-          label={canDraw ? "Create image: describe the picture (or type /image ...)" : "Create image: get an image model on the Models page first"}
-          disabled={!canDraw}
-          active={/^\/image\b/i.test(text)}
-          onClick={startPicture}
-        >
-          <Paintbrush size={16} />
-        </IconButton>}
         {!compact && <IconButton label="Chat settings (Ctrl+,)" onClick={onSettings}><SlidersHorizontal size={16} /></IconButton>}
         {compact && (
           <DropdownMenu.Root>
@@ -362,13 +400,12 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
               <button aria-label="More options" title="More options" className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-hover hover:text-ink"><MoreHorizontal size={16} /></button>
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
-              <DropdownMenu.Content side="top" align="end" sideOffset={6} className="z-50 w-60 rounded-xl border border-line bg-bg p-1 text-sm shadow-soft">
+              <DropdownMenu.Content side="top" align="end" sideOffset={6} className={cn(menuCls, "w-60")}>
                 {check(Globe, "Web search", (webOn || toolsOn) && canTool, onWeb, !canTool || toolsOn)}
                 {check(Wrench, "Tools (use this PC)", toolsOn && canTool, onTools, !canTool)}
                 {toolsOn && canTool && <DropdownMenu.Item className={itemCls} onSelect={() => tools.openFolder().catch(() => {})}><FolderOpen size={15} className="text-muted" /> Open the tools folder</DropdownMenu.Item>}
                 <DropdownMenu.Separator className="my-1 h-px bg-line" />
                 <DropdownMenu.Item className={itemCls} disabled={busy} onSelect={() => imageInput.current?.click()}><ImagePlus size={15} className="text-muted" /> Attach images</DropdownMenu.Item>
-                <DropdownMenu.Item className={itemCls} disabled={!canDraw} onSelect={startPicture}><Paintbrush size={15} className="text-muted" /> Create image</DropdownMenu.Item>
                 <DropdownMenu.Item className={itemCls} onSelect={onSettings}><SlidersHorizontal size={15} className="text-muted" /> Chat settings</DropdownMenu.Item>
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
@@ -382,6 +419,20 @@ export function Composer({ compact, toolsOn, onTools, webOn, onWeb, busy, models
           </Tip>
         )}
         <span className="ml-auto" />
+        {vinfo?.on && (
+          mic?.state === "busy" ? (
+            <span role="status" className="inline-flex h-8 items-center gap-1.5 px-2 text-xs text-muted"><Loader2 size={15} className="animate-spin" /> Transcribing…</span>
+          ) : mic ? (
+            <span className="inline-flex items-center gap-1.5">
+              <IconButton label="Stop recording (Enter)" onClick={stopMic} className="bg-danger text-white hover:bg-danger/85 hover:text-white"><Mic size={16} /></IconButton>
+              <span className="text-xs text-danger tabular-nums" data-testid="mic-time">{clock(mic.secs)}</span>
+              <span className="h-1.5 w-12 overflow-hidden rounded-full bg-line" aria-label="Microphone level"><span className="block h-full bg-danger transition-[width]" style={{ width: `${Math.round(mic.level * 100)}%` }} /></span>
+              <IconButton label="Cancel recording (Esc)" onClick={cancelMic}><X size={14} /></IconButton>
+            </span>
+          ) : (
+            <IconButton label={vinfo.models.length ? "Speak your message" : "Download a voice model to speak your message"} disabled={busy} onClick={startMic}><Mic size={16} /></IconButton>
+          )
+        )}
         {busy ? (
           <IconButton label="Stop (Esc)" onClick={onStop} className="bg-ink text-white hover:bg-ink/85 hover:text-white"><Square size={14} fill="currentColor" /></IconButton>
         ) : (

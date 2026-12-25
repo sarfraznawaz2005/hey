@@ -14,9 +14,6 @@ pub const SD_PIN: &str = "master-1282-96eeca1";
 #[serde(default)]
 pub struct Pick {
     pub now: Option<String>,
-    /// The build before the last switch, for one-click rollback.
-    pub before: Option<String>,
-    pub can_roll_back: bool,
 }
 
 pub fn read(root: &Path) -> BTreeMap<String, Pick> {
@@ -58,7 +55,6 @@ mod tests {
         assert_eq!(chosen(&root, "llama"), None);
         let p = Pick {
             now: Some("b2".into()),
-            ..Pick::default()
         };
         save(&root, "llama", &p).unwrap();
         assert_eq!(chosen(&root, "llama"), None, "folder is gone");

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { DropdownMenu } from "radix-ui";
-import { Boxes, FileUp, Settings, MoreHorizontal, Pin, PinOff, Pencil, Plus, Search, Trash2 } from "lucide-react";
-import { Button } from "./ui";
+import { Boxes, CircleHelp, Loader2, Settings, MoreHorizontal, Pencil, Plus, Search, Star, Trash2 } from "lucide-react";
+import { Button, IconButton, itemCls, menuCls } from "./ui";
 import { dayGroup } from "../lib/chat";
 import type { Chat } from "../lib/types";
 import { cn } from "../lib/cn";
@@ -13,10 +13,15 @@ type Props = {
   onQuery: (q: string) => void;
   onOpen: (id: number) => void;
   onNew: () => void;
-  onPin: (c: Chat) => void;
+  onStar: (c: Chat) => void;
   onRename: (c: Chat, title: string) => void;
   onDelete: (c: Chat) => void;
-  onImport: (file: File) => void;
+  /** Not while an answer is written: it is saved in one of these chats. */
+  onDeleteAll?: (chats: Chat[]) => void;
+  /** An answer is written: a new chat must wait. */
+  busy: boolean;
+  /** A tool of the running answer waits for a yes or no. */
+  asking?: boolean;
   searchRef: React.RefObject<HTMLInputElement | null>;
   /** Full window only: opens the Models page. */
   onModels?: () => void;
@@ -24,13 +29,12 @@ type Props = {
   page?: string;
 };
 
-const itemCls = "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-panel";
-
-export function Sidebar({ chats, currentId, query, onQuery, onOpen, onNew, onPin, onRename, onDelete, onImport, searchRef, onModels, onSettings, page }: Props) {
+export function Sidebar({ chats, currentId, query, onQuery, onOpen, onNew, onStar, onRename, onDelete, onDeleteAll, busy, asking, searchRef, onModels, onSettings, page }: Props) {
   const [renaming, setRenaming] = useState<{ id: number; title: string } | null>(null);
+  const plain = chats.filter((c) => !c.pinned);
   const groups: [string, Chat[]][] = [];
   for (const c of chats) {
-    const g = c.pinned ? "Pinned" : dayGroup(c.updated_at);
+    const g = c.pinned ? "Starred" : dayGroup(c.updated_at);
     const last = groups[groups.length - 1];
     if (last?.[0] === g) last[1].push(c);
     else groups.push([g, [c]]);
@@ -38,10 +42,11 @@ export function Sidebar({ chats, currentId, query, onQuery, onOpen, onNew, onPin
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-line bg-panel" aria-label="Chats">
       <div className="p-3">
-        <Button variant="primary" className="w-full" onClick={onNew}>
+        <Button variant="primary" className="w-full" disabled={busy} title={busy ? "Wait for the answer, or stop it first" : undefined} onClick={onNew}>
           <Plus size={16} /> New chat
         </Button>
-        <div className="relative mt-3">
+        <div className="mt-3 flex items-center gap-1">
+        <div className="relative flex-1">
           <Search size={14} className="absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
           <input
             ref={searchRef}
@@ -53,12 +58,14 @@ export function Sidebar({ chats, currentId, query, onQuery, onOpen, onNew, onPin
             className="h-8 w-full rounded-lg border border-line bg-bg pr-2 pl-8 text-sm outline-none focus:border-accent"
           />
         </div>
+        <IconButton label="Delete all chats without a star" disabled={!!query || !plain.length || !onDeleteAll} onClick={() => onDeleteAll?.(plain)}><Trash2 size={14} /></IconButton>
+        </div>
       </div>
       <nav className="flex-1 overflow-y-auto px-2 pb-2">
         {chats.length === 0 && <p className="px-2 py-4 text-sm text-muted">{query ? "No chat has these words." : "No chats yet."}</p>}
         {groups.map(([name, list]) => (
-          <section key={name} className="mb-3">
-            <h2 className="px-2 py-1 text-xs font-medium text-muted">{name}</h2>
+          <section key={name} className={cn("mb-3", name === "Starred" && groups.length > 1 && "border-b border-line pb-1")}>
+            <h2 className="mx-2 mb-1 py-1 text-xs font-semibold text-accent">{name}</h2>
             <ul>
               {list.map((c) => (
                 <li key={c.id} className="group relative">
@@ -81,9 +88,10 @@ export function Sidebar({ chats, currentId, query, onQuery, onOpen, onNew, onPin
                       aria-current={c.id === currentId && (!page || page === "chat") ? "page" : undefined}
                       className={cn("flex h-8 w-full items-center gap-1.5 rounded-lg px-2 pr-8 text-left text-sm hover:bg-hover", c.id === currentId && (!page || page === "chat") && "bg-hover font-medium")}
                     >
-                      {c.pinned && <Pin size={12} className="shrink-0 text-muted" />}
                       <span className="truncate">{c.title}</span>
-                      {c.source === "cli" && <span title="Made with the hey command" className="shrink-0 rounded bg-panel px-1 text-[10px] leading-4 text-muted">CLI</span>}
+                      {busy && c.id === currentId && (asking
+                        ? <CircleHelp size={14} role="img" aria-label="Hey waits for your answer" className="ml-auto shrink-0 text-warn" />
+                        : <Loader2 size={14} role="img" aria-label="Hey is working" className="ml-auto shrink-0 animate-spin text-accent" />)}
                     </button>
                   )}
                   {renaming?.id !== c.id && (
@@ -94,9 +102,9 @@ export function Sidebar({ chats, currentId, query, onQuery, onOpen, onNew, onPin
                         </button>
                       </DropdownMenu.Trigger>
                       <DropdownMenu.Portal>
-                        <DropdownMenu.Content align="start" sideOffset={4} className="z-50 w-40 rounded-lg border border-line bg-bg p-1 shadow-soft">
-                          <DropdownMenu.Item className={itemCls} onSelect={() => onPin(c)}>
-                            {c.pinned ? <PinOff size={14} /> : <Pin size={14} />} {c.pinned ? "Unpin" : "Pin"}
+                        <DropdownMenu.Content align="start" sideOffset={4} className={cn(menuCls, "w-40")}>
+                          <DropdownMenu.Item className={itemCls} onSelect={() => onStar(c)}>
+                            <Star size={14} fill={c.pinned ? "currentColor" : "none"} className={cn(c.pinned && "text-accent")} /> {c.pinned ? "Remove the star" : "Star"}
                           </DropdownMenu.Item>
                           <DropdownMenu.Item className={itemCls} onSelect={() => setRenaming({ id: c.id, title: c.title })}>
                             <Pencil size={14} /> Rename
@@ -114,25 +122,20 @@ export function Sidebar({ chats, currentId, query, onQuery, onOpen, onNew, onPin
           </section>
         ))}
       </nav>
-      {onModels && (
-        <button onClick={onModels} aria-current={page === "models" ? "page" : undefined} className={cn("mx-2 mt-2 flex h-8 items-center gap-2 rounded-lg px-2 text-sm text-muted hover:bg-hover hover:text-ink", page === "models" && "bg-hover font-medium text-ink")}>
-          <Boxes size={14} /> Models
-        </button>
+      {(onModels || onSettings) && (
+        <div className="flex justify-between border-t border-line p-2">
+          {onModels && (
+            <button onClick={onModels} aria-current={page === "models" ? "page" : undefined} className={cn("flex h-8 items-center gap-2 rounded-lg px-2 text-sm text-muted hover:bg-hover hover:text-ink", page === "models" && "bg-hover font-medium text-ink")}>
+              <Boxes size={14} /> Models
+            </button>
+          )}
+          {onSettings && (
+            <button onClick={onSettings} aria-current={page === "settings" ? "page" : undefined} className={cn("flex h-8 items-center gap-2 rounded-lg px-2 text-sm text-muted hover:bg-hover hover:text-ink", page === "settings" && "bg-hover font-medium text-ink")}>
+              <Settings size={14} /> Settings
+            </button>
+          )}
+        </div>
       )}
-      {onSettings && (
-        <button onClick={onSettings} aria-current={page === "settings" ? "page" : undefined} className={cn("mx-2 mb-2 flex h-8 items-center gap-2 rounded-lg px-2 text-sm text-muted hover:bg-hover hover:text-ink", page === "settings" && "bg-hover font-medium text-ink")}>
-          <Settings size={14} /> Settings
-        </button>
-      )}
-      <label className="m-2 flex h-8 cursor-pointer items-center gap-2 rounded-lg px-2 text-sm text-muted outline-accent hover:bg-hover hover:text-ink has-[:focus-visible]:outline-2">
-        <FileUp size={14} /> Import chat (Hey JSON)
-        <input
-          type="file"
-          accept=".json,application/json"
-          className="sr-only"
-          onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = ""; }}
-        />
-      </label>
     </aside>
   );
 }

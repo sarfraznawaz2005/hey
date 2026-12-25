@@ -17,10 +17,12 @@ pub const FLAG: &str = "--apply-update";
 pub const UPDATED: &str = "--updated";
 pub const FAILED: &str = "--update-failed";
 /// The user's folders. A release never holds them; if one does, they are left alone.
-const USER: [&str; 5] = [
+const USER: [&str; 7] = [
     "models",
     "image-models",
     "voice-models",
+    "formula-models",
+    "search-model",
     "workspace",
     "update",
 ];

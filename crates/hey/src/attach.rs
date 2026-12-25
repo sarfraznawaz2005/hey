@@ -49,6 +49,9 @@ pub fn text_of(name: &str, b: &[u8]) -> Result<String, String> {
     }
     match ext(name).as_str() {
         "pdf" => {
+            // Some programs fill the file with zeros after its end; pdf-extract looks for the end only in the last bytes.
+            let end = b.windows(5).rposition(|w| w == b"%%EOF");
+            let b = end.map_or(b, |i| &b[..i + 5]);
             // pdf-extract can panic on broken files; a panic must not end the engine or the app.
             let r = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(b));
             match r {
@@ -402,6 +405,13 @@ mod tests {
             "Rain & snow\nLine \ttwo"
         );
         assert!(text_of("a.docx", &zip("other.xml", b"x")).is_err());
+        let filled = [pdf(), vec![0; 20_000]].concat();
+        assert!(
+            text_of("a.pdf", &filled)
+                .unwrap()
+                .contains("Hello PDF world"),
+            "zeros after the end of the file"
+        );
         assert!(
             text_of("a.pdf", b"%PDF-1.4 broken").is_err(),
             "a broken pdf is an error, not a panic"

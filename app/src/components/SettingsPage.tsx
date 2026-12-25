@@ -1,18 +1,19 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { engineStatus, images, models as modelApi, prefs, voice, type ImageModel, type Prefs, type VoiceInfo } from "../lib/api";
+import { ApiError, engineStatus, FORMULA_FILES, formulasReady, searchReady, images, models as modelApi, prefs, voice, type ImageModel, type Prefs, type VoiceInfo } from "../lib/api";
 import { VOICE_MODELS, VOICE_REPO } from "../lib/voice";
 import type { Download } from "../lib/types";
 import type { ModelInfo } from "../lib/types";
-import { Button, Confirm, gb } from "./ui";
+import { Button, Confirm, fieldCls, gb, Switch } from "./ui";
 import { CopyButton } from "./Markdown";
 import { AppUpdate } from "./AppUpdate";
 import { EngineBuilds } from "./EngineBuilds";
+import { EngineCompare } from "./EngineCompare";
 import { cn } from "../lib/cn";
+import { SAMPLERS } from "../lib/params";
 
-const PAGES = ["General", "Models", "Images", "Voice", "API", "CLI", "Background", "Engine", "Downloads", "About"] as const;
+const PAGES = ["General", "Models", "Downloads", "Images", "Voice", "Tools", "API", "CLI", "Engine", "About"] as const;
 type Page = (typeof PAGES)[number];
 const TOOLS = ["run_shell", "read_file", "write_file", "edit_file", "list_dir", "find_files", "search_text", "make_dir", "move_path", "delete_path", "get_system_info", "web_search", "web_fetch"];
-const PARAMS: [string, string][] = [["temperature", "0–2"], ["top_p", "0–1"], ["top_k", "0–200"], ["min_p", "0–1"], ["repeat_penalty", "0.5–2"]];
 
 export function Row({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
@@ -27,15 +28,6 @@ export function Row({ label, hint, children }: { label: string; hint?: ReactNode
   );
 }
 
-function Switch({ label, on, onChange, disabled }: { label: string; on: boolean; onChange: (on: boolean) => void; disabled?: boolean }) {
-  return (
-    <button role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => onChange(!on)}
-      className={cn("relative h-5 w-9 rounded-full transition-colors disabled:opacity-50", on ? "bg-accent" : "bg-line")}>
-      <span className={cn("absolute top-0.5 size-4 rounded-full bg-white shadow transition-[left]", on ? "left-4.5" : "left-0.5")} />
-    </button>
-  );
-}
-
 /** A text box that saves on Enter or when it loses focus, only if the text changed. */
 function Field({ label, value, onSave, placeholder, width = "w-48", secret }: { label: string; value: string; onSave: (v: string) => void; placeholder?: string; width?: string; secret?: boolean }) {
   const [v, setV] = useState(value);
@@ -43,7 +35,7 @@ function Field({ label, value, onSave, placeholder, width = "w-48", secret }: { 
   const save = () => v !== value && onSave(v);
   return (
     <input aria-label={label} value={v} placeholder={placeholder} type={secret ? "password" : "text"} onChange={(e) => setV(e.target.value)} onBlur={save}
-      onKeyDown={(e) => e.key === "Enter" && save()} className={cn("h-8 rounded-lg border border-line bg-bg px-2 text-sm", width)} />
+      onKeyDown={(e) => e.key === "Enter" && save()} className={cn(fieldCls, width)} />
   );
 }
 
@@ -56,6 +48,8 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
   const [vinfo, setVinfo] = useState<VoiceInfo | null>(null);
   const [vsizes, setVsizes] = useState<Record<string, number>>({});
   const [cleaning, setCleaning] = useState(false);
+  const [texts, setTexts] = useState<{ bytes: number; ask?: boolean; busy?: boolean } | null>(null);
+  useEffect(() => { if (page === "About") modelApi.readTexts().then((bytes) => setTexts({ bytes }), () => {}); }, [page]);
   const [eng, setEng] = useState<Awaited<ReturnType<typeof engineStatus>> | null>(null);
   const gpu = eng?.gpu ?? null;
   useEffect(() => { if (page === "Engine" || page === "API") engineStatus().then(setEng, () => {}); }, [page, restart]);
@@ -85,6 +79,32 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
     const t = setInterval(poll, 1000);
     return () => clearInterval(t);
   }, [page]);
+  // Images page: the formula reader is three files, shown as one download.
+  const [formulas, setFormulas] = useState<{ ready: boolean; jobs: Download[] } | null>(null);
+  useEffect(() => {
+    if (page !== "Images") return;
+    const poll = () => Promise.all([formulasReady(), modelApi.downloads()]).then(([ready, all]) => setFormulas({ ready, jobs: all.filter((d) => d.id.startsWith("formula-models/") && d.state !== "canceled") }), () => {});
+    poll();
+    const t = setInterval(poll, 1000);
+    return () => clearInterval(t);
+  }, [page]);
+  // Models page: search by meaning, one file.
+  const [search, setSearch] = useState<{ ready: boolean; job?: Download } | null>(null);
+  useEffect(() => {
+    if (page !== "Models") return;
+    const poll = () => Promise.all([searchReady(), modelApi.downloads()]).then(([ready, all]) => setSearch({ ready, job: all.find((d) => d.id.startsWith("search-model/") && d.state !== "canceled") }), () => {});
+    poll();
+    const t = setInterval(poll, 1000);
+    return () => clearInterval(t);
+  }, [page]);
+  const sbad = search?.job && !["running", "verifying", "done"].includes(search.job.state) ? search.job : null;
+  const fjobs = formulas?.jobs ?? [];
+  const fbad = fjobs.find((d) => !["running", "verifying", "done"].includes(d.state));
+  const getFormulas = async () => {
+    setErr(null);
+    for (const file of FORMULA_FILES)
+      await modelApi.download({ file, kind: "formula" }).catch((e) => { if (!(e instanceof ApiError && e.code === "already_installed")) setErr(e instanceof Error ? e.message : String(e)); });
+  };
   const set = async (key: string, value: string | number | boolean | null) => {
     setErr(null);
     try {
@@ -120,7 +140,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
     ["JavaScript", `const r = await fetch("${base}/chat/completions", {\n  method: "POST",\n  headers: { "Content-Type": "application/json"${key ? `, Authorization: "Bearer ${key}"` : ""} },\n  body: JSON.stringify({ model: "${exModel}", messages: [{ role: "user", content: "Hi" }] }),\n});\nconsole.log((await r.json()).choices[0].message.content);`],
   ];
   const modelSelect = (k: string, label: string) => (
-    <select aria-label={label} value={t(k)} onChange={(e) => set(k, e.target.value || null)} className="h-8 max-w-56 rounded-lg border border-line bg-bg px-1 text-sm">
+    <select aria-label={label} value={t(k)} onChange={(e) => set(k, e.target.value || null)} className={cn(fieldCls, "max-w-56")}>
       <option value="">Last used / first model</option>
       {models.map((m) => <option key={m.id} value={m.id}>{m.display_name}</option>)}
     </select>
@@ -141,7 +161,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
         {restart.length > 0 && (
           <div role="status" className="mb-3 flex items-center gap-3 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-sm">
             <span className="flex-1">The engine uses the new {restart.join(", ")} after a restart. A loaded model unloads.</span>
-            <Button onClick={async () => { setErr(null); try { await prefs.restartEngine(); setRestart([]); toast("Engine restarted"); } catch (e) { setErr(String(e)); } }}>Restart engine</Button>
+            <Button onClick={async () => { setErr(null); try { await prefs.restartEngine(); setRestart([]); toast("The engine is restarted."); } catch (e) { setErr(String(e)); } }}>Restart engine</Button>
           </div>
         )}
         {page === "General" && (
@@ -151,8 +171,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             <Row label="Close button hides to the tray" hint="Off: the close button quits Hey."><Switch label="Close button hides to the tray" on={b("close_to_tray")} onChange={(on) => set("close_to_tray", on)} /></Row>
             <Row label="Global hotkey" hint="Opens the quick window from any app, for example Alt+Space. Empty = off. Used after Hey restarts."><Field label="Global hotkey" value={t("global_hotkey")} placeholder="off" onSave={(v) => set("global_hotkey", v || null)} /></Row>
             <Row label="Selected text hotkey" hint="Select text in any app and press this key: Hey can explain, translate or rewrite it. Empty = off. Used after Hey restarts."><Field label="Selected text hotkey" value={t("selection_hotkey")} placeholder="off" onSave={(v) => set("selection_hotkey", v || null)} /></Row>
-            <Row label="Keep the model loaded while Hey runs" hint="The model you used last stays in RAM, also when Hey is hidden in the tray. It unloads when you quit Hey, unload it yourself, or use another model."><Switch label="Keep the model loaded while Hey runs" on={p.idle_unload_minutes === 0} onChange={(on) => set("idle_unload_minutes", on ? "never" : "5")} /></Row>
-            {p.idle_unload_minutes !== 0 && <Row label="Unload the model after" hint="Minutes without use (1–120), when no Hey window is open. Frees the RAM."><Field label="Unload after minutes" width="w-24" value={t("idle_unload_minutes")} onSave={(v) => set("idle_unload_minutes", v)} /></Row>}
+            <Row label="Your location" hint="The model uses it for local news, weather and prices. It stays on this PC, but a web search can contain it. After a change, each old chat is read again once. Empty = not used."><Field label="Your location" value={t("location")} placeholder="Karachi, Pakistan" onSave={(v) => set("location", v || null)} /></Row>
             <Row label="Ask before deleting a chat or message"><Switch label="Ask before deleting a chat or message" on={b("confirm_delete")} onChange={(on) => set("confirm_delete", on)} /></Row>
           </>
         )}
@@ -164,20 +183,53 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             </Row>
             <Row label="Default model for the CLI">{modelSelect("cli_default_model", "Default model for the CLI")}</Row>
             <Row label="Default model for the API" hint="Used when a request names no model.">{modelSelect("api_default_model", "Default model for the API")}</Row>
-            <Row label="Read ahead" hint="Hey loads the model and reads the open chat, and long texts you paste, before you press Enter. Answers start sooner, but it uses the RAM and the processor earlier."><Switch label="Read ahead" on={b("read_ahead")} onChange={(on) => set("read_ahead", on)} /></Row>
+            <h3 className="mt-6 mb-1 text-sm font-semibold">Loading and memory</h3>
+            <Row label="Keep the model loaded while Hey runs" hint="The model you used last stays in RAM, also when Hey is hidden in the tray. It unloads when you quit Hey, unload it yourself, or use another model."><Switch label="Keep the model loaded while Hey runs" on={p.idle_unload_minutes === 0} onChange={(on) => set("idle_unload_minutes", on ? "never" : "5")} /></Row>
+            {p.idle_unload_minutes !== 0 && <Row label="Unload the model after" hint="Minutes without use (1–120), when no Hey window is open. Frees the RAM."><Field label="Unload after minutes" width="w-24" value={t("idle_unload_minutes")} onSave={(v) => set("idle_unload_minutes", v)} /></Row>}
+            <Row label="Default context" hint="Tokens a model can see (512 and up). A small number saves RAM. When a chat or an app needs more, Hey raises it until the model unloads. Each model can have its own on the Models page."><Field label="Default context" width="w-24" value={t("default_ctx")} onSave={(v) => set("default_ctx", v)} /></Row>
             <Row label="Two models at once" hint="Keeps 2 small models loaded, for example one for the CLI and one for chats. The RAM check counts both."><Switch label="Two models at once" on={p.models_max === 2} onChange={(on) => set("models_max", on ? 2 : 1)} /></Row>
-            <Row label="Default context" hint="Tokens a model can see (512 and up). Each model can have its own on the Models page."><Field label="Default context" width="w-24" value={t("default_ctx")} onSave={(v) => set("default_ctx", v)} /></Row>
             <Row label="Load even when the RAM check fails" hint="Windows may then use the page file and get very slow."><Switch label="Load anyway" on={b("load_anyway")} onChange={(on) => set("load_anyway", on)} /></Row>
-            <h3 className="mt-5 mb-1 text-sm font-medium">Sampler values for all models</h3>
+            <h3 className="mt-6 mb-1 text-sm font-semibold">Reading long texts</h3>
+            <Row label="Read ahead" hint="Hey loads the model and reads the open chat, and long texts you paste, before you press Enter. Answers start sooner, but it uses the RAM and the processor earlier."><Switch label="Read ahead" on={b("read_ahead")} onChange={(on) => set("read_ahead", on)} /></Row>
+            <Row label="Quick read of long texts" hint="The model gets only the parts of a long file, or of a long pasted text with a question, that fit your question. So the answer starts in seconds, not minutes. An info line shows it, with a button to read everything. Not used with a graphics card, because that reads fast."><Switch label="Quick read of long texts" on={b("quick_read")} onChange={(on) => set("quick_read", on)} /></Row>
+            <Row label="Search by meaning" hint="An extra for Quick read: Hey also finds parts that say it in other words, and often parts in another language, for example with an Urdu question about an English book. The first question about a long file can take 10 to 60 seconds more. Works on this PC, for files up to about 100 pages. Download: 115 MB.">
+              {search?.ready ? <span className="text-sm text-muted">Installed</span>
+                : search?.job?.state === "running" || search?.job?.state === "verifying" ? <span role="status" className="text-sm text-muted tabular-nums">{Math.min(99, Math.round(search.job.done / 1.15e6))}%</span>
+                : <>{sbad && <span className="text-sm text-danger">{sbad.error ?? "The download stopped."}</span>}<Button disabled={!search} onClick={() => { setErr(null); modelApi.download({ kind: "search" }).catch((e) => setErr(e instanceof Error ? e.message : String(e))); }}>{sbad ? "Try again" : "Download"}</Button></>}
+            </Row>
+            <Row label="Keep read texts on disk" hint="For apps that send long texts, like AgentDesk. The model reads a text once; later, also after a restart, it is ready in seconds. Up to about 8 GB on disk, deleted after 30 days without use. Texts of your chats (deleted ones too) and other apps are in these files, without a password. Off deletes them all."><Switch label="Keep read texts on disk" on={b("prompt_disk")} onChange={(on) => set("prompt_disk", on)} /></Row>
+            <h3 className="mt-6 mb-1 text-sm font-semibold">Sampler values for all models</h3>
             <p className="mb-2 text-xs text-muted">Empty = the model's own value. A model's values (Models page) and a chat's values come first.</p>
-            {PARAMS.map(([k, range]) => (
-              <Row key={k} label={k} hint={range}><Field label={k} width="w-24" placeholder="model" value={params[k] === undefined ? "" : String(params[k])} onSave={(v) => set(`param.${k}`, v || null)} /></Row>
+            {SAMPLERS.map(({ key: k, label, min, max, hint }) => (
+              <Row key={k} label={label} hint={`${hint} ${min} to ${max}.`}><Field label={label} width="w-24" placeholder="model" value={params[k] === undefined ? "" : String(params[k])} onSave={(v) => set(`param.${k}`, v || null)} /></Row>
             ))}
+          </>
+        )}
+        {page === "Tools" && (
+          <>
+            <Row label="Web search without tools" hint="web_search and web_fetch work without -x and with the wrench off (CLI and app)."><Switch label="Web search without tools" on={b("web_tools")} onChange={(on) => set("web_tools", on)} /></Row>
+            <Row label="Exa API key" hint={p.exa_api_key ? "Set. web_search tries Exa first." : "Optional. Without keys, web_search uses DuckDuckGo."}><Field label="Exa API key" secret placeholder={p.exa_api_key ? "••••••" : "none"} value="" onSave={(v) => v && set("exa_api_key", v)} />{b("exa_api_key") && <Button onClick={() => setRemoving({ name: "Exa API key", text: "Web search then works without Exa.", run: () => set("exa_api_key", null) })}>Remove</Button>}</Row>
+            <Row label="Tavily API key" hint={p.tavily_api_key ? "Set. Used when Exa has no key or fails." : "Optional."}><Field label="Tavily API key" secret placeholder={p.tavily_api_key ? "••••••" : "none"} value="" onSave={(v) => v && set("tavily_api_key", v)} />{b("tavily_api_key") && <Button onClick={() => setRemoving({ name: "Tavily API key", text: "Web search then works without Tavily.", run: () => set("tavily_api_key", null) })}>Remove</Button>}</Row>
+            <h3 className="mt-6 mb-1 text-sm font-semibold">Tool trust</h3>
+            <p className="mb-2 text-xs text-muted">Default: tools inside the work folder run, PowerShell and deletes ask. "Allow" never asks; "deny" refuses. Shell: PowerShell.</p>
+            {TOOLS.map((tool) => {
+              const cur = ((p.tool_trust ?? {}) as Record<string, string>)[tool] ?? "";
+              return (
+                <Row key={tool} label={tool}>
+                  <select aria-label={`Trust ${tool}`} value={cur} onChange={(e) => set(`tool_trust.${tool}`, e.target.value || null)} className={fieldCls}>
+                    <option value="">Default</option><option value="allow">Allow</option><option value="ask">Ask</option><option value="deny">Deny</option>
+                  </select>
+                </Row>
+              );
+            })}
           </>
         )}
         {page === "API" && (
           <>
             <Row label="API port" hint={`${eng?.port_user ? `Port ${eng.wanted_port} is used by ${eng.port_user}, so Hey uses ${port} now. ` : ""}Apps call ${base}. 1024–65535.`}><Field label="API port" width="w-24" value={t("api_port")} onSave={(v) => set("api_port", v)} /></Row>
+            <Row label="Keep the API on (background mode)" hint={<>Starts the Hey engine hidden when you log in, so apps and the CLI can use the API at {base} with the app closed. Quit then only unloads the model. Uses no RAM until a model loads.</>}>
+              {moved(p.system.background)}<Switch label="Keep the API on" on={p.system.background !== "off"} onChange={(on) => sys("background", on)} />
+            </Row>
             <Row label="Other PCs on the network" hint="Off: only this PC. On: other PCs need the API key, and Windows Firewall asks once to allow Hey.">
               <Switch label="Other PCs on the network" on={b("lan_access")} onChange={async (on) => { if (on && !key) await prefs.newKey(); set("lan_access", on); }} />
             </Row>
@@ -193,7 +245,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             <Row label="Strict mode" hint="Unsupported parameters give an error instead of a warning."><Switch label="Strict mode" on={b("strict_mode")} onChange={(on) => set("strict_mode", on)} /></Row>
             <Row label="Lock model" hint="Apps get 409 model_busy instead of switching away from the model in use."><Switch label="Lock model" on={b("lock_model")} onChange={(on) => set("lock_model", on)} /></Row>
             <Row label="Allow image URLs" hint="Hey downloads http(s) image URLs that apps send (public addresses only). Off: only images sent as data."><Switch label="Allow image URLs" on={b("allow_image_urls")} onChange={(on) => set("allow_image_urls", on)} /></Row>
-            <h3 className="mt-5 mb-2 text-sm font-medium">Example code</h3>
+            <h3 className="mt-6 mb-2 text-sm font-semibold">Example code</h3>
             {examples.map(([name, code]) => (
               <div key={name} className="mb-3">
                 <div className="mb-1 flex items-center justify-between text-xs text-muted">{name}<CopyButton text={code} label={`Copy ${name} example`} /></div>
@@ -208,39 +260,19 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
               <Switch label="Add hey to PATH" on={p.system.path} onChange={(on) => sys("path", on)} />
             </Row>
             <Row label="Tools on by default" hint="Like hey -x on every question: the model can use this PC. PowerShell and deletes ask first."><Switch label="CLI tools on by default" on={b("cli_tools")} onChange={(on) => set("cli_tools", on)} /></Row>
-            <Row label="Web search without tools" hint="web_search and web_fetch work without -x and with the wrench off (CLI and app)."><Switch label="Web search without tools" on={b("web_tools")} onChange={(on) => set("web_tools", on)} /></Row>
             <Row label="Thinking on in the CLI" hint="For models that can think. --think and --no-think change it for one question."><Switch label="Thinking on in the CLI" on={b("cli_thinking")} onChange={(on) => set("cli_thinking", on)} /></Row>
-            <Row label="Exa API key" hint={p.exa_api_key ? "Set. web_search tries Exa first." : "Optional. Without keys, web_search uses DuckDuckGo."}><Field label="Exa API key" secret placeholder={p.exa_api_key ? "••••••" : "none"} value="" onSave={(v) => v && set("exa_api_key", v)} />{b("exa_api_key") && <Button onClick={() => setRemoving({ name: "Exa API key", text: "Web search then works without Exa.", run: () => set("exa_api_key", null) })}>Remove</Button>}</Row>
-            <Row label="Tavily API key" hint={p.tavily_api_key ? "Set. Used when Exa has no key or fails." : "Optional."}><Field label="Tavily API key" secret placeholder={p.tavily_api_key ? "••••••" : "none"} value="" onSave={(v) => v && set("tavily_api_key", v)} />{b("tavily_api_key") && <Button onClick={() => setRemoving({ name: "Tavily API key", text: "Web search then works without Tavily.", run: () => set("tavily_api_key", null) })}>Remove</Button>}</Row>
-            <h3 className="mt-5 mb-1 text-sm font-medium">Tool trust</h3>
-            <p className="mb-2 text-xs text-muted">Default: tools inside the work folder run, PowerShell and deletes ask. "Allow" never asks; "deny" refuses. Shell: PowerShell.</p>
-            {TOOLS.map((tool) => {
-              const cur = ((p.tool_trust ?? {}) as Record<string, string>)[tool] ?? "";
-              return (
-                <Row key={tool} label={tool}>
-                  <select aria-label={`Trust ${tool}`} value={cur} onChange={(e) => set(`tool_trust.${tool}`, e.target.value || null)} className="h-8 rounded-lg border border-line bg-bg px-1 text-sm">
-                    <option value="">Default</option><option value="allow">Allow</option><option value="ask">Ask</option><option value="deny">Deny</option>
-                  </select>
-                </Row>
-              );
-            })}
           </>
-        )}
-        {page === "Background" && (
-          <Row label="Keep the API on (background mode)" hint={<>Starts the Hey engine hidden when you log in, so apps and the CLI can use the API at {base} with the app closed. Quit then only unloads the model. Uses no RAM until a model loads.</>}>
-            {moved(p.system.background)}<Switch label="Keep the API on" on={p.system.background !== "off"} onChange={(on) => sys("background", on)} />
-          </Row>
         )}
         {page === "Images" && (
           <>
             <Row label="Image model" hint={imgModels.length ? "Used by chats, the CLI (hey image) and the API." : "No image model yet. Get one on the Models page (Image models)."}>
-              <select aria-label="Image model" value={t("image_model")} onChange={(e) => set("image_model", e.target.value || null)} className="h-8 max-w-60 rounded-lg border border-line bg-bg px-2 text-sm">
+              <select aria-label="Image model" value={t("image_model")} onChange={(e) => set("image_model", e.target.value || null)} className={cn(fieldCls, "max-w-60")}>
                 <option value="">The first one ({imgModels[0]?.id ?? "none"})</option>
                 {imgModels.map((m) => <option key={m.id} value={m.id}>{m.id}</option>)}
               </select>
             </Row>
             <Row label="Size" hint="Width x height, 256–1024, multiples of 64. SD-Turbo is made for 512x512; bigger takes much longer.">
-              <select aria-label="Picture size" value={t("image_size")} onChange={(e) => set("image_size", e.target.value)} className="h-8 rounded-lg border border-line bg-bg px-2 text-sm">
+              <select aria-label="Picture size" value={t("image_size")} onChange={(e) => set("image_size", e.target.value)} className={fieldCls}>
                 {[...new Set(["512x512", "768x512", "512x768", "768x768", t("image_size")])].map((x) => <option key={x}>{x}</option>)}
               </select>
             </Row>
@@ -252,6 +284,11 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
               <Button onClick={async () => { const f = await prefs.pickFolder(); if (f) set("images_dir", f); }}>Change…</Button>
               {t("images_dir") && <Button onClick={() => set("images_dir", null)}>Default</Button>}
             </Row>
+            <Row label="Read formulas in pictures" hint="For maths and physics questions: powers, fractions and integrals in an attached picture reach models that cannot see. Works on this PC. Download: 200 MB. Always check the formulas before you send.">
+              {formulas?.ready ? <span className="text-sm text-muted">Installed</span>
+                : fjobs.some((d) => d.state === "running" || d.state === "verifying") ? <span role="status" className="text-sm text-muted tabular-nums">{Math.min(99, Math.round(fjobs.reduce((n, d) => n + d.done, 0) / 2e6))}%</span>
+                : <>{fbad && <span className="text-sm text-danger">{fbad.error ?? "The download stopped."}</span>}<Button disabled={!formulas} onClick={getFormulas}>{fbad ? "Try again" : "Download"}</Button></>}
+            </Row>
             <p className="pt-2 text-xs text-muted">Pictures are made on this PC with stable-diffusion.cpp. The image model loads on the first picture and unloads after the idle time, like chat models.</p>
           </>
         )}
@@ -259,7 +296,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
           <>
             <Row label="Voice input" hint="A mic button in the chat box. Speech becomes text on this PC (whisper.cpp); the audio stays in memory and is never saved or sent."><Switch label="Voice input" on={b("voice")} onChange={(on) => set("voice", on)} /></Row>
             <Row label="Voice model" hint={vinfo?.models.length ? "English only." : "No voice model yet. Download one below."}>
-              <select aria-label="Voice model" value={vinfo?.model ?? ""} onChange={(e) => set("voice_model", e.target.value || null)} className="h-8 rounded-lg border border-line bg-bg px-2 text-sm">
+              <select aria-label="Voice model" value={vinfo?.model ?? ""} onChange={(e) => set("voice_model", e.target.value || null)} className={fieldCls}>
                 {!vinfo?.models.length && <option value="">none</option>}
                 {vinfo?.models.map((m) => <option key={m.file} value={m.file}>{m.file} ({gb(m.size)})</option>)}
               </select>
@@ -270,24 +307,25 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
               return (
                 <Row key={m.file} label={`Download ${m.name}`} hint={`${m.note} ${vsizes[m.file] ? gb(vsizes[m.file]) : ""}`}>
                   {have ? <span className="text-sm text-muted">Installed</span>
-                    : d && d.state !== "done" ? <span className="text-sm text-muted tabular-nums">{d.state === "running" ? `${Math.round((d.done / (d.size || 1)) * 100)} %` : d.state}</span>
+                    : d && d.state !== "done" ? <span className="text-sm text-muted tabular-nums">{d.state === "running" ? `${Math.round((d.done / (d.size || 1)) * 100)}%` : d.state[0].toUpperCase() + d.state.slice(1)}</span>
                     : <Button onClick={() => modelApi.download({ repo: VOICE_REPO, file: m.file, kind: "voice" }).catch((e) => setErr(String(e)))}>Download</Button>}
                 </Row>
               );
             })}
+            <Row label="Voice models folder"><Button onClick={() => prefs.openDir("voice_models")}>Open</Button></Row>
             <Row label="Microphone" hint="The Windows default, or a microphone by name.">
-              <select aria-label="Microphone" value={t("voice_device")} onChange={(e) => set("voice_device", e.target.value || null)} className="h-8 max-w-60 rounded-lg border border-line bg-bg px-2 text-sm">
+              <select aria-label="Microphone" value={t("voice_device")} onChange={(e) => set("voice_device", e.target.value || null)} className={cn(fieldCls, "max-w-60")}>
                 <option value="">Windows default</option>
                 {vinfo?.devices.map((d) => <option key={d} value={d}>{d}</option>)}
               </select>
             </Row>
             <Row label="Longest recording" hint="Seconds (10–600). The recording stops and turns into text by itself."><Field label="Longest recording" width="w-24" value={t("voice_max_secs")} onSave={(v) => set("voice_max_secs", v)} /></Row>
-            <Row label="Voice models folder"><Button onClick={() => prefs.openDir("voice_models")}>Open</Button></Row>
           </>
         )}
         {page === "Engine" && (
           <>
             <EngineBuilds />
+            <EngineCompare />
             <Row label="CPU threads" hint="auto = physical cores (best on most PCs), or 1–64."><Field label="CPU threads" width="w-24" value={p.threads === 0 ? "auto" : t("threads")} onSave={(v) => set("threads", v)} /></Row>
             <Row label="Use the graphics card" hint={gpu ? `In use: ${gpu}. Turn it off if models do not load or Hey stops.` : "Used when this PC has a real graphics card. Built-in graphics are slower than the processor, so Hey does not use them."}><Switch label="Use the graphics card" on={b("gpu")} onChange={(on) => set("gpu", on)} /></Row>
             <Row label="Load time limit" hint="Seconds a model may take to load (10–3600)."><Field label="Load time limit" width="w-24" value={t("load_timeout_secs")} onSave={(v) => set("load_timeout_secs", v)} /></Row>
@@ -298,7 +336,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
           <>
             <Row label="Continue downloads when Hey starts" hint="Unfinished model downloads (.part files) go on by themselves."><Switch label="Continue downloads" on={b("auto_resume_downloads")} onChange={(on) => set("auto_resume_downloads", on)} /></Row>
             <Row label="Hugging Face token" hint={p.hf_token ? "Saved in Windows Credential Manager. Sent only to huggingface.co, for gated models." : "Optional, for gated models. Saved in Windows Credential Manager, not in a file."}>
-              <Field label="Hugging Face token" secret placeholder={p.hf_token ? "••••••" : "hf_…"} value="" onSave={async (v) => { if (!v) return; try { await prefs.hfToken(v); await load(); toast("Token saved"); } catch (e) { setErr(String(e)); } }} />
+              <Field label="Hugging Face token" secret placeholder={p.hf_token ? "••••••" : "hf_…"} value="" onSave={async (v) => { if (!v) return; try { await prefs.hfToken(v); await load(); toast("The token is saved."); } catch (e) { setErr(String(e)); } }} />
               {p.hf_token && <Button onClick={() => setRemoving({ name: "Hugging Face token", text: "Hey then cannot download locked models.", run: async () => { await prefs.hfToken(null); await load(); } })}>Remove</Button>}
             </Row>
             <p className="pt-2 text-xs text-muted">A download's .part file sits next to the model in the models folder, so the finished file needs no copy.</p>
@@ -308,8 +346,21 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
           <>
             <AppUpdate version={p.version} />
             <Row label="Look for a new version once a day" hint="Asks GitHub and shows a Windows notification. Hey sends nothing about you, and installs only when you click Update."><Switch label="Look for a new version" on={b("update_check")} onChange={(on) => set("update_check", on)} /></Row>
-            <Row label="Licenses" hint="llama.cpp (MIT), stable-diffusion.cpp (MIT), whisper.cpp (MIT), ONNX Runtime (MIT), PP-OCRv6 (Apache-2.0), cpal (Apache-2.0), Tauri (MIT/Apache-2.0), React (MIT), pdf-extract (MIT), and others in the LICENSES folder next to Hey.exe."><span /></Row>
+            <Row label="Licenses" hint="llama.cpp (MIT), stable-diffusion.cpp (MIT), whisper.cpp (MIT), ONNX Runtime (MIT), PP-OCRv6 (Apache-2.0), Pix2Text 1.5 (reader MIT, finder AGPL-3.0; an extra download, not part of Hey), cpal (Apache-2.0), Tauri (MIT/Apache-2.0), React (MIT), pdf-extract (MIT), and others in the LICENSES folder next to Hey.exe."><span /></Row>
             <Row label="Chats and settings" hint={p.paths.data}><Button onClick={() => prefs.openDir("data")}>Open folder</Button></Row>
+            {texts && (
+              <Row label="Temporary files" hint="Texts that models have read, logs, and the cache of the window (it goes when Hey starts again). Your chats, pictures and models stay. The next message with each model takes longer, once.">
+                <span className="text-sm text-muted">{gb(texts.bytes)}</span>
+                <Button disabled={!texts.bytes || texts.busy} onClick={() => setTexts({ ...texts, ask: true })}>{texts.busy ? "Deleting…" : "Delete now"}</Button>
+              </Row>
+            )}
+            <Confirm open={!!texts?.ask} onOpenChange={(o) => !o && setTexts((x) => x && { ...x, ask: false })} title="Delete the temporary files?" action="Delete"
+              text={`This frees ${gb(texts?.bytes ?? 0)}. A loaded model unloads first. Your chats and models stay. Apps like AgentDesk must read their long texts again, which can take many minutes.`}
+              onConfirm={() => {
+                setErr(null);
+                setTexts((x) => x && { ...x, ask: false, busy: true });
+                modelApi.deleteReadTexts().then((bytes) => { setTexts({ bytes }); toast("The temporary files are deleted. The window cache goes when Hey starts again."); }, (e) => { setErr(e instanceof Error ? e.message : String(e)); setTexts((x) => x && { ...x, busy: false }); });
+              }} />
             <Row label="Before you delete Hey" hint="Removes Hey from PATH and from login, stops the engine and quits. Then you can delete the Hey folder.">
               <Button onClick={() => setCleaning(true)}>Clean up…</Button>
             </Row>

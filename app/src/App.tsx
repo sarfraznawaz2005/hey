@@ -1,36 +1,52 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { cn } from "./lib/cn";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { DropdownMenu, Tooltip } from "radix-ui";
-import { AlertCircle, ArrowDown, ArrowUp, Download, Info, Loader2, Maximize2, Menu, MoreHorizontal, Pin, RotateCw, SquarePen, X } from "lucide-react";
+import { AlertCircle, ArrowDown, ArrowUp, Copy, Download, Info, Loader2, Maximize2, Menu, MoreHorizontal, Pin, RotateCw, SquarePen, X } from "lucide-react";
 import { Sidebar } from "./components/Sidebar";
 import { MessageItem } from "./components/MessageItem";
-import { Composer } from "./components/Composer";
+import { Composer, dropDraft } from "./components/Composer";
+import { stopReading } from "./lib/speech";
 import { ChatSettings } from "./components/ChatSettings";
 import { ModelsPage } from "./components/ModelsPage";
 import { SettingsPage } from "./components/SettingsPage";
 import { Onboarding } from "./components/Onboarding";
-import { Button, Confirm, gb, IconButton } from "./components/ui";
+import { fieldCls, Button, Confirm, gb, IconButton, itemCls, menuCls } from "./components/ui";
 import { ApiError, chatStream, connect, db, engineStatus, images, listModels, models as modelApi, onEvent, prefs, saveFile, tools, win, type ImageJob, type ImageModel, type ToolAsk } from "./lib/api";
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
-import { addCallDelta, callMessage, MAX_STEPS, shortSteps, type ToolCall } from "./lib/tools";
-import { buildBody, statsFrom, thinkLevel, titleFrom } from "./lib/chat";
-import { fileName, parseImport, toJson, toMarkdown, toText } from "./lib/exporters";
+import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, shortSteps, type ToolCall } from "./lib/tools";
+import { buildBody, QUICK_READ, type SlowRead, slowRead, statsFrom, thinkLevel, timeLeft, titleFrom } from "./lib/chat";
+import { fileName, toMarkdown, toText } from "./lib/exporters";
 import type { Chat, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
 
 const draft = (model: string | null): Chat => ({ id: 0, title: "New chat", model, system_prompt: null, params: {}, thinking: null, pinned: false, created_at: 0, updated_at: 0 });
 
 type Mode = { kind: "new" } | { kind: "regen"; target: Message } | { kind: "continue"; target: Message };
-type Live = { msg: Message; notice: string | null; since: number; picture?: { prompt: string; job: ImageJob | null } };
+type Live = { msg: Message; notice: string | null; since: number; read?: SlowRead; picture?: { prompt: string; job: ImageJob | null } };
 type PictureOpts = { size?: string; n?: number; seed?: number };
 /** What a message keeps about a picture (PLAN 15.2: prompt, seed and settings are saved with the chat). */
 const pictureMeta = (j: ImageJob) => ({ prompt: j.ask.prompt, seed: j.ask.seed, steps: j.ask.steps, size: `${j.ask.width}x${j.ask.height}`, model: j.ask.model, seconds: j.seconds, files: j.files.length });
 const NO_TOOLS_NOTE = "This model cannot use tools, so Hey used your message as the picture prompt.";
+const BUSY = "Hey is still writing an answer. Wait for it, or stop it first.";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type ErrorCard = { message: string; retry: () => void; loadAnyway?: () => void };
 
-const EXAMPLES = ["Explain how rain forms", "PowerShell: list big files", "3 ideas for a quick dinner", "How are RAM and disk different?"];
-const itemCls = "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-panel";
+function ErrorBox({ message, retry, loadAnyway }: { message: string; retry?: () => void; loadAnyway?: () => void }) {
+  return (
+    <div role="alert" className="rounded-xl border border-danger/30 bg-danger-soft p-4 text-sm text-danger">
+      <p className="flex items-start gap-2 [overflow-wrap:anywhere]"><AlertCircle size={16} className="mt-0.5 shrink-0" /> {message}</p>
+      {retry && (
+        <div className="mt-3 flex gap-2">
+          <Button onClick={retry}><RotateCw size={14} /> Retry</Button>
+          {loadAnyway && <Button variant="danger" onClick={loadAnyway}>Load anyway</Button>}
+        </div>
+      )}
+      {loadAnyway && <p className="mt-2 text-xs">Load anyway can make Windows slow or close other apps if RAM runs out.</p>}
+    </div>
+  );
+}
 
+const EXAMPLES = ["Explain how rain forms", "PowerShell: list big files in Downloads", "3 ideas for a quick dinner", "What is top news today"];
 /** "loading model x, about 40 s" -> friendly text with the display name. */
 function noticeText(n: string, models: ModelInfo[], secs: number): string {
   const name = (id: string) => models.find((m) => m.id === id)?.display_name ?? id;
@@ -80,12 +96,17 @@ export default function App() {
   const [ported, setPorted] = useState<{ port: number; wanted: number; user: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toDelete, setToDelete] = useState<Chat | null>(null);
+  const [allToDelete, setAllToDelete] = useState<Chat[]>([]);
   const [msgToDelete, setMsgToDelete] = useState<Message | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [ram, setRam] = useState<string | null>(null);
   const [view, setView] = useState<"chat" | "models" | "settings">("chat");
-  const [settingsPage, setSettingsPage] = useState<"General" | "Voice">("General");
+  const [settingsPage, setSettingsPage] = useState<"General" | "Voice" | "Images">("General");
   const [askDelete, setAskDelete] = useState(true);
+  /** Saved instructions by name. */
+  /** Where the user is (a setting): the model gets it in every chat. */
+  const [place, setPlace] = useState("");
+  const [roles, setRoles] = useState<Record<string, string>>({});
   const [moved, setMoved] = useState(false);
   const [onboard, setOnboard] = useState(false);
   const [nonMoe, setNonMoe] = useState<{ m: ModelInfo; then: () => void } | null>(null);
@@ -105,7 +126,7 @@ export default function App() {
   const askRef = useRef<ToolAsk | null>(null);
   const showAsk = (a: ToolAsk | null) => { askRef.current = a; setAsk(a); };
   const loadTools = () => tools.info().then((i) => { toolInfo.current = i; setToolsOn(i.on); setWebOn(i.web); }).catch(() => {});
-  const loadPrefs = () => prefs.get().then((p) => { setAskDelete(p.confirm_delete !== false); setAhead(p.read_ahead === true); setImagesDir(p.paths?.images ?? ""); setMoved(p.system.stale.length > 0); return p; }).catch(() => null);
+  const loadPrefs = () => prefs.get().then((p) => { setAskDelete(p.confirm_delete !== false); setPlace(String(p.location ?? "")); setRoles((p.roles ?? {}) as Record<string, string>); setAhead(p.read_ahead === true); setImagesDir(p.paths?.images ?? ""); setMoved(p.system.stale.length > 0); return p; }).catch(() => null);
   useEffect(() => {
     loadTools();
     loadPrefs().then(async (p) => {
@@ -116,6 +137,8 @@ export default function App() {
       }
     });
   }, []);
+  // Settings can change what a chat uses.
+  useEffect(() => { if (view === "settings") return () => { loadPrefs(); }; }, [view]);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -214,7 +237,7 @@ export default function App() {
   }, [busy, cur.chat.model, models]);
 
   // Tray events and the other window: latest handlers via a ref, so the listeners subscribe once.
-  const on = useRef({ newChat: () => {}, openChat: (_id: number) => {}, settings: () => {}, toast: (_t: string) => {}, selection: (_t: string) => {}, focus: () => {} });
+  const on = useRef({ newChat: () => {}, openChat: (_id: number) => {}, settings: () => {}, toast: (_t: string) => {}, selection: (_t: string) => {}, focus: () => {}, asked: () => {} });
   useEffect(() => {
     const subs = [
       onEvent("hey://new-chat", () => on.current.newChat()),
@@ -222,8 +245,9 @@ export default function App() {
       onEvent("hey://settings", () => on.current.settings()),
       onEvent<string>("hey://selection", (t) => on.current.selection(t)),
       onEvent<string>("hey://toast", (t) => on.current.toast(t)),
+      onEvent<string>("hey://hidden", (label) => { if (label === win.label()) stopReading(); }),
       onEvent("hey://shown", () => inputRef.current?.focus()),
-      onEvent<ToolAsk>("hey://tool-ask", (a) => showAsk(a)),
+      onEvent<ToolAsk>("hey://tool-ask", (a) => { showAsk(a); on.current.asked(); }),
     ];
     // Both windows share hey.db: show what the other window changed.
     const focus = () => on.current.focus();
@@ -247,7 +271,9 @@ export default function App() {
   };
 
   const openChat = async (id: number) => {
-    if (busy) return;
+    // The open chat, also while it answers: only go back to it.
+    if (id === curRef.current.chat.id) { setView("chat"); return toBottom(); }
+    if (busy) return show(BUSY);
     setView("chat");
     const r = await db.getChat(id);
     if (!r) return refreshChats();
@@ -301,7 +327,7 @@ export default function App() {
     const draw = !more && imageModels.length > 0 && !!model?.capabilities.tools;
     const schemas = [...(info?.schemas ?? []), ...(draw ? [IMAGE_TOOL] : [])];
     const note = [info?.note, draw ? IMAGE_NOTE : null].filter(Boolean).join("\n\n");
-    const body = buildBody(chat, history, model, loadAnyway, new Date(), !!info, schemas.length > 0);
+    const body = buildBody(chat, history, model, loadAnyway, new Date(), !!info, schemas.length > 0, place);
     const sent = body.messages as Record<string, unknown>[];
     if (schemas.length) {
       if (sent[0]?.role === "system") sent[0] = { ...sent[0], content: `${sent[0].content}\n\n${note}` };
@@ -328,8 +354,11 @@ export default function App() {
     setBanner(null);
     setWarnings([]);
     const { body, sent, schemas, webOnly } = request(chat, history, mode.kind === "continue", loadAnyway);
+    const thinkOff = (body.chat_template_kwargs as { enable_thinking?: boolean } | undefined)?.enable_thinking === false;
+    const tool_thought = (thinkOff && schemas.length > 0) || undefined;
     const firstStep = sent.length;
     const steps: string[] = [];
+    let failedCall = "", repeated = 0;
     const pics: { links: string; meta: ReturnType<typeof pictureMeta> }[] = [];
     const picText = () => pics.map((p) => p.links).join("\n");
     let badArgs = 0;
@@ -359,13 +388,15 @@ export default function App() {
     let painted = 0;
     /** What a tool step does now. Without it nothing moves while a page loads and the model reads it. */
     let doing: string | null = null;
+    /** The engine raised the context for this chat (PLAN 45). */
+    let note: string | undefined;
     const paint = () => {
       if (timer) return;
       const gap = Math.min(500, 100 + (prefix.length + content.length + reasoning.length) / 27);
       timer = window.setTimeout(() => {
         timer = 0;
         painted = performance.now();
-        setLive((l) => ({ since: l?.since ?? Date.now(), notice: doing, picture: l?.picture, msg: { ...base, content: [picText(), prefix + content].filter(Boolean).join("\n\n"), reasoning: reasoning || null, stats: steps.length ? { tools: [...steps] } : null } }));
+        setLive((l) => ({ since: l?.since ?? Date.now(), notice: doing, picture: l?.picture, msg: { ...base, content: [picText(), prefix + content].filter(Boolean).join("\n\n"), reasoning: reasoning || null, stats: steps.length || note || tool_thought ? { note, tool_thought, tools: [...steps] } : null } }));
       }, Math.max(0, painted + gap - performance.now()));
     };
     let failed: { message: string; loadAnyway: boolean } | null = null;
@@ -380,7 +411,9 @@ export default function App() {
             setLive((l) => (l ? { ...l, notice, since: l.notice ? l.since : Date.now() } : l));
             continue;
           }
+          if (ev.type === "warning" && (ev.text.includes("raised the context") || ev.text.startsWith(QUICK_READ))) { note = !note || note.includes(ev.text) ? ev.text : `${note} ${ev.text}`; setLive((l) => l && { ...l, msg: { ...l.msg, stats: { ...l.msg.stats, note } } }); continue; }
           if (ev.type === "warning") { if (!ev.text.startsWith("Reloaded")) warns.push(ev.text); continue; }
+          if (ev.type === "progress") { setLive((l) => l && { ...l, read: slowRead(ev.p, l.read) }); continue; }
           if (ev.type !== "reasoning") thinkEnd(); // a tool step is not thinking time
           if (ev.type === "tool_call") { addCallDelta(calls, ev); continue; }
           if (ev.type === "reasoning" || ev.type === "content") doing = null;
@@ -417,10 +450,18 @@ export default function App() {
             sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: `The tool ${c.name} is not available in this chat.` });
             continue;
           }
+          // The same step right after it failed: small models do this again and again.
+          if (failedCall === c.name + c.args) {
+            if (repeated++) throw new Error("The model tried the same failed step again and again, so Hey stopped. Ask in other words, or ask for less.");
+            steps.push(`${c.name} (the same step again: not run)`);
+            sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: AGAIN });
+            continue;
+          }
           doing = toolNotice(c.name, c.args);
           paint();
           const r = await tools.call(chat.id, c.name, c.args, webOnly);
           if (ctrl.signal.aborted) throw new DOMException("stopped", "AbortError");
+          failedCall = isFailure(r.text) ? c.name + c.args : "";
           steps.push(r.summary || c.name); // the summary starts with the tool name
           sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: r.text });
           if (r.bad_args && ++badArgs >= 2) throw new Error(`The model sent bad tool arguments again, so Hey stopped. Last error: ${r.text}`);
@@ -440,19 +481,7 @@ export default function App() {
       finish = failed ? "error" : "stopped";
     }
     clearTimeout(timer);
-    /** The error card. `again` is what Retry does. */
-    const fail = (f: { message: string; loadAnyway: boolean }, again: Mode, past = history) =>
-      setError({
-        message: f.message,
-        retry: () => generate(chat, past, again),
-        loadAnyway: f.loadAnyway ? () => generate(chat, past, again, true) : undefined,
-      });
-    if (failed && !content && !pics.length && !(reasoning && mode.kind !== "continue")) {
-      setLive(null);
-      fail(failed, mode);
-      refreshModels().catch(() => {});
-      return;
-    }
+    const nothing = !!failed && !content && !pics.length && !(reasoning && mode.kind !== "continue");
     thinkEnd();
     setWarnings(warns);
     content = [picText(), content].filter(Boolean).join("\n\n");
@@ -460,15 +489,18 @@ export default function App() {
       setLive(null);
       return;
     }
-    lastUsed.current = chat.model;
-    const stats = { ...statsFrom(timings, usage, thinkMs, finish), ...(steps.length ? { tool_steps: steps.length, tools: steps, history: shortSteps(sent.slice(firstStep)) } : {}), ...(pics.length ? { images: pics.map((p) => p.meta) } : {}) };
+    if (!nothing) lastUsed.current = chat.model;
+    const error = failed && { message: failed.message, ram: failed.loadAnyway || undefined, more: mode.kind === "continue" || undefined };
+    const stats = { ...statsFrom(timings, usage, thinkMs, finish), ...(note && { note }), ...(tool_thought && reasoning && { tool_thought }), ...(steps.length ? { tool_steps: steps.length, tools: steps, history: shortSteps(sent.slice(firstStep)) } : {}), ...(pics.length ? { images: pics.map((p) => p.meta) } : {}), ...(error && { error }) };
     const v = { content, reasoning: reasoning || null, stats };
     let saved: Message | null = null;
     try {
       if (mode.kind === "new") {
         saved = await db.saveMessage({ chat_id: chat.id, role: "assistant", ...v, versions: [v], active: 0 });
+      } else if (nothing && error && (mode.kind === "continue" || mode.target.content)) {
+        saved = await db.saveMessage({ ...mode.target, stats: { ...mode.target.stats, error } }); // the good text stays
       } else if (mode.kind === "regen") {
-        const versions = [...mode.target.versions, v];
+        const versions = [...mode.target.versions.filter((x) => !x.stats?.error || x.content || x.reasoning), v];
         saved = await db.saveMessage({ ...mode.target, ...v, versions, active: versions.length - 1 });
       } else {
         const t = mode.target;
@@ -480,12 +512,8 @@ export default function App() {
       show(`The answer could not be saved: ${e}`);
     }
     await reload(chat.id, true);
-    // The text so far is saved. Retry writes a new version of that answer (or goes on with it), not a second answer.
-    if (failed) {
-      if (!saved) fail(failed, mode);
-      else if (mode.kind === "continue") fail(failed, { kind: "continue", target: saved }, [...history.slice(0, -1), saved]);
-      else fail(failed, { kind: "regen", target: saved });
-    }
+    // The error is saved with the message, which shows it (`retryFailed`). This card is only for when saving failed too.
+    if (failed && !saved) setError({ message: failed.message, retry: () => generate(chat, history, mode), loadAnyway: failed.loadAnyway ? () => generate(chat, history, mode, true) : undefined });
     refreshModels().catch(() => {});
     inputRef.current?.focus();
   }
@@ -526,14 +554,10 @@ export default function App() {
       await db.saveMessage({ chat_id: chat.id, role: "assistant", content, stats, versions: [{ content, reasoning: null, stats }], active: 0 });
     } catch (e) {
       if (!ctrl.signal.aborted) {
-        setLive(null);
-        const code = e instanceof ApiError ? e.code : "";
-        setError({
-          message: e instanceof Error ? e.message : String(e),
-          retry: () => makePicture(chat, prompt, opts, note, label),
-          loadAnyway: code === "insufficient_memory" ? () => makePicture(chat, prompt, opts, note, label, true) : undefined,
-        });
-        return;
+        const error = { message: e instanceof Error ? e.message : String(e), ram: (e instanceof ApiError && e.code === "insufficient_memory") || undefined, picture: { prompt, opts, note, label } };
+        const stats = { finish: "error", error };
+        await db.saveMessage({ chat_id: chat.id, role: "assistant", content: "", stats, versions: [{ content: "", reasoning: null, stats }], active: 0 })
+          .catch(() => setError({ message: error.message, retry: () => makePicture(chat, prompt, opts, note, label) }));
       }
     }
     await reload(chat.id, true);
@@ -552,7 +576,10 @@ export default function App() {
     const { cmd, direct } = directPicture(chat, text);
     if (direct !== null && !imageModels.length) return show("No image model is installed. Get one on the Models page (Image models).");
     if (!chat.model && direct === null) return show("Pick a model first.");
-    if (chat.id === 0) chat = await db.createChat({ ...chat, title: titleFrom(cmd ?? text) });
+    if (chat.id === 0) {
+      chat = await db.createChat({ ...chat, title: titleFrom(cmd ?? text) });
+      dropDraft(chat.id);
+    }
     const user = await db.saveMessage({ chat_id: chat.id, role: "user", content: text });
     const msgs = [...curRef.current.msgs, user];
     setCurrent({ chat, msgs });
@@ -564,6 +591,8 @@ export default function App() {
 
   const { chat, msgs } = cur;
   const model = models.find((m) => m.id === chat.model);
+  const role = Object.keys(roles).find((r) => roles[r] === chat.system_prompt);
+  const roleNow = role && `role:${role}`;
   const before = (m: Message) => msgs.filter((x) => x.seq < m.seq);
 
   const regenerate = (m: Message) => {
@@ -572,6 +601,21 @@ export default function App() {
     // A /image answer: a new picture with a new seed, next to the old one.
     if (direct !== null) return makePicture(chat, direct, {}, cmd ? "" : NO_TOOLS_NOTE, `Again: ${direct}`);
     return generate(chat, before(m), { kind: "regen", target: m });
+  };
+  /** Retry on a saved error: a new version of that answer (or more of it), not a second answer. */
+  const retryFailed = async (m: Message, loadAnyway = false) => {
+    const { picture: p, more } = m.stats!.error!;
+    if (p) {
+      await db.deleteMessage(m.id);
+      setCurrent((c) => ({ ...c, msgs: c.msgs.filter((x) => x.id !== m.id) }));
+      return makePicture(chat, p.prompt, p.opts, p.note, p.label, loadAnyway);
+    }
+    return more ? generate(chat, [...before(m), m], { kind: "continue", target: m }, loadAnyway) : generate(chat, before(m), { kind: "regen", target: m }, loadAnyway);
+  };
+  /** The same question again, now with the whole file. The chat keeps this: another choice later means a new read. */
+  const readAll = async (m: Message) => {
+    await patchChat({ params: { ...curRef.current.chat.params, read_all: true } });
+    return generate({ ...chat, params: { ...chat.params, read_all: true } }, before(m), { kind: "regen", target: m });
   };
   const cont = (m: Message) => generate(chat, [...before(m), m], { kind: "continue", target: m });
   const editResend = async (m: Message, text: string) => {
@@ -586,6 +630,12 @@ export default function App() {
   const removeChat = async (c: Chat) => {
     await db.deleteChat(c.id);
     if (c.id === curRef.current.chat.id) setCurrent({ chat: draft(defaultModel(models)), msgs: [] });
+    refreshChats();
+  };
+  const removeAll = async (all: Chat[]) => {
+    await db.deleteChats(all.map((c) => c.id));
+    const { chat } = curRef.current;
+    if (chat.id && !(await db.getChat(chat.id))) setCurrent({ chat: draft(defaultModel(models)), msgs: [] });
     refreshChats();
   };
   const deleteMsg = async (m: Message) => { await db.deleteMessage(m.id); await reload(chat.id); };
@@ -613,6 +663,7 @@ export default function App() {
     openChat: (id) => (id ? openChat(id) : newChat()),
     settings: () => { setSettingsPage("General"); setView("settings"); },
     toast: show,
+    asked: () => { if (view !== "chat") show("A tool needs your answer. Click the chat with the ? sign."); },
     selection: (t) => {
       if (busy) return show("Hey is still writing. Press the key again when it is done.");
       newChat();
@@ -634,8 +685,8 @@ export default function App() {
   };
   const togglePin = () => { const p = !pinned; setPinned(p); win.pin(p).catch(() => {}); };
 
-  const exportAs = async (kind: "md" | "json" | "txt") => {
-    const text = kind === "md" ? toMarkdown(chat, msgs, imagesDir) : kind === "json" ? toJson(chat, msgs) : toText(chat, msgs);
+  const exportAs = async (kind: "md" | "txt") => {
+    const text = kind === "md" ? toMarkdown(chat, msgs, imagesDir) : toText(chat, msgs);
     try {
       const path = await saveFile(fileName(chat.title, kind), text);
       if (path) show(`Saved ${path}`);
@@ -643,18 +694,6 @@ export default function App() {
       show(String(e));
     }
   };
-  const importFile = async (f: File) => {
-    try {
-      const { chat: c, messages } = parseImport(await f.text());
-      const made = await db.importChat(c, messages);
-      await refreshChats();
-      await openChat(made.id);
-      show(`Imported "${made.title}".`);
-    } catch (e) {
-      show(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   // Shortcuts (PLAN 8.3).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -694,10 +733,12 @@ export default function App() {
           onQuery={setQuery}
           onOpen={(id) => { setNavOpen(false); openChat(id); }}
           onNew={() => { setNavOpen(false); newChat(); }}
-          onPin={async (c) => { await db.updateChat(c.id, { pinned: !c.pinned }); refreshChats(); if (c.id === chat.id) setCurrent((x) => ({ ...x, chat: { ...x.chat, pinned: !c.pinned } })); }}
+          onStar={async (c) => { await db.updateChat(c.id, { pinned: !c.pinned }); refreshChats(); if (c.id === chat.id) setCurrent((x) => ({ ...x, chat: { ...x.chat, pinned: !c.pinned } })); }}
           onRename={async (c, title) => { await db.updateChat(c.id, { title }); refreshChats(); if (c.id === chat.id) setCurrent((x) => ({ ...x, chat: { ...x.chat, title } })); }}
           onDelete={(c) => (askDelete ? setToDelete(c) : removeChat(c))}
-          onImport={importFile}
+          onDeleteAll={busy ? undefined : setAllToDelete}
+          busy={busy}
+          asking={!!ask}
           searchRef={searchRef}
           onModels={quick ? undefined : () => setView("models")}
           onSettings={quick ? undefined : () => { setSettingsPage("General"); setView("settings"); }}
@@ -720,7 +761,7 @@ export default function App() {
               guard={guard}
               toast={show}
               notice={(t) => friendly(noticeText(t, models, 0).replace(/ · 0 s$| 0 s$/, ""), models)}
-              onChat={(id) => { localStorage.setItem("hey.lastModel", id); setCurrent({ chat: draft(id), msgs: [] }); setView("chat"); }}
+              onChat={(id) => { if (busy) return show(BUSY); localStorage.setItem("hey.lastModel", id); setCurrent({ chat: draft(id), msgs: [] }); setView("chat"); }}
             />
           </main>
         ) : (
@@ -744,12 +785,11 @@ export default function App() {
                   <Button variant="ghost" aria-label="Chat actions"><MoreHorizontal size={16} /></Button>
                 </DropdownMenu.Trigger>
                 <DropdownMenu.Portal>
-                  <DropdownMenu.Content align="end" sideOffset={4} className="z-50 w-52 rounded-lg border border-line bg-bg p-1 shadow-soft">
+                  <DropdownMenu.Content align="end" sideOffset={4} className={cn(menuCls, "w-52")}>
                     <DropdownMenu.Item className={itemCls} onSelect={() => exportAs("md")}><Download size={14} /> Export as Markdown</DropdownMenu.Item>
-                    <DropdownMenu.Item className={itemCls} onSelect={() => exportAs("json")}><Download size={14} /> Export as Hey JSON</DropdownMenu.Item>
                     <DropdownMenu.Item className={itemCls} onSelect={() => exportAs("txt")}><Download size={14} /> Export as text</DropdownMenu.Item>
                     <DropdownMenu.Item className={itemCls} onSelect={() => navigator.clipboard.writeText(toMarkdown(chat, msgs, imagesDir)).then(() => show("Copied the whole chat."))}>
-                      <Download size={14} /> Copy whole chat
+                      <Copy size={14} /> Copy whole chat
                     </DropdownMenu.Item>
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
@@ -761,7 +801,7 @@ export default function App() {
             <div role="status" className="flex items-center gap-2 border-b border-line bg-warn-soft px-4 py-2 text-sm text-warn">
               <Info size={15} /> <span className="flex-1">The Hey folder moved. PATH or start at login still points at the old folder.</span>
               <Button onClick={() => prefs.systemFix().then(loadPrefs).catch((e) => show(String(e)))}>Fix it</Button>
-              <button aria-label="Hide" onClick={() => setMoved(false)}><X size={14} /></button>
+              <IconButton label="Hide" className="size-6 text-warn" onClick={() => setMoved(false)}><X size={14} /></IconButton>
             </div>
           )}
           {ported && !quick && (
@@ -769,13 +809,13 @@ export default function App() {
               <Info size={15} className="shrink-0" />
               <span className="min-w-0 flex-1">Port {ported.wanted} is used by {ported.user}, so Hey uses port {ported.port} now. Chats work as normal. If other apps use Hey, give them the new address: http://127.0.0.1:{ported.port}/v1</span>
               <Button onClick={() => prefs.set("api_port", String(ported.port)).then(() => { portSeen(); show(`Hey always uses port ${ported.port} now`); }, (e) => show(String(e)))}>Always use {ported.port}</Button>
-              <button aria-label="Hide" onClick={portSeen}><X size={14} /></button>
+              <IconButton label="Hide" className="size-6 text-warn" onClick={portSeen}><X size={14} /></IconButton>
             </div>
           )}
           {banner && (
             <div role="status" className="flex items-center gap-2 border-b border-line bg-warn-soft px-4 py-2 text-sm text-warn">
               <Info size={15} /> {banner}
-              <button aria-label="Hide" className="ml-auto" onClick={() => setBanner(null)}><X size={14} /></button>
+              <IconButton label="Hide" className="ml-auto size-6 text-warn" onClick={() => setBanner(null)}><X size={14} /></IconButton>
             </div>
           )}
 
@@ -785,8 +825,14 @@ export default function App() {
                 <div className={`${quick ? "mt-6" : "mt-16"} text-center`}>
                   <p className="text-2xl font-semibold">What can I help with?</p>
                   <p className="mt-2 text-sm text-muted">{model ? `${model.display_name} runs on this PC. Nothing leaves it.` : "Hey runs AI models on this PC."}</p>
+                  {!quick && <select aria-label="Role" value={roleNow ?? (chat.system_prompt ? "own:" : "")} onChange={(e) => (e.target.value === "new:" ? setSettingsOpen(true) : patchChat({ system_prompt: roles[e.target.value.slice(5)] ?? null }))} className={cn(fieldCls, "mt-4 max-w-64")}>
+                    <option value="">No role</option>
+                    {chat.system_prompt && !roleNow && <option value="own:">Own instructions</option>}
+                    {Object.keys(roles).map((r) => <option key={r} value={`role:${r}`}>{r}</option>)}
+                    <option value="new:">Make a role…</option>
+                  </select>}
                   <div className={`mt-8 grid gap-3 text-left ${quick ? "grid-cols-1" : "grid-cols-2"}`}>
-                    {(quick ? EXAMPLES.slice(0, 2) : EXAMPLES).map((ex) => (
+                    {(quick ? [EXAMPLES[0], EXAMPLES[3]] : EXAMPLES).map((ex) => (
                       <button key={ex} disabled={!model} onClick={() => send(ex)} className="rounded-xl border border-line truncate p-3 text-sm hover:bg-panel disabled:opacity-50">
                         {ex}
                       </button>
@@ -795,8 +841,8 @@ export default function App() {
                 </div>
               )}
               {shown.map((m, i) => (
+                <Fragment key={m.id}>
                 <MessageItem
-                  key={m.id}
                   msg={m}
                   streaming={live?.msg.id === m.id}
                   isLast={i === shown.length - 1}
@@ -806,8 +852,17 @@ export default function App() {
                   onEdit={(t) => editResend(m, t)}
                   onDelete={() => (askDelete ? setMsgToDelete(m) : deleteMsg(m))}
                   onContinue={() => cont(m)}
+                  onReadAll={() => readAll(m)}
                   onPicture={(prompt, opts) => makePicture(chat, prompt, opts, "", `${opts.n === 2 ? "Variations of" : "New seed"}: ${prompt}`)}
                 />
+                {m.stats?.error && live?.msg.id !== m.id && (i === shown.length - 1 || !m.content) && (
+                  <ErrorBox
+                    message={friendly(m.stats.error.message, models)}
+                    retry={i === shown.length - 1 && !busy ? () => retryFailed(m) : undefined}
+                    loadAnyway={i === shown.length - 1 && !busy && m.stats.error.ram ? () => retryFailed(m, true) : undefined}
+                  />
+                )}
+                </Fragment>
               ))}
               {live?.picture && <LivePicture prompt={live.picture.prompt} job={live.picture.job} onCancel={stop} />}
               {live?.notice && !ask && (
@@ -815,22 +870,17 @@ export default function App() {
                   <Loader2 size={15} className="shrink-0 animate-spin" /> <span className="min-w-0 truncate">{noticeText(live.notice, models, secs)}</span>
                 </p>
               )}
+              {live?.read && !ask && (
+                <p role="note" className="flex items-start gap-2 rounded-lg border border-accent/25 bg-accent-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-accent" />
+                  <span>The model must read about {live.read.tokens.toLocaleString("en-US")} tokens first (the tool rules, this chat and your message). This is slow now, but the next messages in this chat are much faster. <b className="font-medium">{timeLeft(live.read.end - Date.now())}</b></span></p>
+              )}
               {live && !live.notice && !live.picture && !live.msg.content && !live.msg.reasoning && !live.msg.stats?.tools?.length && !ask && (
                 <p role="status" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={15} className="animate-spin" /> Reading your message…</p>
               )}
               {warnings.map((w) => (
                 <p key={w} className="flex items-start gap-2 rounded-lg bg-warn-soft px-3 py-2 text-sm text-warn"><Info size={15} className="mt-0.5 shrink-0" /> {friendly(w, models)}</p>
               ))}
-              {error && (
-                <div role="alert" className="rounded-xl border border-danger/30 bg-danger-soft p-4 text-sm text-danger">
-                  <p className="flex items-start gap-2"><AlertCircle size={16} className="mt-0.5 shrink-0" /> {friendly(error.message, models)}</p>
-                  <div className="mt-3 flex gap-2">
-                    <Button onClick={error.retry}><RotateCw size={14} /> Retry</Button>
-                    {error.loadAnyway && <Button variant="danger" onClick={error.loadAnyway}>Load anyway</Button>}
-                  </div>
-                  {error.loadAnyway && <p className="mt-2 text-xs">Load anyway can make Windows slow or close other apps if RAM runs out.</p>}
-                </div>
-              )}
+              {error && <ErrorBox {...error} message={friendly(error.message, models)} />}
             </div>
           </div>
 
@@ -853,6 +903,7 @@ export default function App() {
               </div>
             )}
             <Composer
+              chatId={chat.id}
               compact={quick}
               toolsOn={toolsOn}
               onTools={setTools}
@@ -868,10 +919,9 @@ export default function App() {
               onModel={(id) => guard(id, () => { localStorage.setItem("hey.lastModel", id); patchChat({ model: id }); })}
               onThink={(l) => patchChat(l === "off" ? { thinking: false } : { thinking: true, params: { ...chat.params, reasoning_effort: l } })}
               onSettings={() => setSettingsOpen(true)}
-              canDraw={imageModels.length > 0}
-              onVoiceSetup={() => {
-                if (quick) return show("Get a voice model in the main window: Settings > Voice.");
-                setSettingsPage("Voice");
+              onSetup={(page) => {
+                if (quick) return show(`Open the main window: Settings > ${page}.`);
+                setSettingsPage(page);
                 setView("settings");
               }}
               onDraft={setDraftText}
@@ -886,11 +936,14 @@ export default function App() {
 
       <ChatSettings
         chat={chat}
+        roles={roles}
+        onRole={(name, text) => prefs.set(`role.${name}`, text ?? "none").then(() => { loadPrefs(); show(text ? `The role "${name}" is saved.` : `The role "${name}" is deleted.`); }, (e) => show(String(e)))}
+        started={msgs.length > 0}
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         onSave={(system_prompt: string | null, params: Params) => patchChat({ system_prompt, params })}
       />
-      {onboard && <Onboarding models={models} refreshModels={refreshModels} onDone={() => setOnboard(false)} />}
+      {onboard && <Onboarding models={models} refreshModels={refreshModels} onDone={() => { setOnboard(false); loadPrefs(); }} />}
       <Confirm
         open={!!toDelete}
         onOpenChange={(o) => !o && setToDelete(null)}
@@ -898,6 +951,14 @@ export default function App() {
         text={`"${toDelete?.title}" and all its messages are deleted. You cannot undo this.`}
         action="Delete"
         onConfirm={() => removeChat(toDelete!)}
+      />
+      <Confirm
+        open={allToDelete.length > 0}
+        onOpenChange={(o) => !o && setAllToDelete([])}
+        title={allToDelete.length === 1 ? "Delete 1 chat?" : `Delete ${allToDelete.length} chats?`}
+        text="All chats without a star and their messages are deleted. Starred chats stay. You cannot undo this."
+        action="Delete all"
+        onConfirm={() => removeAll(allToDelete).catch((e) => show(String(e)))}
       />
       <Confirm
         open={!!msgToDelete}

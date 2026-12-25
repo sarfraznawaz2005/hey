@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -196,12 +196,16 @@ pub async fn fetch(
     }
     let mut f = tokio::fs::OpenOptions::new()
         .create(true)
+        .read(true) // no_compression needs it
         .write(true)
         .append(start > 0)
         .truncate(start == 0)
         .open(&pp)
         .await
         .map_err(|e| Fail::Fatal(format!("Cannot write {}: {e}", pp.display())))?;
+    if start == 0 {
+        crate::win::no_compression(&f);
+    }
     let mut done = start;
     let mut tick = Instant::now();
     let mut body = resp.bytes_stream();
@@ -339,7 +343,42 @@ fn refused(status: StatusCode, url: &str, has_token: bool) -> String {
 }
 
 /// The commit of `main` and its `.gguf` files with size and SHA-256 (the LFS oid), live from the Hugging Face API.
-pub async fn hf_files(http: &reqwest::Client, repo: &str) -> Result<(String, Vec<HfFile>), String> {
+/// What the details window shows about a repo. Uploaders fill these fields, so each one can be missing.
+pub fn hf_info(v: &Value) -> Value {
+    let arch = v["gguf"]["architecture"].as_str();
+    let template = v["gguf"]["chat_template"].as_str().unwrap_or("");
+    let experts = v["config"].as_object().is_some_and(|c| {
+        c.iter()
+            .any(|(k, n)| k.contains("expert") && n.as_u64().is_some_and(|n| n > 1))
+    });
+    let base = &v["cardData"]["base_model"];
+    let license = v["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|t| t.as_str()?.strip_prefix("license:"));
+    json!({
+        "params": v["gguf"]["total"].as_u64(),
+        "arch": arch,
+        "context": v["gguf"]["context_length"].as_u64(),
+        "moe": experts || arch.is_some_and(|a| a.contains("moe")),
+        "thinking": template.contains("enable_thinking") || template.contains("<think>"),
+        "tools": template.contains("tools"),
+        "license": license,
+        "base_model": base.as_str().or(base[0].as_str()),
+        "updated": v["lastModified"].as_str(),
+        // false, "auto" or "manual"
+        "gated": v["gated"].is_string() || v["gated"] == true,
+        "downloads": v["downloads"].as_u64().unwrap_or(0),
+        "likes": v["likes"].as_u64().unwrap_or(0),
+    })
+}
+
+/// (commit, files, the repo's facts).
+pub async fn hf_files(
+    http: &reqwest::Client,
+    repo: &str,
+) -> Result<(String, Vec<HfFile>, Value), String> {
     if !safe_repo(repo) {
         return Err(format!(
             "'{repo}' is not a Hugging Face repo name like owner/name."
@@ -394,7 +433,7 @@ pub async fn hf_files(http: &reqwest::Client, repo: &str) -> Result<(String, Vec
             sha256: f["lfs"]["oid"].as_str().map(String::from),
         })
         .collect();
-    Ok((sha, files))
+    Ok((sha, files, hf_info(&info)))
 }
 
 /// Percent-encodes a search text for a URL query.
@@ -495,6 +534,8 @@ pub struct Start {
     pub folder: Option<String>,
     /// "image": an image model file (.gguf or .safetensors) for the image models folder (PLAN 15.2).
     /// "voice": a whisper model (.bin) for the voice models folder (PLAN 16).
+    /// "formula": one of `FORMULA_FILES`, by `file` (PLAN 64).
+    /// "search": `SEARCH_FILE` (PLAN 66).
     pub kind: Option<String>,
 }
 
@@ -503,9 +544,58 @@ pub const IMAGE_PREFIX: &str = "image-models/";
 /// The same for voice models.
 pub const VOICE_PREFIX: &str = "voice-models/";
 
+/// And for the formula reader.
+pub const FORMULA_PREFIX: &str = "formula-models/";
+
+/// Pix2Text 1.5 (PLAN 64): name, repo and commit, size, SHA-256. A fixed list: the desktop app loads these files.
+const FORMULA_FILES: [(&str, &str, u64, &str); 3] = [
+    (
+        "pix2text-mfd-1.5.onnx",
+        "breezedeus/pix2text-mfd-1.5/resolve/f470a885e0fca1d3d2bfa2a54991db7ae01f1861",
+        80311115,
+        "40d4fc852d99bcbf25a9478897d2f49fbbb8f7fdd6569c088cd1c31386293bd7",
+    ),
+    (
+        "encoder_model.onnx",
+        "breezedeus/pix2text-mfr-1.5/resolve/1cef9f0bdcd6a4c63df7de1311fb0894593340cc",
+        87510770,
+        "080a3f660f08bc9ebcacdd96e34be6b6400f8c7e62d7cd0dd8251badc37f610b",
+    ),
+    (
+        "decoder_model.onnx",
+        "breezedeus/pix2text-mfr-1.5/resolve/1cef9f0bdcd6a4c63df7de1311fb0894593340cc",
+        32026253,
+        "917deb98e91a0453c5f234f58a0f32f9fb037de8527c7eb4ed394daf9e692f2a",
+    ),
+];
+
+/// The folder of the formula reader, when all its files are there. A file gets its name only after its checksum passed.
+pub fn formulas_ready() -> Option<std::path::PathBuf> {
+    let dir = hey_core::paths::formula_dir();
+    let all = FORMULA_FILES.iter().all(|f| dir.join(f.0).is_file());
+    all.then_some(dir)
+}
+
+/// And for the search by meaning.
+pub const SEARCH_PREFIX: &str = "search-model/";
+
+/// Granite Embedding 97M Multilingual R2 (Apache 2.0, PLAN 66), fixed like the formula files.
+pub const SEARCH_FILE: (&str, &str, u64, &str) = (
+    "granite-embedding-97M-multilingual-r2-Q8_0.gguf",
+    "mykor/granite-embedding-97m-multilingual-r2-GGUF/resolve/45ce642d3fab2033d167ec09641a159010f7d9d9",
+    115061088,
+    "25155b89638e501ac33495fa278d551d7545e1e2f62722a499bba1f064c080f2",
+);
+
+pub fn search_ready() -> bool {
+    hey_core::paths::search_dir().join(SEARCH_FILE.0).is_file()
+}
+
 /// Image and voice files are not chat models: no MoE status.
 pub fn side_model(id: &str) -> bool {
-    id.starts_with(IMAGE_PREFIX) || id.starts_with(VOICE_PREFIX)
+    [IMAGE_PREFIX, VOICE_PREFIX, FORMULA_PREFIX, SEARCH_PREFIX]
+        .iter()
+        .any(|p| id.starts_with(p))
 }
 
 /// Where the download `id` is saved.
@@ -514,6 +604,10 @@ pub fn dest_of(s: &hey_core::settings::Settings, id: &str) -> std::path::PathBuf
         s.image_models_dir().join(rest)
     } else if let Some(rest) = id.strip_prefix(VOICE_PREFIX) {
         s.voice_models_dir().join(rest)
+    } else if let Some(rest) = id.strip_prefix(FORMULA_PREFIX) {
+        hey_core::paths::formula_dir().join(rest)
+    } else if let Some(rest) = id.strip_prefix(SEARCH_PREFIX) {
+        hey_core::paths::search_dir().join(rest)
     } else {
         s.models_dir().join(id)
     }
@@ -521,9 +615,27 @@ pub fn dest_of(s: &hey_core::settings::Settings, id: &str) -> std::path::PathBuf
 
 /// Turns a start request into (id, url, size, sha256).
 pub async fn resolve(http: &reqwest::Client, s: &Start) -> Result<(String, Part), String> {
+    let fixed = match s.kind.as_deref() {
+        Some("formula") => {
+            let f = (FORMULA_FILES.iter()).find(|f| s.file.as_deref() == Some(f.0));
+            let f = f.ok_or("This is not a file of the formula reader.")?;
+            Some((FORMULA_PREFIX, f))
+        }
+        Some("search") => Some((SEARCH_PREFIX, &SEARCH_FILE)),
+        _ => None,
+    };
+    if let Some((prefix, f)) = fixed {
+        let part = Part {
+            url: format!("{}/{}/{}", hf_base(), f.1, f.0),
+            size: Some(f.2),
+            sha256: Some(f.3.into()),
+            ..Part::default()
+        };
+        return Ok((format!("{prefix}{}", f.0), part));
+    }
     let (name, part) = if let Some(repo) = &s.repo {
         let file = s.file.as_deref().ok_or("Name the file in the repo.")?;
-        let (sha, files) = hf_files(http, repo).await?;
+        let (sha, files, _) = hf_files(http, repo).await?;
         let f = files
             .iter()
             .find(|f| f.file == file)
@@ -844,6 +956,8 @@ impl Downloads {
         self.resume_in(e, &s.models_dir(), "");
         self.resume_in(e, &s.image_models_dir(), IMAGE_PREFIX);
         self.resume_in(e, &s.voice_models_dir(), VOICE_PREFIX);
+        self.resume_in(e, &hey_core::paths::formula_dir(), FORMULA_PREFIX);
+        self.resume_in(e, &hey_core::paths::search_dir(), SEARCH_PREFIX);
     }
 
     fn resume_in(&self, e: &Arc<Engine>, root: &std::path::Path, prefix: &str) {
@@ -1048,6 +1162,22 @@ mod tests {
 
     #[test]
     fn the_token_goes_only_to_hugging_face_and_a_locked_model_is_explained() {
+        let v = hf_info(
+            &json!({"tags": ["gguf", "license:mit"], "gated": "manual", "config": {"num_experts": 64}, "cardData": {"base_model": ["a/b"]}, "gguf": {"total": 7, "chat_template": "{% if tools %}"}}),
+        );
+        assert_eq!(
+            (&v["moe"], &v["tools"], &v["thinking"], &v["gated"]),
+            (&json!(true), &json!(true), &json!(false), &json!(true))
+        );
+        assert_eq!(
+            (&v["license"], &v["base_model"]),
+            (&json!("mit"), &json!("a/b"))
+        );
+        let v = hf_info(&json!({}));
+        assert_eq!(
+            (&v["moe"], &v["params"], &v["gated"]),
+            (&json!(false), &Value::Null, &json!(false))
+        );
         assert!(is_hf("https://huggingface.co/a/b/resolve/main/m.gguf"));
         for u in [
             "https://huggingface.co.evil.com/m.gguf",
@@ -1240,6 +1370,26 @@ mod tests {
                 .is_err(),
             ".bin only for voice"
         );
+        let formula = |file: &str| Start {
+            kind: Some("formula".into()),
+            ..s("https://x.org/bad.onnx", Some(file), None)
+        };
+        let (id, part) = resolve(&http, &formula("encoder_model.onnx"))
+            .await
+            .unwrap();
+        assert_eq!(id, "formula-models/encoder_model.onnx");
+        assert!(part.url.contains("/breezedeus/") && part.sha256.is_some());
+        assert!(
+            resolve(&http, &formula("bad.onnx")).await.is_err(),
+            "only the files in the list"
+        );
+        let search = Start {
+            kind: Some("search".into()),
+            ..s("https://x.org/bad.gguf", Some("bad.gguf"), None)
+        };
+        let (id, part) = resolve(&http, &search).await.unwrap();
+        assert_eq!(id, format!("search-model/{}", SEARCH_FILE.0));
+        assert!(part.url.contains("/mykor/") && part.sha256.is_some() && side_model(&id));
         assert!(
             resolve(&http, &s("https://x.org/a/taesd.safetensors", None, None))
                 .await

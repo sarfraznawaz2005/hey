@@ -43,6 +43,10 @@ pub struct Settings {
     pub cli_tools: bool,
     /// CLI: per-tool trust, "allow" (no question), "ask" or "deny". Missing = read tools allow, others ask (PLAN 4.4).
     pub tool_trust: BTreeMap<String, String>,
+    /// Where the user is, for example "Karachi, Pakistan". In the system note of Hey's own chats (desktop and CLI).
+    pub location: Option<String>,
+    /// Desktop: saved instructions (system prompts) by name, to pick in a new chat.
+    pub roles: BTreeMap<String, String>,
     /// Desktop: the Tools switch (PLAN 22). One value for all chats and the quick window.
     pub app_tools: bool,
     /// CLI and desktop: web_search and web_fetch without -x / the wrench (PLAN 23). On by default.
@@ -56,6 +60,10 @@ pub struct Settings {
     pub models_max: u32,
     /// Desktop: load the model and read the open chat before the user presses Enter (PLAN 35).
     pub read_ahead: bool,
+    /// Hey's own chats: of a long attached file, the model gets only the parts that fit the question (PLAN 48).
+    pub quick_read: bool,
+    /// llama-server saves what it has read to disk, also texts of other apps (PLAN 44).
+    pub prompt_disk: bool,
     /// API: Hey downloads http(s) image URLs (public addresses only). Off: only data URLs and attachments.
     pub allow_image_urls: bool,
     /// Desktop: ask before a chat or message is deleted.
@@ -142,7 +150,7 @@ impl Default for Settings {
             api_default_model: None,
             idle_unload_minutes: 5,
             load_timeout_secs: 300,
-            default_ctx: 32768,
+            default_ctx: 8192,
             threads: 0,
             gpu: true,
             lock_model: false,
@@ -166,6 +174,8 @@ impl Default for Settings {
             lan_access: false,
             models_max: 1,
             read_ahead: true,
+            quick_read: true,
+            prompt_disk: true,
             allow_image_urls: false,
             confirm_delete: true,
             params: BTreeMap::new(),
@@ -186,6 +196,8 @@ impl Default for Settings {
             voice_max_secs: 120,
             cli_tools: false,
             tool_trust: BTreeMap::new(),
+            location: None,
+            roles: BTreeMap::new(),
         }
     }
 }
@@ -316,6 +328,10 @@ impl Settings {
                 .cloned()
                 .unwrap_or_else(|| "(not set)".into()));
         }
+        if let Some(name) = key.strip_prefix("role.") {
+            let text = self.roles.get(name.trim()).cloned();
+            return Ok(text.unwrap_or_else(|| "(not set)".into()));
+        }
         find_key(key)?;
         let v = serde_json::to_value(self).map_err(|e| e.to_string())?;
         Ok(match &v[key] {
@@ -333,6 +349,21 @@ impl Settings {
                 None => self.params.remove(p),
             };
             return Ok(());
+        }
+        if let Some(name) = key.strip_prefix("role.") {
+            let (name, text) = (name.trim(), value.trim());
+            if name.is_empty() || name.chars().count() > 40 {
+                return Err("The name of a role must have 1 to 40 characters.".into());
+            }
+            if text.is_empty() || text.eq_ignore_ascii_case("none") {
+                self.roles.remove(name);
+            } else {
+                self.roles.insert(name.into(), text.into());
+            }
+            return Ok(());
+        }
+        if key == "location" && (value.chars().count() > 80 || value.contains(char::is_control)) {
+            return Err("location must be one line with up to 80 characters.".into());
         }
         if key == "image_size" {
             parse_size(value)?;
@@ -482,6 +513,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("strict_mode", "true/false"),
     ("cli_thinking", "true/false"),
     ("api_key", "text, or none"),
+    (
+        "location",
+        "a place, for example Karachi, Pakistan, or none",
+    ),
     ("close_to_tray", "true/false"),
     ("start_in_tray", "true/false"),
     ("update_check", "true/false"),
@@ -503,6 +538,14 @@ pub const KEYS: &[(&str, &str)] = &[
     ("lan_access", "true/false (other PCs need the api_key)"),
     ("models_max", "1-2"),
     ("read_ahead", "true/false"),
+    (
+        "quick_read",
+        "true/false (of a long file, read only the parts that fit the question)",
+    ),
+    (
+        "prompt_disk",
+        "true/false (keep read texts on disk, up to 4 GB and 30 days)",
+    ),
     ("allow_image_urls", "true/false"),
     ("confirm_delete", "true/false"),
     (
@@ -560,6 +603,7 @@ pub const RESTART_KEYS: &[&str] = &[
     "threads",
     "gpu",
     "models_max",
+    "prompt_disk",
     "sd_dir",
     "image_models_dir",
 ];
@@ -601,7 +645,7 @@ fn find_key(key: &str) -> Result<Kind, String> {
         },
         "models_dir" | "llama_dir" | "sd_dir" | "image_models_dir" | "images_dir"
         | "whisper_dir" | "voice_models_dir" => Kind::Dir,
-        "voice_model" | "voice_device" => Kind::Text,
+        "voice_model" | "voice_device" | "location" => Kind::Text,
         "voice_max_secs" => Kind::Int {
             min: 10,
             max: 600,
@@ -650,6 +694,8 @@ fn find_key(key: &str) -> Result<Kind, String> {
         | "web_tools"
         | "lan_access"
         | "read_ahead"
+        | "quick_read"
+        | "prompt_disk"
         | "allow_image_urls"
         | "confirm_delete"
         | "voice"
@@ -884,6 +930,8 @@ mod tests {
                 && s.models_max == 1
                 && !s.allow_image_urls
                 && s.read_ahead
+                && s.quick_read
+                && s.prompt_disk
         );
         s.set_key("param.temperature", "0.6").unwrap();
         s.set_key("param.top_k", "20").unwrap();
@@ -941,10 +989,36 @@ mod tests {
         assert!(s.set_key("api_port", "abc").is_err());
         s.set_key("api_port", "5000").unwrap();
         assert_eq!(s.get_key("api_port").unwrap(), "5000");
+        s.set_key("location", "Karachi, Pakistan").unwrap();
+        assert_eq!(s.location.as_deref(), Some("Karachi, Pakistan"));
+        assert!(s.set_key("location", "a\nb").is_err());
+        assert!(s.set_key("location", &"x".repeat(81)).is_err());
+        s.set_key("location", "none").unwrap();
+        assert_eq!(s.location, None);
         s.set_key("cli_default_model", "granite").unwrap();
         assert_eq!(s.get_key("cli_default_model").unwrap(), "granite");
         s.set_key("cli_default_model", "none").unwrap();
         assert_eq!(s.cli_default_model, None);
         assert!(s.set_key("models_dir", r"Z:\does\not\exist").is_err());
+    }
+
+    #[test]
+    fn roles_are_kept_by_name() {
+        let mut s = Settings::default();
+        s.set_key(
+            "role.My translator",
+            "Translate to English.\nOnly the text.",
+        )
+        .unwrap();
+        assert_eq!(
+            s.get_key("role.My translator").unwrap(),
+            "Translate to English.\nOnly the text."
+        );
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.roles, s.roles);
+        assert!(s.set_key("role. ", "x").is_err());
+        assert!(s.set_key(&format!("role.{}", "n".repeat(41)), "x").is_err());
+        s.set_key("role.My translator", "none").unwrap();
+        assert!(s.roles.is_empty());
     }
 }

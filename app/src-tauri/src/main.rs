@@ -3,7 +3,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod attach;
+mod formula;
 mod ocr;
+mod pdf;
 mod prefs;
 mod tools;
 mod tray;
@@ -144,7 +146,6 @@ async fn export_file(app: tauri::AppHandle, name: String, text: String) -> Res<O
         .unwrap_or_default();
     let kind = match ext.as_str() {
         "md" => "Markdown",
-        "json" => "Hey JSON",
         _ => "Text",
     };
     // The Save dialog takes the focus; the quick window must not hide under it.
@@ -167,7 +168,7 @@ async fn export_file(app: tauri::AppHandle, name: String, text: String) -> Res<O
 
 #[tauri::command]
 fn list_chats(s: tauri::State<State>, query: Option<String>) -> Res<Vec<Chat>> {
-    db(&s, |d| d.list_chats(query.as_deref()))
+    db(&s, |d| d.list_app_chats(query.as_deref()))
 }
 
 #[tauri::command]
@@ -198,6 +199,41 @@ fn deleting(s: &tauri::State<State>, f: impl FnOnce(&Db) -> hey_core::db::R<()>)
     })
 }
 
+/// The page of the Preview button (PLAN 59). A model wrote it, so it gets an address of its own and may only run its own
+/// scripts: no network, no files, no other frames, no Hey commands. The frame in the window has the same `sandbox`.
+#[derive(Default)]
+struct Preview(Mutex<(u64, String)>);
+const PREVIEW_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'";
+
+/// Keeps the page (only the last one) and returns its address.
+#[tauri::command]
+fn preview_set(p: tauri::State<Preview>, html: String) -> String {
+    let mut p = p.0.lock().unwrap();
+    *p = (p.0 + 1, html);
+    format!("http://heypreview.localhost/{}", p.0)
+}
+
+fn preview_page(
+    app: &AppHandle,
+    req: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let state = app.state::<Preview>();
+    let p = state.0.lock().unwrap();
+    let found = req.uri().path().trim_start_matches('/') == p.0.to_string();
+    let r = tauri::http::Response::builder()
+        .status(if found { 200 } else { 404 })
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Content-Security-Policy", PREVIEW_CSP)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "no-store");
+    let body = if found {
+        p.1.clone().into_bytes()
+    } else {
+        vec![]
+    };
+    r.body(body).unwrap()
+}
+
 /// A link in an answer: opens in the user's browser.
 #[tauri::command]
 fn open_link(url: String) -> Res<()> {
@@ -207,6 +243,11 @@ fn open_link(url: String) -> Res<()> {
 #[tauri::command]
 fn delete_chat(s: tauri::State<State>, id: i64) -> Res<()> {
     deleting(&s, |d| d.delete_chat(id))
+}
+
+#[tauri::command]
+fn delete_chats(s: tauri::State<State>, ids: Vec<i64>) -> Res<()> {
+    deleting(&s, |d| d.delete_chats(&ids))
 }
 
 #[tauri::command]
@@ -222,11 +263,6 @@ fn delete_message(s: tauri::State<State>, id: i64) -> Res<()> {
 #[tauri::command]
 fn delete_messages_after(s: tauri::State<State>, chat_id: i64, seq: i64) -> Res<()> {
     deleting(&s, |d| d.delete_messages_after(chat_id, seq))
-}
-
-#[tauri::command]
-fn import_chat(s: tauri::State<State>, chat: Chat, messages: Vec<Message>) -> Res<Chat> {
-    db(&s, |d| d.import_chat(&chat, &messages))
 }
 
 /// Quick window and tray click state (PLAN 8.1, 8.2).
@@ -249,9 +285,15 @@ fn win(app: &AppHandle, label: &str) -> Option<WebviewWindow> {
     app.get_webview_window(label)
 }
 
+/// Hides a window and tells its page, which cannot see it (reading aloud stops).
+fn tuck(w: &WebviewWindow) {
+    let _ = w.hide();
+    let _ = w.emit("hey://hidden", w.label());
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(q) = win(app, "quick") {
-        let _ = q.hide();
+        tuck(&q);
     }
     if let Some(m) = win(app, "main") {
         let _ = m.show();
@@ -428,7 +470,7 @@ fn on_tray_up(app: &AppHandle) {
     }
     if visible {
         if let Some(q) = quick {
-            let _ = q.hide(); // a pinned window, still open
+            tuck(&q); // a pinned window, still open
         }
         return;
     }
@@ -446,7 +488,7 @@ fn on_tray_click(app: &AppHandle, double: bool) {
     }
     match win(app, "quick") {
         Some(q) if q.is_visible().unwrap_or(false) => {
-            let _ = q.hide();
+            tuck(&q);
         }
         _ => show_quick(app),
     }
@@ -571,7 +613,7 @@ fn quit(app: AppHandle) {
     }
     for l in ["quick", "main"] {
         if let Some(w) = win(&app, l) {
-            let _ = w.hide();
+            tuck(&w);
         }
     }
     tauri::async_runtime::spawn(async move {
@@ -704,7 +746,7 @@ async fn watch(app: AppHandle, tray: TrayIcon) {
 #[tauri::command]
 fn quick_hide(app: AppHandle) {
     if let Some(q) = win(&app, "quick") {
-        let _ = q.hide();
+        tuck(&q);
     }
 }
 
@@ -802,6 +844,67 @@ fn qa_windows(app: AppHandle, focus: Option<String>) -> Res<serde_json::Value> {
     Ok(out.into())
 }
 
+/// The folders of WebView2 that only hold copies. Not "Local Storage": the window's own choices are in it.
+const CACHES: [&str; 8] = [
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/DawnWebGPUCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+];
+
+fn webview_dir() -> PathBuf {
+    let local = std::env::var_os("LOCALAPPDATA").unwrap_or_default();
+    // The same name as `identifier` in tauri.conf.json.
+    PathBuf::from(local)
+        .join("app.hey.desktop")
+        .join("EBWebView")
+}
+
+/// A mark: delete the cache at the next start. While the window is open, Windows locks these files.
+fn cache_mark() -> PathBuf {
+    hey_core::paths::runtime_dir().join("clear-window-cache")
+}
+
+fn folder_size(dir: &std::path::Path) -> u64 {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .map(|f| match f.metadata() {
+            Ok(m) if m.is_dir() => folder_size(&f.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// The size of the window's cache (0 when it goes at the next start). `clear` asks for that.
+#[tauri::command]
+fn window_cache(clear: bool) -> Res<u64> {
+    if clear {
+        std::fs::write(cache_mark(), "").map_err(|e| e.to_string())?;
+    }
+    if cache_mark().exists() {
+        return Ok(0);
+    }
+    let root = webview_dir();
+    Ok(CACHES.iter().map(|c| folder_size(&root.join(c))).sum())
+}
+
+/// Before the first window. If another start still locks a file, the mark stays for the next time.
+fn clear_marked_cache(root: &std::path::Path, mark: &std::path::Path) {
+    if !mark.exists() {
+        return;
+    }
+    let dirs = CACHES.map(|c| root.join(c));
+    dirs.iter().for_each(|d| drop(std::fs::remove_dir_all(d)));
+    if !dirs.iter().any(|d| d.exists()) {
+        let _ = std::fs::remove_file(mark);
+    }
+}
+
 fn main() {
     // Background mode's Run value (PLAN 6.6): start the hidden engine and exit, no window.
     if std::env::args().any(|a| a == "--engine-only") {
@@ -815,6 +918,18 @@ fn main() {
     if hey::selfupdate::interrupted(&hey_core::paths::app_dir()) {
         return;
     }
+    // Some Windows 10 PCs do not have it. Without this message Hey would end without a word.
+    if tauri::webview_version().is_err() {
+        if hey::win::ask(
+            "Hey needs \"WebView2 Runtime\" from Microsoft to show its window, and this PC does not have it.\n\n\
+             1. Click OK. Your browser gets the small setup file from Microsoft.\n\
+             2. Open that file and wait until it is ready.\n\
+             3. Start Hey again.",
+        ) {
+            let _ = hey::win::open_url("https://go.microsoft.com/fwlink/p/?LinkId=2124703");
+        }
+        return;
+    }
     hey::setup::remember(&hey::setup::Keys::real(), &hey::setup::cli_dir());
     let (db, db_note) = match Db::open_or_restore(&hey_core::db::default_path(), true) {
         Ok(d) => d,
@@ -826,6 +941,7 @@ fn main() {
             panic!("{msg}"); // goes to desktop.log
         }
     };
+    let _ = db.delete_old_cli_chats(hey_core::db::now_ms());
     // No sweep after a repair: the damaged file can still link pictures.
     if db_note.is_none()
         && !hey_core::paths::data_dir().join("hey-damaged.db").exists()
@@ -833,6 +949,7 @@ fn main() {
     {
         hey::attach::sweep(&used);
     }
+    clear_marked_cache(&webview_dir(), &cache_mark());
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -840,12 +957,28 @@ fn main() {
         .manage(voice::VoiceState::default())
         .manage(update::UpdateState::default())
         .manage(State(Mutex::new(db)))
+        .manage(Preview::default())
+        // Hey's window itself never opens the preview (a link dropped on it): in place of Hey's own page it could call
+        // Hey's commands, because Tauri counts this address as its own (tested, `desktop_qa.mjs preview_safe`).
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("stay")
+                .on_navigation(|_, url| {
+                    !url.host_str().is_some_and(|h| h.starts_with("heypreview."))
+                })
+                .build(),
+        )
+        .register_uri_scheme_protocol("heypreview", |ctx, req| {
+            preview_page(ctx.app_handle(), &req)
+        })
         .manage(Ui {
             quick_size: Mutex::new(load_quick_size()),
             ..Ui::default()
         })
         .invoke_handler(tauri::generate_handler![
             attach::attach,
+            attach::attach_stop,
+            attach::formulas_ready,
+            attach::search_ready,
             prefs::settings_get,
             prefs::settings_set,
             prefs::system_set,
@@ -865,11 +998,13 @@ fn main() {
             create_chat,
             update_chat,
             delete_chat,
+            delete_chats,
+            preview_set,
+            window_cache,
             open_link,
             save_message,
             delete_message,
             delete_messages_after,
-            import_chat,
             quick_hide,
             quick_pin,
             quick_hold,
@@ -1006,7 +1141,7 @@ fn main() {
                     {
                         quit(app.clone());
                     } else {
-                        let _ = w.hide();
+                        win(app, w.label()).iter().for_each(tuck);
                         if w.label() == "main" {
                             tray_tip(app);
                         }
@@ -1023,7 +1158,7 @@ fn main() {
                         && !ui.hold.load(Ordering::SeqCst)
                         && w.is_visible().unwrap_or(false)
                     {
-                        let _ = w.hide();
+                        win(app, w.label()).iter().for_each(tuck);
                         ui.times.lock().unwrap().0 = Some(Instant::now());
                     }
                 }
@@ -1042,4 +1177,31 @@ fn main() {
             api.prevent_exit();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_cache_goes_at_the_next_start_and_the_choices_stay() {
+        let d = std::env::temp_dir().join(format!("hey-webview-{}", std::process::id()));
+        let mark = d.join("mark");
+        for f in [
+            "Default/Cache/Data/a",
+            "ShaderCache/b",
+            "Default/Local Storage/c",
+        ] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "12345").unwrap();
+        }
+        assert_eq!(folder_size(&d), 15);
+        clear_marked_cache(&d, &mark);
+        assert_eq!(folder_size(&d), 15, "no mark, nothing goes");
+        std::fs::write(&mark, "").unwrap();
+        clear_marked_cache(&d, &mark);
+        assert_eq!((folder_size(&d), mark.exists()), (5, false));
+        assert!(d.join("Default/Local Storage/c").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

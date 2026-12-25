@@ -140,6 +140,7 @@ async fn spawn(e: &Arc<Engine>) -> Result<(Child, Option<Job>), String> {
         cmd.env("GGML_VK_VISIBLE_DEVICES", ""); // no Vulkan device at all
     }
     *e.gpu.lock().unwrap() = gpu;
+    e.prepare_prompt_disk();
     e.write_preset()?; // needs to know the card
     cmd.args([
         "--host",

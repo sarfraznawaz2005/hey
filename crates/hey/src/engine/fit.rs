@@ -45,6 +45,32 @@ fn parts(m: &Value) -> (String, usize) {
     (text, pictures)
 }
 
+/// About how many tokens a request has. Not exact (the model that can count may not be loaded yet): normal text
+/// has 4 letters per token, code and tool lists 3 to 4.
+pub fn guess(v: &Value) -> u64 {
+    let mut bytes = v["prompt"].as_str().map_or(0, str::len);
+    if v["tools"].is_array() {
+        bytes += v["tools"].to_string().len();
+    }
+    let mut n = 0;
+    for m in v["messages"].as_array().into_iter().flatten() {
+        let (text, pictures) = parts(m);
+        bytes += text.len();
+        n += 8 + pictures * 1000;
+    }
+    (n + bytes * 2 / 7) as u64
+}
+
+/// The context for a request (PLAN 45), or None when `now` is enough. `exact` = llama-server's own count.
+/// Above 3/4 full it goes to twice the request, in steps of 8192: each raise loads the model again, so a chat
+/// that grows must not come back soon.
+pub fn raise(v: &Value, exact: Option<u64>, now: u32) -> Option<u32> {
+    let n = exact.unwrap_or_else(|| guess(v));
+    (n > now as u64 * 3 / 4)
+        .then(|| (n * 2).next_multiple_of(8192).min(u32::MAX as u64) as u32)
+        .filter(|c| *c > now)
+}
+
 /// Leaves out old turns of `v` when the chat fills more than 3/4 of the context (the rest is for the answer).
 /// Returns the text for the user. The model must be loaded.
 pub async fn fit(e: &Engine, m: &Model, v: &mut Value, ctx: u32) -> Option<String> {
@@ -126,6 +152,21 @@ pub async fn fit(e: &Engine, m: &Model, v: &mut Value, ctx: u32) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_request_raises_the_context_in_steps() {
+        let text = |n: usize| json!({"messages": [{"role": "user", "content": "x".repeat(n)}]});
+        assert_eq!(raise(&text(1000), None, 8192), None);
+        assert_eq!(raise(&text(1000), None, 512), None); // a small context of the user stays
+        assert_eq!(raise(&text(70_000), None, 8192), Some(40960)); // about 20,000 tokens
+        // The exact count wins, and the chat can grow for long before the next raise.
+        assert_eq!(raise(&text(10), Some(8190), 8192), Some(16384));
+        assert_eq!(raise(&text(10), Some(17_718), 8192), Some(40960));
+        assert_eq!(raise(&text(10), Some(17_718 + 10_000), 40960), None);
+        // A picture is not counted by its file size.
+        let pic = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x".repeat(500_000)}}]}]});
+        assert_eq!(raise(&pic, None, 8192), None);
+    }
 
     #[test]
     fn an_old_thought_counts() {

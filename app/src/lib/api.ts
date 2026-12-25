@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { SseParser } from "./sse";
-import type { Chat, ChatPatch, Download, DownloadSource, HfFile, Message, ModelInfo, Peek } from "./types";
+import type { Chat, ChatPatch, Download, DownloadSource, HfFile, HfInfo, Message, ModelInfo, Peek } from "./types";
 
 export const db = {
   listChats: (query?: string) => invoke<Chat[]>("list_chats", { query: query?.trim() || null }),
@@ -12,11 +12,12 @@ export const db = {
     invoke<Chat>("create_chat", { chat: { title: "New chat", model: null, system_prompt: null, params: {}, thinking: null, ...chat } }),
   updateChat: (id: number, patch: ChatPatch) => invoke<void>("update_chat", { id, patch }),
   deleteChat: (id: number) => invoke<void>("delete_chat", { id }),
+  /** Starred chats stay. */
+  deleteChats: (ids: number[]) => invoke<void>("delete_chats", { ids }),
   saveMessage: (message: Partial<Message> & Pick<Message, "chat_id" | "role" | "content">) =>
     invoke<Message>("save_message", { message: { id: 0, reasoning: null, stats: null, versions: [], active: 0, ...message } }),
   deleteMessage: (id: number) => invoke<void>("delete_message", { id }),
   deleteMessagesAfter: (chatId: number, seq: number) => invoke<void>("delete_messages_after", { chatId, seq }),
-  importChat: (chat: Chat, messages: Message[]) => invoke<Chat>("import_chat", { chat, messages }),
 };
 
 /** This window ("main" or "quick") and the quick window commands (PLAN 8.2). */
@@ -26,6 +27,8 @@ export const win = {
   pin: (on: boolean) => invoke<void>("quick_pin", { on }),
   /** Opens a web link in the user's browser (http and https only). */
   openLink: (url: string) => invoke<void>("open_link", { url }),
+  /** The address of a page for the Preview frame. */
+  preview: (html: string) => invoke<string>("preview_set", { html }),
   /** Keep the quick window open while a native file dialog has the focus. */
   hold: (on: boolean) => invoke<void>("quick_hold", { on }),
   openFull: (chatId: number) => invoke<void>("open_full", { chatId }),
@@ -46,7 +49,7 @@ export const onEvent = <T>(name: string, cb: (payload: T) => void) => listen<T>(
 
 /** Tools in the desktop app (PLAN 22). The tools run in Rust with the same safety rules as the CLI. */
 export type ToolAsk = { id: number; chat_id: number; text: string; question: string; always: string | null };
-export type Attachment = { name: string; kind: "text" | "image"; content: string; url?: string; /** The text read from an image. */ ocr?: string };
+export type Attachment = { name: string; kind: "text" | "image"; content: string; url?: string; /** The text read from an image or a scanned PDF. */ ocr?: string; /** For the user: not all pages were read. */ note?: string | null };
 
 const MAX_SIDE = 1568;
 /** Scales a big image down before it is saved: fewer image tokens, faster on a CPU. */
@@ -65,9 +68,18 @@ async function shrink(f: File): Promise<Blob> {
 export async function attachFile(f: File, ocr = false): Promise<Attachment> {
   const blob = ocr ? f : await shrink(f);
   const name = blob === f ? f.name : f.name.replace(/\.\w+$/, "") + (blob.type === "image/png" ? ".png" : ".jpg");
-  const r = await invoke<{ kind: "text" | "image"; content: string; ocr?: string }>("attach", new Uint8Array(await blob.arrayBuffer()), { headers: { name: encodeURIComponent(name), ...(ocr && { ocr: "1" }) } });
+  const r = await invoke<{ kind: "text" | "image"; content: string; ocr?: string; note?: string | null }>("attach", new Uint8Array(await blob.arrayBuffer()), { headers: { name: encodeURIComponent(name), ...(ocr && { ocr: "1" }) } });
   return { name: f.name, ...r, url: r.kind === "image" ? URL.createObjectURL(blob) : undefined };
 }
+
+/** Stops reading a scanned PDF; the pages so far are attached. `hey://attach-page` {page, pages} shows where it is. */
+export const stopAttach = () => invoke<void>("attach_stop");
+
+/** The formula reader (PLAN 64): an extra download of three files, for maths in pictures when the model cannot see. */
+export const FORMULA_FILES = ["pix2text-mfd-1.5.onnx", "encoder_model.onnx", "decoder_model.onnx"];
+export const formulasReady = () => invoke<boolean>("formulas_ready");
+/** Search by meaning in long files (PLAN 66), an extra download of one file. */
+export const searchReady = () => invoke<boolean>("search_ready");
 
 /** Settings pages (PLAN 8.4). `set` takes the same words as `hey config set`; it returns the keys that need an engine restart. */
 export type SystemState = { path: boolean; cli_dir: string; login: "on" | "off" | "moved"; background: "on" | "off" | "moved"; stale: string[] };
@@ -218,6 +230,10 @@ export const models = {
   /** Reads this request in the background (and loads the model), so the real one starts sooner (PLAN 35). */
   readAhead: (body: object) => post("/v1/chat/completions", { ...body, hey_read_ahead: true, stream: false }),
   unload: () => post("/hey/unload", {}),
+  /** What models have read and Hey keeps on disk, in bytes. */
+  readTexts: async () => (await get<{ bytes: number }>("/hey/read-texts")).bytes + (await invoke<number>("window_cache", { clear: false })),
+  /** Unloads the model first. Refused while an answer runs. */
+  deleteReadTexts: async () => (await post<{ bytes: number }>("/hey/read-texts/delete", {})).bytes + (await invoke<number>("window_cache", { clear: true })),
   rename: (id: string, display_name: string | null) => post("/hey/models/update", { id, display_name }),
   setDefault: (id: string, default_for: "cli" | "api") => post("/hey/models/update", { id, default_for }),
   /** ctx null = the default context again. A changed ctx reloads a loaded model. */
@@ -231,25 +247,35 @@ export const models = {
   download: (src: DownloadSource) => post<Download>("/hey/downloads", src),
   control: (id: string, action: "pause" | "resume" | "cancel", keep_part = false) => post<Download>("/hey/downloads/action", { id, action, keep_part }),
   hfFiles: async (repo: string) => (await get<{ files: HfFile[] }>(`/hey/hf/files?repo=${encodeURIComponent(repo)}`)).files,
+  hfRepo: (repo: string) => get<{ files: HfFile[]; info: HfInfo }>(`/hey/hf/files?repo=${encodeURIComponent(repo)}`),
   hfSearch: async (q: string) => (await get<{ repos: { id: string; downloads: number; likes: number }[] }>(`/hey/hf/search?q=${encodeURIComponent(q)}`)).repos,
 };
 
 /** Engine builds (PLAN 9): "llama" writes answers, "sd" draws pictures. */
 export type EngineKind = "llama" | "sd";
-export type EngineBuild = { now: string; before: string | null; custom: string | null; newest: { tag: string; size: number } | null; newer: boolean };
+export type EngineBuild = { now: string | null; bundled: string; fast: boolean; builds: string[]; custom: string | null; newest: { tag: string; size: number } | null; newer: boolean };
 export type EngineBuilds = Record<EngineKind, EngineBuild> & { job: { kind: EngineKind; tag: string; state: "downloading" | "testing" | "done" | "failed"; done: number; size: number; error: string | null } | null };
+/** The speed test of both chat engines. `read` and `write`: tokens per second of each run, [Hey, llama.cpp]. */
+export type Compare = { state: "running" | "done" | "stopped" | "failed"; model: string; llama: string; done: number; total: number; read: [number[], number[]]; write: [number[], number[]]; read_faster: "hey" | "llama" | null; write_faster: "hey" | "llama" | null; equal: boolean; error: string | null };
 export const engines = {
+  compared: () => get<Compare | null>("/hey/engine/compare"),
+  compare: () => post<Compare>("/hey/engine/compare", {}),
+  compareStop: () => post<Compare>("/hey/engine/compare/stop", {}),
   info: () => get<EngineBuilds>("/hey/engine"),
   check: () => post<EngineBuilds>("/hey/engine/check", {}),
   update: (kind: EngineKind) => post<EngineBuilds>("/hey/engine/update", { kind }),
-  rollback: (kind: EngineKind) => post<EngineBuilds>("/hey/engine/rollback", { kind }),
+  pick: (kind: EngineKind, build: string | null) => post<EngineBuilds>("/hey/engine/pick", { kind, build }),
 };
+
+/** llama-server's report while it reads. `cache` = known already, `time_ms` = since this read started. */
+export type ReadProgress = { total: number; cache: number; processed: number; time_ms: number };
 
 export type StreamEvent =
   | { type: "content"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "notice"; text: string }
   | { type: "warning"; text: string }
+  | { type: "progress"; p: ReadProgress }
   | { type: "finish"; reason: string }
   | { type: "tool_call"; index: number; id?: string; name?: string; args?: string }
   | { type: "usage"; usage: Record<string, number> }
@@ -275,12 +301,14 @@ export async function* chatStream(body: object, signal: AbortSignal): AsyncGener
     for (const ev of sse.push(value)) {
       if (ev.type === "comment") {
         if (ev.text?.startsWith("warning: ")) yield { type: "warning", text: ev.text.slice(9) };
+        else if (ev.text?.startsWith("progress ")) yield { type: "progress", p: JSON.parse(ev.text.slice(9)) };
         else if (ev.text) yield { type: "notice", text: ev.text };
         continue;
       }
       if (ev.data === "[DONE]") return;
       const v = JSON.parse(ev.data);
       if (v.error) throw new ApiError(v.error.message, v.error.status ?? 500, v.error.code ?? "", v.error.param ?? null);
+      if (v.prompt_progress) yield { type: "progress", p: v.prompt_progress };
       const c = v.choices?.[0];
       if (c?.delta?.reasoning_content) yield { type: "reasoning", text: c.delta.reasoning_content };
       if (c?.delta?.content) yield { type: "content", text: c.delta.content };

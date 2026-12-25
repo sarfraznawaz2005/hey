@@ -1,6 +1,6 @@
 // Small shadcn-style parts on Radix primitives (accessible dialogs, menus, tooltips).
 import { Dialog, Tooltip } from "radix-ui";
-import { X } from "lucide-react";
+import { Loader2, X } from "lucide-react";
 import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { cn } from "../lib/cn";
 
@@ -52,14 +52,16 @@ export const IconButton = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTM
   },
 );
 
-export function Modal({ open, onOpenChange, title, children, wide }: { open: boolean; onOpenChange: (o: boolean) => void; title: string; children: ReactNode; wide?: boolean }) {
+export function Modal({ open, onOpenChange, title, children, wide, big }: { open: boolean; onOpenChange: (o: boolean) => void; title: string; children: ReactNode; wide?: boolean; big?: boolean }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/25" />
         <Dialog.Content
           aria-describedby={undefined}
-          className={cn("fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[92vw] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl bg-bg p-6 shadow-soft", wide ? "max-w-xl" : "max-w-md")}
+          // Not on the Close button: its tooltip would open and take the first Esc.
+          onOpenAutoFocus={(e) => { e.preventDefault(); (e.currentTarget as HTMLElement).focus(); }}
+          className={cn("fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[92vw] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl bg-bg p-6 shadow-soft outline-none", big ? "max-w-5xl" : wide ? "max-w-xl" : "max-w-md")}
         >
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="text-base font-semibold">{title}</Dialog.Title>
@@ -91,8 +93,51 @@ export function Confirm({ open, onOpenChange, title, text, action, onConfirm, ch
   );
 }
 
+/** Text that changes while Hey works: a coloured box, so it is not read as part of the fixed hint above it. */
+export function LiveText({ text, busy, bad }: { text: string | null; busy?: boolean; bad?: boolean }) {
+  return (
+    <span role="status" className="block">
+      {text && (
+        <span className={cn("mt-2 inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-medium", bad ? "bg-danger-soft text-danger" : "bg-accent-soft text-accent")}>
+          {busy && <Loader2 size={13} className="shrink-0 animate-spin" />}{text}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** One look for text boxes and dropdowns, and one for menus. */
+export const fieldCls = "h-8 rounded-lg border border-line bg-bg px-2 text-sm outline-none focus:border-accent";
+export const menuCls = "z-50 rounded-lg border border-line bg-bg p-1 shadow-soft";
+export const itemCls = "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-[disabled]:opacity-45 data-[highlighted]:bg-panel";
+
+export function Switch({ label, on, onChange, disabled }: { label: string; on: boolean; onChange: (on: boolean) => void; disabled?: boolean }) {
+  return (
+    <button role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => onChange(!on)}
+      className={cn("relative h-5 w-9 rounded-full transition-colors disabled:opacity-50", on ? "bg-accent" : "bg-line")}>
+      <span className={cn("absolute top-0.5 size-4 rounded-full bg-white shadow transition-[left]", on ? "left-4.5" : "left-0.5")} />
+    </button>
+  );
+}
+
 export const gb = (b: number) => (b < 1e9 ? `${Math.round(b / 1e6)} MB` : `${(b / 1e9).toFixed(1)} GB`);
 
 export function Chip({ children, warn, accent }: { children: ReactNode; warn?: boolean; accent?: boolean }) {
   return <span className={cn("rounded px-1.5 py-0.5 text-[11px] leading-none", warn ? "bg-warn-soft text-warn" : accent ? "bg-accent-soft text-accent" : "bg-panel text-muted")}>{children}</span>;
+}
+
+/** Fixed colors, the same on every card, so a user learns them once. Other tags are grey. */
+const TAG_COLORS: Record<string, string> = {
+  Tested: "bg-accent-soft text-accent",
+  General: "bg-slate-100 text-slate-700",
+  Coding: "bg-sky-100 text-sky-800",
+  Vision: "bg-violet-100 text-violet-800",
+  Thinking: "bg-teal-100 text-teal-800",
+  Fastest: "bg-emerald-100 text-emerald-800",
+  Tools: "bg-pink-100 text-pink-800",
+  Uncensored: "bg-orange-100 text-orange-800",
+};
+
+export function Tag({ name, children }: { name: string; children?: ReactNode }) {
+  return <span className={cn("rounded px-1.5 py-0.5 text-[11px] leading-none", TAG_COLORS[name] ?? "bg-panel text-muted")}>{children ?? name}</span>;
 }

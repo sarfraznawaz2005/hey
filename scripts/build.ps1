@@ -52,7 +52,7 @@ try {
     $src = Engine-Source 'llama'
     $files = Get-ChildItem $src -File | Where-Object {
         $_.Name -in @('llama-server.exe', 'llama-server-impl.dll', 'llama.dll', 'llama-common.dll', 'mtmd.dll', 'libomp.dll') -or
-        $_.Name -like 'ggml*.dll' -or $_.Name -like 'LICENSE*'
+        $_.Name -like 'ggml*.dll' -or $_.Name -eq 'ggml-cpu-haswell.original' -or $_.Name -like 'LICENSE*'
     }
     if (-not ($files | Where-Object Name -eq 'llama-server.exe')) { Write-Host "llama-server.exe not found in $src" -ForegroundColor Red; exit 1 }
     $files | Copy-Item -Destination (Join-Path $dist 'engine\llama')
@@ -77,6 +77,8 @@ try {
     # The release zips do not all hold their license.
     Copy-Item (Join-Path $Root 'scripts\licenses\*.txt') (Join-Path $dist 'LICENSES')
     Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $dist 'LICENSES\Hey.txt')
+    node (Join-Path $Root 'scripts\licenses.mjs') (Join-Path $dist 'LICENSES\libraries.txt')
+    if ($LASTEXITCODE -ne 0) { Write-Host 'The license texts of the libraries are not complete.' -ForegroundColor Red; exit 1 }
     Copy-Item (Join-Path $Root 'scripts\README.txt') (Join-Path $dist 'README.txt')
 
     Write-Host '== 4/4 Smoke check' -ForegroundColor Cyan

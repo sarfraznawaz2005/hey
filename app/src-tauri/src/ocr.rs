@@ -1,8 +1,14 @@
 //! Text from images for models that cannot see (PLAN 33): PP-OCRv6 small with ONNX Runtime, on the CPU.
 //! One model finds the text boxes, the other reads each box. Both leave the RAM after each image.
+//! With the extra download, formulas come from formula.rs and take their place in the lines (PLAN 64).
+use crate::formula::{self, Found};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, imageops};
 use ort::{environment::Environment, ep, session::Session, value::Tensor};
-use std::{io::Cursor, path::Path, sync::OnceLock};
+use std::{
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 pub const NO_TEXT: &str =
     "No text found. To ask about the picture itself, pick a vision model on the Models page.";
@@ -28,30 +34,100 @@ struct Box4 {
     hw: f32,
     hh: f32,
     u: P,
+    /// The number of a formula: its text comes from formula.rs.
+    formula: Option<usize>,
 }
 
-/// All text in the image, line by line. Columns far apart on one line get a tab between them.
-pub fn read(dir: &Path, bytes: &[u8]) -> Result<String, String> {
+/// The text of one picture.
+pub fn read(dir: &Path, formulas: Option<&Path>, bytes: &[u8]) -> Result<String, String> {
     let img = decode(bytes)?;
-    let env = runtime(dir)?;
-    let e = |e: ort::Error| format!("Cannot read the text of the image: {e}");
-    let mut finder = open(env, &dir.join("det.onnx")).map_err(e)?;
-    let mut reader = open(env, &dir.join("rec.onnx")).map_err(e)?;
-    let mut page = |img: &RgbImage| page(&mut finder, &mut reader, img).map_err(e);
-    let (mut text, mut score) = page(&img)?;
-    // A photo saved sideways or upside down reads badly: turn it, and keep the best reading.
-    if score.is_some_and(|s| s < UPRIGHT) {
-        for turn in [imageops::rotate90, imageops::rotate270, imageops::rotate180] {
-            let (t, s) = page(&turn(&img))?;
-            if s > score {
-                (text, score) = (t, s);
+    Reader::open(dir, formulas)?.read(&img)
+}
+
+/// The loaded text and formula finders, for one picture or many pages.
+pub struct Reader {
+    env: &'static Environment,
+    finder: Session,
+    reader: Session,
+    maths: Option<Session>,
+    formulas: Option<PathBuf>,
+}
+
+fn failed(e: ort::Error) -> String {
+    format!("Cannot read the text of the image: {e}")
+}
+
+impl Reader {
+    pub fn open(dir: &Path, formulas: Option<&Path>) -> Result<Self, String> {
+        let env = runtime(dir)?;
+        Ok(Self {
+            env,
+            finder: open(env, &dir.join("det.onnx")).map_err(failed)?,
+            reader: open(env, &dir.join("rec.onnx")).map_err(failed)?,
+            maths: formulas
+                .map(|d| formula::finder(env, d))
+                .transpose()
+                .map_err(failed)?,
+            formulas: formulas.map(Path::to_path_buf),
+        })
+    }
+
+    /// All text in the image, line by line. Columns far apart on one line get a tab between them.
+    pub fn read(&mut self, img: &RgbImage) -> Result<String, String> {
+        let e = failed;
+        let Self {
+            env,
+            finder,
+            reader,
+            maths,
+            formulas,
+        } = self;
+        let env = *env;
+        let mut page = |img: &RgbImage, found: Option<Vec<Found>>| {
+            let found = match (found, maths.as_mut()) {
+                (Some(f), _) => f,
+                (None, Some(m)) => formula::find(m, img)?,
+                (None, None) => Vec::new(),
+            };
+            page(finder, reader, img, &found).map(|(text, score)| (text, score, found))
+        };
+        let (mut text, mut score, mut found) = page(img, None).map_err(e)?;
+        let mut upright = None;
+        // A photo saved sideways or upside down reads badly: turn it, and keep the best reading.
+        if score.is_some_and(|s| s < UPRIGHT) {
+            for turn in [imageops::rotate90, imageops::rotate270, imageops::rotate180] {
+                let turned = turn(img);
+                let (t, s, f) = page(&turned, None).map_err(e)?;
+                if s > score {
+                    (text, score, found, upright) = (t, s, f, Some(turned));
+                }
             }
         }
+        if let (Some(dir), false) = (formulas.as_deref(), found.is_empty()) {
+            let img = upright.as_ref().unwrap_or(img);
+            let mut latex = formula::read(env, dir, img, &found).map_err(e)?;
+            // Not a formula after all: the text reader gets that place back.
+            if latex.iter().any(Option::is_none) {
+                let mut keep = latex.iter().map(Option::is_some);
+                found.retain(|_| keep.next() == Some(true));
+                latex.retain(Option::is_some);
+                text = page(img, Some(found)).map_err(e)?.0;
+            }
+            for (i, l) in latex.iter().flatten().enumerate() {
+                text = text.replace(&mark(i), l);
+            }
+        }
+        // One letter alone is a shape in a drawing, not text.
+        if text.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+            return Err(NO_TEXT.into());
+        }
+        Ok(text)
     }
-    if text.is_empty() {
-        return Err(NO_TEXT.into());
-    }
-    Ok(text)
+}
+
+/// Stands for formula `i` in the text until it is read. No text reader writes this letter.
+fn mark(i: usize) -> String {
+    format!("\u{1}{i}\u{1}")
 }
 
 /// The text, and how well the page reads (0-1): how sure the reader is; tall boxes count as 0. None = no boxes.
@@ -59,26 +135,34 @@ fn page(
     finder: &mut Session,
     reader: &mut Session,
     img: &RgbImage,
+    formulas: &[Found],
 ) -> ort::Result<(String, Option<f32>)> {
-    let boxes = find(finder, img)?;
-    let (count, mut sum) = (boxes.len(), 0.0);
+    let boxes = around(find(finder, img)?, formulas);
+    let (count, mut sum) = (boxes.iter().filter(|b| b.formula.is_none()).count(), 0.0);
     let letters: Vec<char> = LETTERS.chars().collect();
     let mut out = String::new();
     for line in lines(boxes) {
         let mut last: Option<&Box4> = None;
         for b in &line {
-            let cut = crop(img, b);
-            let (mut text, mut sure) = letters_in(reader, &letters, &cut)?;
-            if b.hh > b.hw * 1.5 {
+            let cut;
+            let (mut text, mut sure) = if let Some(i) = b.formula {
+                (mark(i), 1.0)
+            } else {
+                cut = crop(img, b);
+                letters_in(reader, &letters, &cut)?
+            };
+            if b.formula.is_some() {
+                // no text to judge
+            } else if b.hh > b.hw * 1.5 {
                 // Taller than wide: one letter, or a line that runs up the page. Keep the better reading.
-                let (t, s) = letters_in(reader, &letters, &imageops::rotate90(&cut))?;
+                let (t, s) = letters_in(reader, &letters, &imageops::rotate90(&crop(img, b)))?;
                 if s > sure {
                     (text, sure) = (t, s);
                 }
             } else {
                 sum += sure;
             }
-            let text = text.trim();
+            let text = text.trim_matches(|c: char| c.is_whitespace());
             if text.is_empty() || sure < SURE {
                 continue;
             }
@@ -95,6 +179,50 @@ fn page(
     }
     let score = (count > 0).then(|| sum / count as f32);
     Ok((out.trim_end().to_string(), score))
+}
+
+/// Text boxes give their place to the formulas: a box inside one goes, a box across one is cut.
+fn around(text: Vec<Box4>, formulas: &[Found]) -> Vec<Box4> {
+    let mut out = Vec::new();
+    for t in text {
+        // What is left of the box, from its middle along the line.
+        let mut left = vec![(-t.hw, t.hw)];
+        for f in formulas {
+            let [x0, y0, x1, y1] = f.r;
+            let (dx, dy) = ((x0 + x1) / 2.0 - t.c.0, (y0 + y1) / 2.0 - t.c.1);
+            let (at, off) = (dx * t.u.0 + dy * t.u.1, dy * t.u.0 - dx * t.u.1);
+            let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+            let both = t.hh.min(off + hh) - (-t.hh).max(off - hh);
+            if both < t.hh.min(hh) {
+                continue; // another line
+            }
+            left = left
+                .into_iter()
+                .flat_map(|(a, b)| [(a, b.min(at - hw)), (a.max(at + hw), b)])
+                .filter(|(a, b)| b - a > t.hh * 0.8 || (*a, *b) == (-t.hw, t.hw))
+                .collect();
+        }
+        left.dedup();
+        out.extend(left.into_iter().map(|(a, b)| {
+            let mid = (a + b) / 2.0;
+            Box4 {
+                c: (t.c.0 + mid * t.u.0, t.c.1 + mid * t.u.1),
+                hw: (b - a) / 2.0,
+                ..t.clone()
+            }
+        }));
+    }
+    out.extend(formulas.iter().enumerate().map(|(i, f)| {
+        let [x0, y0, x1, y1] = f.r;
+        Box4 {
+            c: ((x0 + x1) / 2.0, (y0 + y1) / 2.0),
+            hw: (x1 - x0) / 2.0,
+            hh: (y1 - y0) / 2.0,
+            u: (1.0, 0.0),
+            formula: Some(i),
+        }
+    }));
+    out
 }
 
 /// ONNX Runtime from our own folder, loaded once.
@@ -119,7 +247,7 @@ fn runtime(dir: &Path) -> Result<&'static Environment, String> {
     .map_err(|e| format!("Cannot start ONNX Runtime: {e}"))
 }
 
-fn open(env: &Environment, model: &Path) -> ort::Result<Session> {
+pub fn open(env: &Environment, model: &Path) -> ort::Result<Session> {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     // No arena: images differ in size, and it would keep the RAM of the biggest one.
     Ok(Session::builder(env)?
@@ -130,7 +258,7 @@ fn open(env: &Environment, model: &Path) -> ort::Result<Session> {
 }
 
 /// Phone photos are turned upright (EXIF), and see-through parts become white.
-fn decode(bytes: &[u8]) -> Result<RgbImage, String> {
+pub fn decode(bytes: &[u8]) -> Result<RgbImage, String> {
     let bad = |e: image::ImageError| format!("Cannot open the image: {e}");
     let mut d = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -153,17 +281,19 @@ fn decode(bytes: &[u8]) -> Result<RgbImage, String> {
     Ok(white)
 }
 
-/// Pixels as the models want them: blue, green, red planes, each `(v / 255 - mean) / std`.
-fn planes(img: &RgbImage, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
+/// Pixels as the models want them: one plane per color, each `(v / 255 - mean) / std`.
+/// The text models want blue first, the formula models red.
+pub fn planes(img: &RgbImage, mean: [f32; 3], std: [f32; 3], red_first: bool) -> Vec<f32> {
     (0..3)
         .flat_map(|k| {
-            img.pixels()
-                .map(move |p| (p[2 - k] as f32 / 255.0 - mean[k]) / std[k])
+            img.pixels().map(move |p| {
+                (p[if red_first { k } else { 2 - k }] as f32 / 255.0 - mean[k]) / std[k]
+            })
         })
         .collect()
 }
 
-fn run(s: &mut Session, w: u32, h: u32, data: Vec<f32>) -> ort::Result<(Vec<i64>, Vec<f32>)> {
+pub fn run(s: &mut Session, w: u32, h: u32, data: Vec<f32>) -> ort::Result<(Vec<i64>, Vec<f32>)> {
     let input = Tensor::from_array(([1, 3, h as usize, w as usize], data))?;
     let out = s.run(ort::inputs![input])?;
     let (shape, v) = out[0].try_extract_tensor::<f32>()?;
@@ -177,7 +307,7 @@ fn find(s: &mut Session, img: &RgbImage) -> ort::Result<Vec<Box4>> {
     let side = |v: f32| ((v * k / 32.0).round() as u32 * 32).max(32);
     let (nw, nh) = (side(w), side(h));
     let small = imageops::resize(img, nw, nh, imageops::FilterType::Triangle);
-    let data = planes(&small, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
+    let data = planes(&small, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225], false);
     let (_, map) = run(s, nw, nh, data)?;
     Ok(boxes(
         &map,
@@ -246,6 +376,7 @@ fn scale(b: &Box4, sx: f32, sy: f32) -> Box4 {
         hw: b.hw * lu,
         hh: b.hh * lv,
         u: (ux / lu, uy / lu),
+        formula: b.formula,
     }
 }
 
@@ -308,6 +439,7 @@ fn smallest_rect(h: &[P]) -> Option<Box4> {
                     hw: (u1 - u0) / 2.0,
                     hh: (v1 - v0) / 2.0,
                     u,
+                    formula: None,
                 },
             ));
         }
@@ -321,7 +453,7 @@ fn lines(mut b: Vec<Box4>) -> Vec<Vec<Box4>> {
     // The tilt of the page = the middle tilt of the wide boxes (short ones have no clear direction).
     let mut tilt: Vec<f32> = b
         .iter()
-        .filter(|b| b.hw > 3.0 * b.hh)
+        .filter(|b| b.hw > 3.0 * b.hh && b.formula.is_none())
         .map(|b| b.u.1.atan2(b.u.0))
         .collect();
     tilt.sort_by(f32::total_cmp);
@@ -393,7 +525,7 @@ fn letters_in(s: &mut Session, letters: &[char], img: &RgbImage) -> ort::Result<
         .round()
         .max(48.0) as u32;
     let img = imageops::resize(img, w, 48, imageops::FilterType::Triangle);
-    let (shape, v) = run(s, w, 48, planes(&img, [0.5; 3], [0.5; 3]))?;
+    let (shape, v) = run(s, w, 48, planes(&img, [0.5; 3], [0.5; 3], false))?;
     Ok(decode_steps(
         &v,
         *shape.last().unwrap_or(&1) as usize,
@@ -467,6 +599,7 @@ mod tests {
                     hw: 60.0 + (row * 3 + col) as f32,
                     hh: 12.0,
                     u: (cos, sin),
+                    formula: None,
                 });
             }
         }
@@ -476,6 +609,48 @@ mod tests {
             .map(|l| l.iter().map(|b| b.hw as i32 - 60).collect())
             .collect();
         assert_eq!(got, [[0, 1, 2], [3, 4, 5], [6, 7, 8]]);
+    }
+
+    #[test]
+    fn a_formula_takes_its_place_in_the_line() {
+        let word = |x: f32, y: f32, hw: f32| Box4 {
+            c: (x, y),
+            hw,
+            hh: 10.0,
+            u: (1.0, 0.0),
+            formula: None,
+        };
+        let f = |r| Found {
+            r,
+            sure: 0.9,
+            alone: false,
+        };
+        // "Let <formula> for all x" is one box; the line under it is a box inside its own formula.
+        let text = vec![
+            word(200.0, 20.0, 190.0),
+            word(100.0, 80.0, 40.0),
+            word(200.0, 140.0, 190.0),
+        ];
+        let got = lines(around(
+            text,
+            &[f([60.0, 8.0, 150.0, 34.0]), f([50.0, 60.0, 160.0, 105.0])],
+        ));
+        let got: Vec<Vec<(i32, i32, Option<usize>)>> = got
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|b| ((b.c.0 - b.hw) as i32, (b.c.0 + b.hw) as i32, b.formula))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                vec![(10, 60, None), (60, 150, Some(0)), (150, 390, None)],
+                vec![(50, 160, Some(1))],
+                vec![(10, 390, None)],
+            ]
+        );
     }
 
     #[test]
@@ -502,7 +677,12 @@ mod tests {
     fn real_images() {
         for f in std::env::var("HEY_OCR_IMG").unwrap().split(';') {
             let t = std::time::Instant::now();
-            let r = read(&hey_core::paths::ocr_dir(), &std::fs::read(f).unwrap());
+            let maths = hey::engine::downloads::formulas_ready();
+            let r = read(
+                &hey_core::paths::ocr_dir(),
+                maths.as_deref(),
+                &std::fs::read(f).unwrap(),
+            );
             println!(
                 "## {f} {:.2}s\n{}",
                 t.elapsed().as_secs_f32(),
