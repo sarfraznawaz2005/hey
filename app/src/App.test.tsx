@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -48,6 +48,22 @@ vi.mock("./lib/api", async () => {
   };
   async function* chatStream(body: Record<string, unknown>, signal: AbortSignal) {
     store.bodies.push(structuredClone(body));
+    if (body.tool_choice) {
+      if (store.toolPlan.length) {
+        yield { type: "tool_call" as const, index: 0, id: "own", name: "web_search", args: '{"query":"Imran Khan biography"}' };
+        yield { type: "finish" as const, reason: "tool_calls" };
+        return;
+      }
+      yield { type: "content" as const, text: "Well, " };
+      store.calls.push("forced round written to the end");
+      return;
+    }
+    if (store.mode === "denies" && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
+      for (const t of ["I don't have a web ", "search tool available, but I can share what I know. ", "He is a politician."]) yield { type: "content" as const, text: t };
+      store.calls.push("denial written to the end");
+      yield { type: "finish" as const, reason: "stop" };
+      return;
+    }
     // Tool test: the first round asks for the planned tools, in pieces like llama-server streams them.
     if (store.mode !== "thought" && body.tools && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
       for (const [i, name] of store.toolPlan.entries()) {
@@ -634,6 +650,37 @@ describe("desktop tools", () => {
     expect(second.messages.slice(-2)).toMatchObject([{ role: "assistant", tool_calls: [{ id: "c0" }] }, { role: "tool", tool_call_id: "c0", content: "a.txt" }]);
     expect(screen.getByRole("list", { name: "Tool steps" }).textContent).toBe("· list_dir .");
     expect(store.msgs.find((m) => m.role === "assistant")!.stats).toMatchObject({ tool_steps: 1, tools: ["list_dir ."] });
+  });
+
+  it("safety net: the model says it cannot search while web search is on, so Hey searches itself", async () => {
+    Object.assign(store, { toolModel: true, mode: "denies" });
+    render(<App />);
+    await sendText("tell me  about imran khan");
+    expect(await screen.findByText("Answer number 3")).toBeTruthy();
+    expect(store.calls).toContain('tool web_search {"query":"tell me about imran khan"} web-only');
+    expect(store.calls.filter((c) => c.includes("to the end"))).toEqual([]); // Hey left after the first sentence
+    const [first, forced, second] = store.bodies as { tools: unknown; tool_choice?: unknown; messages: { role: string; content: string }[] }[];
+    expect(forced).toEqual({ ...first, tool_choice: { type: "function", function: { name: "web_search" } } }); // nothing to read again
+    expect(second.tool_choice).toBeUndefined();
+    expect(second.messages[0]).toEqual(first.messages[0]);
+    expect(second.messages.slice(-2)).toMatchObject([{ role: "assistant", content: "", tool_calls: [{ id: "call_0", function: { name: "web_search" } }] }, { role: "tool", tool_call_id: "call_0" }]);
+    const saved = store.msgs.find((m) => m.role === "assistant")!;
+    expect(saved.content).toBe("Answer number 3");
+    expect(saved.stats).toMatchObject({ tool_steps: 1 });
+    // The model searches when it must: its own words are used.
+    cleanup();
+    Object.assign(store, { toolPlan: ["web_search"], chats: [], msgs: [], calls: [], bodies: [] });
+    render(<App />);
+    await sendText("tell me about imran khan");
+    expect(await screen.findByText("Answer number 3")).toBeTruthy();
+    expect(store.calls.filter((c) => c.startsWith("tool "))).toEqual(['tool web_search {"query":"Imran Khan biography"} web-only']);
+    // Web search off: the sentence is true, so it stays.
+    cleanup();
+    Object.assign(store, { webOn: false, toolPlan: [], chats: [], msgs: [], calls: [], bodies: [] });
+    render(<App />);
+    await sendText("tell me about imran khan");
+    expect(await screen.findByText(/He is a politician\./)).toBeTruthy();
+    expect(store.calls.filter((c) => c.startsWith("tool "))).toEqual([]);
   });
 
   it("a shell command shows a Run card; Run runs it, Stop answers no", async () => {

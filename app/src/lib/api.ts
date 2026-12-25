@@ -295,6 +295,8 @@ export async function* chatStream(body: object, signal: AbortSignal): AsyncGener
   if (warn) for (const w of warn.split(" | ")) yield { type: "warning", text: w };
   const reader = r.body!.pipeThrough(new TextDecoderStream()).getReader();
   const sse = new SseParser();
+  // The caller may leave in the middle (PLAN 69): then the engine must stop writing, or the next request waits for it.
+  try {
   for (;;) {
     const { value, done } = await reader.read();
     if (done) return;
@@ -317,5 +319,8 @@ export async function* chatStream(body: object, signal: AbortSignal): AsyncGener
       if (v.usage) yield { type: "usage", usage: v.usage };
       if (v.timings) yield { type: "timings", timings: v.timings };
     }
+  }
+  } finally {
+    reader.cancel().catch(() => {});
   }
 }

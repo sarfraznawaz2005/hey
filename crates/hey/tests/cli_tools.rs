@@ -130,6 +130,7 @@ impl T {
                 .current_dir(&work)
                 .env("HEY_DATA_DIR", &data)
                 .env("HEY_RUNTIME_DIR", data.join("rt"))
+                .env("HTTPS_PROXY", "http://127.0.0.1:9") // a test never reaches the real web
                 .env_remove("HEY_DEV")
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -312,6 +313,64 @@ async fn shell_command_is_shown_and_not_run_on_no() {
         err(&o)
     );
     assert!(!t.work.join("made.txt").exists());
+}
+
+/// Safety net (PLAN 69): the model says it cannot search while web search is on, so hey searches itself.
+#[tokio::test]
+async fn a_model_that_says_it_cannot_search_gets_a_search_and_the_sentence_is_not_printed() {
+    let denial = "I don't have a web search tool available, but here is what I know.";
+    let t = setup(
+        "net",
+        vec![text(denial), text("Well,"), text("Final answer.")],
+    )
+    .await;
+    std::fs::write(t.work.join("n.txt"), "secret file words").unwrap();
+    let o = t
+        .hey(&["-f", "n.txt", "tell", "me", "about", "lahore"])
+        .await;
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "Final answer.");
+    // The denial, then "search now" (the fake only writes text), then hey's own search.
+    let b = t.bodies();
+    assert_eq!(b.len(), 3);
+    assert_eq!(b[1]["tool_choice"]["function"]["name"], "web_search");
+    assert!(b[2].get("tool_choice").is_none());
+    assert_eq!(b[0]["messages"], b[1]["messages"]);
+    let m = b[2]["messages"].as_array().unwrap();
+    let call = &m[m.len() - 2]["tool_calls"][0];
+    // Only the typed words go to the web, never the file.
+    assert_eq!(
+        call["function"],
+        json!({"name": "web_search", "arguments": r#"{"query":"tell me about lahore"}"#})
+    );
+    assert_eq!(m[m.len() - 1]["tool_call_id"], call["id"]);
+    assert_eq!(b[0]["messages"][0], m[0]);
+    assert_eq!(b[0]["tools"], b[2]["tools"]);
+
+    // The model searches when it must: its own words are used.
+    let own = r#"{"query": "Lahore history"}"#;
+    let t = setup(
+        "net-own",
+        vec![text(denial), tool("web_search", own), text("Final.")],
+    )
+    .await;
+    let o = t.hey(&["tell me about lahore"]).await;
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "Final.");
+    let m = t.bodies()[2]["messages"].clone();
+    let m = m.as_array().unwrap();
+    assert_eq!(
+        m[m.len() - 2]["tool_calls"][0]["function"]["arguments"],
+        own
+    );
+
+    // Only once: the second time the sentence stays. Without web search it is true, so it stays too.
+    let t = setup("net-once", vec![text(denial)]).await;
+    let o = t.hey(&["tell me about lahore"]).await;
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), denial);
+    assert_eq!(t.bodies().len(), 3);
+    let t = setup("net-off", vec![text(denial)]).await;
+    let o = t.hey(&["--no-tools", "tell me about lahore"]).await;
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), denial);
+    assert_eq!(t.bodies().len(), 1);
 }
 
 #[tokio::test]

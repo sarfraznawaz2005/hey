@@ -276,6 +276,8 @@ struct Round {
     usage: Value,
     timings: Value,
     finish: String,
+    /// The text says that the model cannot search (PLAN 69). It was not printed.
+    denied: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -686,9 +688,18 @@ impl Session {
     }
 
     /// One request: streams the text to stdout and returns the reply.
-    async fn round(&self, first: bool) -> Result<Round, (String, i32)> {
+    /// `net`: the safety net is on (`web_denied` in tools.rs), so the first sentence waits until it is checked.
+    /// `force`: the model must search now. If its reply does not start with the search, this stops at once with `denied`.
+    async fn round(&self, first: bool, net: bool, force: bool) -> Result<Round, (String, i32)> {
         let (o, st) = (&self.o, &self.st);
-        let stream = !o.no_stream && !o.json;
+        let stream = force || (!o.no_stream && !o.json); // a forced round prints nothing
+        let mut body = self.body(stream);
+        if force {
+            body.insert(
+                "tool_choice".into(),
+                json!({"type": "function", "function": {"name": "web_search"}}),
+            );
+        }
         let display = self.display();
         let spin_on = !o.quiet && std::io::stderr().is_terminal();
         let msg = if self.m["loaded"] == true || !first {
@@ -713,7 +724,7 @@ impl Session {
             .c
             .post("/v1/chat/completions")
             .header("x-hey-client", "cli")
-            .json(&self.body(stream))
+            .json(&body)
             .send()
             .await
         {
@@ -767,6 +778,10 @@ impl Session {
                 .as_str()
                 .unwrap_or("")
                 .to_string();
+            if net && r.calls.is_empty() && super::tools::web_denied(&r.text, true) == Some(true) {
+                r.denied = true;
+                return Ok(r);
+            }
             if !o.json {
                 if o.show_thinking && !r.reasoning.is_empty() {
                     eprintln!("{}", st.dim(&r.reasoning));
@@ -780,6 +795,7 @@ impl Session {
         let mut out = std::io::stdout().lock();
         let mut buf = Vec::<u8>::new();
         let mut started = false;
+        let mut held = net; // the text is not printed yet
         let mut bytes = resp.bytes_stream();
         'read: while let Some(chunk) = bytes.next().await {
             let Ok(chunk) = chunk else {
@@ -834,6 +850,11 @@ impl Session {
                     print_warnings();
                     started = true;
                 }
+                let words = |k: &str| delta[k].as_str().is_some_and(|x| !x.trim().is_empty());
+                if force && r.calls.is_empty() && (words("content") || words("reasoning_content")) {
+                    r.denied = true;
+                    break 'read;
+                }
                 if let Some(x) = delta["reasoning_content"].as_str() {
                     r.reasoning.push_str(x);
                     if o.show_thinking {
@@ -845,9 +866,21 @@ impl Session {
                         eprintln!();
                     }
                     r.text.push_str(t);
+                    let show = match held.then(|| super::tools::web_denied(&r.text, false)) {
+                        None => t,
+                        Some(None) => "",
+                        Some(Some(false)) => {
+                            held = false;
+                            r.text.as_str()
+                        }
+                        Some(Some(true)) => {
+                            r.denied = true;
+                            break 'read; // leaving closes the request, so the model stops
+                        }
+                    };
                     // The reader of the pipe is gone (hey ... | head): stop, do not generate for nobody.
                     if out
-                        .write_all(t.as_bytes())
+                        .write_all(show.as_bytes())
                         .and_then(|_| out.flush())
                         .is_err()
                     {
@@ -863,6 +896,16 @@ impl Session {
         if !started {
             print_warnings();
         }
+        if held && !r.denied {
+            // The answer ended inside its first sentence.
+            r.denied = r.calls.is_empty() && super::tools::web_denied(&r.text, true) == Some(true);
+            if !r.denied {
+                let _ = out.write_all(r.text.as_bytes());
+            }
+        }
+        if r.denied {
+            return Ok(r);
+        }
         if !r.text.is_empty() && !r.text.ends_with('\n') {
             let _ = writeln!(out);
         }
@@ -877,11 +920,19 @@ impl Session {
         let before = self.messages.len();
         self.messages
             .push(json!({"role": "user", "content": content}));
-        let mut steps = 0;
+        let (mut steps, mut force) = (0, false);
         let (mut failed_call, mut repeated) = (String::new(), 0);
         let mut tokens = 0u64;
         let (code, last) = loop {
-            let r = match self.round(steps == 0).await {
+            // Safety net (PLAN 69): only in the first round, and only with words to search for. A model that says it
+            // cannot search must search (`force`); if it still does not, hey searches itself.
+            let query = (steps == 0 && self.tools.is_some())
+                .then(|| self.net_query(&content))
+                .flatten();
+            let mut r = match self
+                .round(steps == 0, query.is_some() && !force, force)
+                .await
+            {
                 Ok(r) => r,
                 Err((msg, code)) => {
                     eprintln!("{msg}");
@@ -892,12 +943,25 @@ impl Session {
                 .as_u64()
                 .or(r.timings["predicted_n"].as_u64())
                 .unwrap_or(0);
-            let calls: Vec<Call> = r
+            let mut calls: Vec<Call> = r
                 .calls
                 .iter()
                 .filter(|c| !c.name.is_empty())
                 .cloned()
                 .collect();
+            if r.denied && !force {
+                force = true;
+                continue;
+            }
+            if let (true, true, Some(q)) = (force, calls.is_empty(), query) {
+                r.text.clear();
+                calls = vec![Call {
+                    id: String::new(),
+                    name: "web_search".into(),
+                    args: json!({"query": q}).to_string(),
+                }];
+            }
+            force = false;
             if calls.is_empty() || self.tools.is_none() {
                 self.messages.push(answer(&r.text, &r.reasoning));
                 break (OK, Some(r));
@@ -1013,6 +1077,23 @@ impl Session {
         }
         self.save(&content, &r, stats);
         code
+    }
+
+    /// What Hey searches for when the model wrongly says that it cannot: the typed words, never file or piped text.
+    fn net_query(&self, content: &str) -> Option<String> {
+        let typed = match self.o.prompt.as_str() {
+            p if !p.is_empty() && content.ends_with(p) => p,
+            _ => content,
+        };
+        let plain = |t: &&str| !t.contains("```") && *t != super::tools::DATE_Q;
+        // The last message is this question.
+        let before = (self.messages.iter().rev().skip(1))
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .find(plain);
+        Some(typed)
+            .filter(plain)
+            .and_then(|t| super::tools::net_query(before.unwrap_or(""), t))
     }
 
     /// Saves the question and the final answer (the tool steps are in its stats).

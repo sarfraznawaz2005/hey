@@ -14,8 +14,8 @@ import { fieldCls, Button, Confirm, gb, IconButton, itemCls, menuCls } from "./c
 import { ApiError, chatStream, connect, db, engineStatus, images, listModels, models as modelApi, onEvent, prefs, saveFile, tools, win, type ImageJob, type ImageModel, type ToolAsk } from "./lib/api";
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
-import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, shortSteps, type ToolCall } from "./lib/tools";
-import { buildBody, QUICK_READ, type SlowRead, slowRead, statsFrom, thinkLevel, timeLeft, titleFrom } from "./lib/chat";
+import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, shortSteps, type ToolCall, webDenied } from "./lib/tools";
+import { buildBody, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, timeLeft, titleFrom } from "./lib/chat";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
 import type { Chat, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
 
@@ -402,6 +402,12 @@ export default function App() {
     let failed: { message: string; loadAnyway: boolean } | null = null;
     setLive({ since: Date.now(), notice: null, msg: { ...base, content: prefix, reasoning: reasoning || null } });
     const warns: string[] = [];
+    // Safety net (PLAN 69), once per answer: the model says it cannot search while web_search is offered. Then it must
+    // search (`tool_choice`), and if its reply does not start with the search, Hey searches itself.
+    const asked = history.filter((m) => m.role === "user").map((m) => splitAttachments(m.content).text);
+    const netQ = schemas.some((x) => (x as { function: { name: string } }).function.name === "web_search") ? netQuery(asked.at(-2) ?? "", asked.at(-1) ?? "") : "";
+    let net: boolean | null = netQ ? null : false; // null = the first sentence is not complete yet
+    let forced = false;
     try {
       for (;;) {
         const calls: ToolCall[] = [];
@@ -414,6 +420,7 @@ export default function App() {
           if (ev.type === "warning" && (ev.text.includes("raised the context") || ev.text.startsWith(QUICK_READ))) { note = !note || note.includes(ev.text) ? ev.text : `${note} ${ev.text}`; setLive((l) => l && { ...l, msg: { ...l.msg, stats: { ...l.msg.stats, note } } }); continue; }
           if (ev.type === "warning") { if (!ev.text.startsWith("Reloaded")) warns.push(ev.text); continue; }
           if (ev.type === "progress") { setLive((l) => l && { ...l, read: slowRead(ev.p, l.read) }); continue; }
+          if (forced && !calls.length && (ev.type === "reasoning" || (ev.type === "content" && ev.text.trim()))) break;
           if (ev.type !== "reasoning") thinkEnd(); // a tool step is not thinking time
           if (ev.type === "tool_call") { addCallDelta(calls, ev); continue; }
           if (ev.type === "reasoning" || ev.type === "content") doing = null;
@@ -422,8 +429,22 @@ export default function App() {
           if (ev.type === "finish") finish = ev.reason;
           if (ev.type === "usage") usage = ev.usage;
           if (ev.type === "timings") timings = ev.timings;
+          if (net === null && ev.type === "content" && !calls.length && (net = webDenied(content))) break;
           paint();
         }
+        const denied = (net ?? webDenied(content, true)) && !calls.length;
+        net = false;
+        if (denied) {
+          content = "";
+          forced = true;
+          body.tool_choice = { type: "function", function: { name: "web_search" } };
+          doing = "Searching the web…";
+          paint();
+          continue;
+        }
+        if (forced && !calls.length) calls.push({ id: "", name: "web_search", args: JSON.stringify({ query: netQ }) });
+        forced = false;
+        delete body.tool_choice;
         if (!schemas.length || !calls.length) break;
         // One round of tool calls: run each (Rust asks the user when needed), send the results back.
         sent.push(callMessage(content, calls, reasoning.slice(thoughtFrom)));

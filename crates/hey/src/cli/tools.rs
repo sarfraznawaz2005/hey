@@ -246,6 +246,109 @@ pub fn is_failure(text: &str) -> bool {
         || (text.starts_with("exit code ") && !text.starts_with("exit code 0"))
 }
 
+/// Safety net (PLAN 69): a small model sometimes starts with "I don't have web search" while web_search is offered, and
+/// no rule text stops it (Ling: 1 to 3 of 18 answers). Hey then searches itself. `None` = too early to say.
+/// Same rule and words as `webDenied` in the desktop's tools.ts.
+/// shortcut: English only, other languages pass; add their words when a user reports one.
+const NET_CUES: &[&str] = &[
+    "i don't",
+    "i do not",
+    "i can't",
+    "i cannot",
+    "i can not",
+    "i'm unable",
+    "i am unable",
+    "i'm not able",
+    "i am not able",
+    "i'm not connected",
+    "i am not connected",
+    "i lack",
+    "i have no",
+    "i currently don't",
+    "i currently do not",
+    "i currently can't",
+    "i currently cannot",
+    "i currently have no",
+];
+/// A word after the cue, in the same sentence, starts with one of these.
+const NET_WORDS: &[&str] = &[
+    "web",
+    "internet",
+    "online",
+    "search",
+    "brows",
+    "real-time",
+    "realtime",
+    "latest",
+    "recent",
+    "up-to-date",
+];
+/// "I don't have any information about ...": a search can get it.
+const NET_FACTS: &[&str] = &["information", "info", "knowledge", "data"];
+/// But not "enough information" (a maths question) or facts about the user.
+const NET_NOT: &[&str] = &[
+    "enough",
+    "sufficient",
+    "personal",
+    "you",
+    "your",
+    "yourself",
+    "previous",
+    "private",
+];
+pub fn web_denied(text: &str, done: bool) -> Option<bool> {
+    let t = text.trim_start().replace('\u{2019}', "'").to_lowercase();
+    let end = |c: char| matches!(c, '.' | '!' | '?' | '\n');
+    // The first sentence; a short start like "Sure!" does not end it.
+    let cut = t.char_indices().skip(25).find(|(_, c)| end(*c));
+    let early = cut.is_none() && !done && t.chars().count() < 200;
+    let head: String = match cut {
+        Some((i, _)) => t[..i].to_string(),
+        // Too early: the last word may still grow ("live" to "lives").
+        None if early => t[..t.rfind(' ').map_or(0, |i| i + 1)].to_string(),
+        None => t.chars().take(200).collect(),
+    };
+    let word = |c: char| c.is_ascii_alphanumeric();
+    let hit = NET_CUES.iter().any(|cue| {
+        head.match_indices(cue).any(|(i, _)| {
+            let rest: String = head[i + cue.len()..].chars().take(80).collect();
+            let rest = rest.split(end).next().unwrap_or("");
+            let words: Vec<&str> = rest.split(|c: char| !word(c) && c != '-').collect();
+            let has = |l: &[&str]| words.iter().any(|w| l.contains(w));
+            let none = cue.ends_with(" no")
+                || cue.ends_with(" lack")
+                || rest.starts_with(" have ")
+                || rest.starts_with(" currently have ");
+            !head[..i].ends_with(word)
+                && !rest.starts_with(word)
+                && (rest.contains("look up")
+                    || words
+                        .iter()
+                        .any(|w| *w == "live" || NET_WORDS.iter().any(|p| w.starts_with(p)))
+                    || (none && has(NET_FACTS) && !has(NET_NOT)))
+        })
+    });
+    (hit || !early).then_some(hit)
+}
+
+/// What Hey searches for then: only words the user typed, never the text of a file. `before` = the question before
+/// this one: a short follow-up ("and his wife?") means nothing alone. `None`: no usable words, so no search.
+pub fn net_query(before: &str, typed: &str) -> Option<String> {
+    let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (before, typed) = (clean(before), clean(typed));
+    let n = |s: &str| s.chars().count();
+    if typed.is_empty() || n(&typed) > 300 {
+        return None;
+    }
+    let both = n(&typed) < 40 && !before.is_empty() && n(&before) <= 160;
+    let q = if both {
+        format!("{before} {typed}")
+    } else {
+        typed
+    };
+    Some(q.chars().take(200).collect())
+}
+
 /// Models do not know the date. A question and its answer before the first message of each day tell it (PLAN 39, same
 /// as `buildBody` in chat.ts). A line inside the user's message did not work: Granite repeated it in its answers.
 pub const DATE_Q: &str = "What is the date today?";
@@ -1720,6 +1823,85 @@ mod tests {
     fn failures_are_errors_and_bad_exit_codes() {
         assert!(is_failure("Error: x") && is_failure("exit code 1\nno"));
         assert!(!is_failure("exit code 0\nok") && !is_failure("a.txt"));
+    }
+
+    #[test]
+    fn the_safety_net_sees_a_model_that_says_it_cannot_search() {
+        // The same lines as in the desktop's lib.test.ts. All from Ling Tiny, 2026-12-26.
+        for said in [
+            "I don't have a current web search tool available, but I can share what I know about Imran Khan.",
+            "I don't have a tool to look up general information. However, I can share what I know",
+            "I don't have the web search capability to look up recent information about Elon Musk.",
+            "I don't have web search capability, so I can't look up current information.",
+            "I don't have access to real-time information, but here's what I know about Elon Musk:\n\nElon",
+            "I don't have a specific web search tool available, so I can't provide real-time",
+            "I don't have real-time internet access, so I can't provide the most current information",
+            "I don't have real-time data, but I can tell you based on general knowledge: Elon Musk is",
+            "I don't have internet access, so I can't search for the most up-to-date information.",
+            "I don't have access to live search, so I can't fetch the latest information about Lahore.",
+            "I don't have real-time search access in this chat, so I can't look up current details.",
+            "I don't have access to any search tools to provide current information about Lahore.",
+            "I don\u{2019}t have a tool that can search the web. However, here is what I know",
+            "Sure! I cannot browse the internet, but here is what I know.",
+            "As an AI, I am unable to access the web. Still,",
+            "I currently have no internet connection, so this is from memory.",
+            "I don't have current information about Lahore, but I can share what I know.",
+            "I don't have any specific information about Elon Musk in my training data.",
+            "I don't have any information about Imran Khan. Could you please clarify",
+            "I don't have a specific tool for general knowledge, so I'll share what I know",
+            "I don't have the latest information on Imran Khan, so I'll share what I know",
+        ] {
+            assert_eq!(web_denied(said, false), Some(true), "{said}");
+        }
+        for fine in [
+            "I'm an assistant, so I don't have personal opinions, but I can tell you about Imran Khan.",
+            "I don't have access to your files, so please paste the text here.",
+            "Imran Khan is a Pakistani politician and former cricketer. He was",
+            "The capital of France is **Paris**. It is on the Seine.",
+            "I'll write a short poem about rain.\n\nThe raindrops",
+            "The sky is blue due to a phenomenon called Rayleigh scattering.",
+            "Hi don't worry, the web is fine. Here is the answer you asked for.",
+            "I don't have enough information to solve this. Please give the mass of the block.",
+            "I don't have any information about you, because each chat starts new.",
+            "I can't share information about how to do that, because it is dangerous.",
+            "I don't currently have an opinion about this, but here are both sides.",
+        ] {
+            assert_eq!(web_denied(fine, false), Some(false), "{fine}");
+        }
+        // Too early: the sentence is not complete. At the end of the answer it counts.
+        assert_eq!(web_denied("I don't have web", false), None);
+        assert_eq!(web_denied("I don't have web", true), Some(true));
+        assert_eq!(web_denied("I don't have web search", false), Some(true)); // sure before the sentence ends
+        assert_eq!(web_denied("I don't know where they live", false), None);
+        assert_eq!(
+            web_denied("I don't know where they lived before", true),
+            Some(false)
+        );
+        assert_eq!(web_denied("Hello! How can I", false), None);
+        assert_eq!(web_denied("Hello!", true), Some(false));
+        assert_eq!(web_denied("", true), Some(false));
+        assert_eq!(web_denied(&"word ".repeat(50), false), Some(false));
+
+        assert_eq!(
+            net_query("", " tell me about\n imran khan "),
+            Some("tell me about imran khan".into())
+        );
+        assert_eq!(
+            net_query("tell me about imran khan", "and his wife?"),
+            Some("tell me about imran khan and his wife?".into())
+        );
+        let long = "x".repeat(170);
+        assert_eq!(net_query(&long, "and now?"), Some("and now?".into()));
+        assert_eq!(
+            net_query(
+                "who is elon musk?",
+                "tell me about the history of the city of lahore"
+            ),
+            Some("tell me about the history of the city of lahore".into())
+        );
+        assert_eq!(net_query("a", ""), None);
+        assert_eq!(net_query("a", &"x".repeat(301)), None);
+        assert_eq!(net_query("", &"x".repeat(300)).unwrap().len(), 200);
     }
 
     #[test]

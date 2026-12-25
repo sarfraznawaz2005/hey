@@ -1,10 +1,71 @@
-import { callMessage, shortSteps } from "./tools";
+import { callMessage, netQuery, shortSteps, webDenied } from "./tools";
 import { describe, expect, it } from "vitest";
 import { SseParser } from "./sse";
 import { STEPS, counted, verdict } from "./modeltest";
 import { checkParam, paramFields } from "./params";
 import { buildBody, dayGroup, slowRead, splitAttachments, timeLeft, statsFrom, statsLine, titleFrom } from "./chat";
 import { groupFiles, saneTotal } from "./hf";
+
+describe("safety net for 'I cannot search'", () => {
+  it("sees it in many words, and leaves normal answers alone", () => {
+    // The same lines as in the CLI's tools.rs. All from Ling Tiny, 2026-12-26.
+    for (const said of [
+      "I don't have a current web search tool available, but I can share what I know about Imran Khan.",
+      "I don't have a tool to look up general information. However, I can share what I know",
+      "I don't have the web search capability to look up recent information about Elon Musk.",
+      "I don't have web search capability, so I can't look up current information.",
+      "I don't have access to real-time information, but here's what I know about Elon Musk:\n\nElon",
+      "I don't have a specific web search tool available, so I can't provide real-time",
+      "I don't have real-time internet access, so I can't provide the most current information",
+      "I don't have real-time data, but I can tell you based on general knowledge: Elon Musk is",
+      "I don't have internet access, so I can't search for the most up-to-date information.",
+      "I don't have access to live search, so I can't fetch the latest information about Lahore.",
+      "I don't have real-time search access in this chat, so I can't look up current details.",
+      "I don't have access to any search tools to provide current information about Lahore.",
+      "I don\u2019t have a tool that can search the web. However, here is what I know",
+      "Sure! I cannot browse the internet, but here is what I know.",
+      "As an AI, I am unable to access the web. Still,",
+      "I currently have no internet connection, so this is from memory.",
+      "I don't have current information about Lahore, but I can share what I know.",
+      "I don't have any specific information about Elon Musk in my training data.",
+      "I don't have any information about Imran Khan. Could you please clarify",
+      "I don't have a specific tool for general knowledge, so I'll share what I know",
+      "I don't have the latest information on Imran Khan, so I'll share what I know",
+    ]) expect(webDenied(said), said).toBe(true);
+    for (const fine of [
+      "I'm an assistant, so I don't have personal opinions, but I can tell you about Imran Khan.",
+      "I don't have access to your files, so please paste the text here.",
+      "Imran Khan is a Pakistani politician and former cricketer. He was",
+      "The capital of France is **Paris**. It is on the Seine.",
+      "I'll write a short poem about rain.\n\nThe raindrops",
+      "The sky is blue due to a phenomenon called Rayleigh scattering.",
+      "Hi don't worry, the web is fine. Here is the answer you asked for.",
+      "I don't have enough information to solve this. Please give the mass of the block.",
+      "I don't have any information about you, because each chat starts new.",
+      "I can't share information about how to do that, because it is dangerous.",
+      "I don't currently have an opinion about this, but here are both sides.",
+    ]) expect(webDenied(fine), fine).toBe(false);
+    // Too early: the sentence is not complete. At the end of the answer it counts.
+    expect(webDenied("I don't have web")).toBe(null);
+    expect(webDenied("I don't have web", true)).toBe(true);
+    expect(webDenied("I don't have web search")).toBe(true); // sure before the sentence ends
+    expect(webDenied("I don't know where they live")).toBe(null);
+    expect(webDenied("I don't know where they lived before", true)).toBe(false);
+    expect(webDenied("Hello! How can I")).toBe(null);
+    expect(webDenied("Hello!", true)).toBe(false);
+    expect(webDenied("", true)).toBe(false);
+    expect(webDenied("word ".repeat(50))).toBe(false);
+  });
+  it("searches for the typed words, with the question before a short follow-up", () => {
+    expect(netQuery("", " tell me about\n imran khan ")).toBe("tell me about imran khan");
+    expect(netQuery("tell me about imran khan", "and his wife?")).toBe("tell me about imran khan and his wife?");
+    expect(netQuery("x".repeat(170), "and now?")).toBe("and now?");
+    expect(netQuery("who is elon musk?", "tell me about the history of the city of lahore")).toBe("tell me about the history of the city of lahore");
+    expect(netQuery("a", "")).toBe("");
+    expect(netQuery("a", "x".repeat(301))).toBe("");
+    expect(netQuery("", "x".repeat(300)).length).toBe(200);
+  });
+});
 import { plainText, toMarkdown } from "./exporters";
 import type { Chat, Message, ModelInfo } from "./types";
 
