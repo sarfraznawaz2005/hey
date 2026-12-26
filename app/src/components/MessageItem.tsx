@@ -176,7 +176,7 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
         )}
         {editing === null && (
           <div className="mt-1 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-            <CopyButton text={msg.content} />
+            <CopyButton icon text={msg.content} />
             <IconButton label="Edit and resend" disabled={busy} onClick={() => setEditing(msg.content)}><Pencil size={14} /></IconButton>
             <IconButton label="Delete message" disabled={busy} onClick={onDelete}><Trash2 size={14} /></IconButton>
           </div>
@@ -251,8 +251,7 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
               <IconButton label="Next version" disabled={busy || msg.active >= n - 1} onClick={() => onSwitch(msg.active + 1)}><ChevronRight size={14} /></IconButton>
             </span>
           )}
-          {!failed && <CopyButton text={msg.content} label="Copy" />}
-          {!failed && <CopyButton text={plainText(msg.content)} label="Copy text" />}
+          {!failed && <CopyButton icon text={plainText(msg.content)} />}
           {!failed && canSpeak && <ReadAloud text={text} busy={busy} />}
           {isLast && !failed && <IconButton label="Regenerate" disabled={busy} onClick={onRegenerate}><RefreshCw size={14} /></IconButton>}
           {isLast && cut && !failed && <IconButton label="Continue the answer" disabled={busy} onClick={onContinue}><FastForward size={14} /></IconButton>}

@@ -64,3 +64,17 @@ describe("the order of an answer (PLAN 79)", () => {
     expect(screen.queryAllByTestId("picture").length + screen.queryAllByText(/a\.png is not/).length).toBe(1);
   });
 });
+
+it("an answer has one copy button, only an icon, and it copies plain text", async () => {
+  const noop = () => {};
+  let copied = "";
+  Object.assign(navigator, { clipboard: { writeText: async (t: string) => { copied = t; } } });
+  const msg: Message = { id: 1, chat_id: 1, seq: 2, role: "assistant", content: "**Bold** and `code`", reasoning: null, stats: null, versions: [], active: 0, created_at: 1 };
+  render(<Tooltip.Provider><MessageItem msg={msg} isLast busy={false} onRegenerate={noop} onSwitch={noop} onEdit={noop} onDelete={noop} onContinue={noop} /></Tooltip.Provider>);
+  const all = screen.getAllByRole("button", { name: /^Copy/ });
+  expect(all).toHaveLength(1);
+  expect(all[0].textContent).toBe("");
+  fireEvent.click(all[0]);
+  await screen.findByRole("button", { name: "Copied" });
+  expect(copied).toBe("Bold and code");
+});

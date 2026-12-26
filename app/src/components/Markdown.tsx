@@ -6,7 +6,7 @@ import rehypeKatex from "rehype-katex";
 import { Check, Copy, Eye } from "lucide-react";
 import { win } from "../lib/api";
 import { isPage, pageOf } from "../lib/preview";
-import { Modal } from "./ui";
+import { IconButton, Modal } from "./ui";
 import type { HighlighterCore } from "shiki/core";
 
 // Code colors: a small set of languages, JS regex engine (no WebAssembly), loaded on first use.
@@ -53,12 +53,15 @@ async function highlight(code: string, lang: string): Promise<string | null> {
   return h.codeToHtml(code, { lang: name, theme: "github-light" });
 }
 
-export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+/** `icon`: only the icon, like the other buttons of a message; the label is its tooltip. */
+export function CopyButton({ text, label = "Copy", icon }: { text: string; label?: string; icon?: boolean }) {
   const [done, setDone] = useState(false);
+  const copy = () => navigator.clipboard.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1200); });
+  if (icon) return <IconButton label={done ? "Copied" : label} onClick={copy}>{done ? <Check size={14} /> : <Copy size={14} />}</IconButton>;
   return (
     <button
       aria-label={label}
-      onClick={() => navigator.clipboard.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1200); })}
+      onClick={copy}
       className={smallBtn}
     >
       {done ? <Check size={14} /> : <Copy size={14} />} {done ? "Copied" : label}
