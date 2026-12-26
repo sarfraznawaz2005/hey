@@ -276,7 +276,7 @@ struct Round {
     usage: Value,
     timings: Value,
     finish: String,
-    /// The text says that the model cannot search (PLAN 69). It was not printed.
+    /// The model says that it cannot search (PLAN 69; not printed), or asks if it shall search.
     denied: bool,
 }
 
@@ -750,6 +750,8 @@ impl Session {
                 .iter()
                 .flat_map(|w| w.split(" | "))
                 .filter(|w| !w.starts_with("Reloaded"))
+                // Once per question, not for each tool step.
+                .filter(|w| (first && !force) || !w.contains("is not a MoE"))
             {
                 self.engine_says(w);
             }
@@ -778,7 +780,11 @@ impl Session {
                 .as_str()
                 .unwrap_or("")
                 .to_string();
-            if net && r.calls.is_empty() && super::tools::web_denied(&r.text, true) == Some(true) {
+            if net
+                && r.calls.is_empty()
+                && (super::tools::web_denied(&r.text, true) == Some(true)
+                    || super::tools::offers_search(&r.text))
+            {
                 r.denied = true;
                 return Ok(r);
             }
@@ -908,6 +914,11 @@ impl Session {
         }
         if !r.text.is_empty() && !r.text.ends_with('\n') {
             let _ = writeln!(out);
+        }
+        // "Would you like me to search?" is on the screen already; the searched answer comes below it.
+        if net && r.calls.is_empty() && super::tools::offers_search(&r.text) {
+            let _ = writeln!(out);
+            r.denied = true;
         }
         Ok(r)
     }

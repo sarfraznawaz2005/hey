@@ -427,7 +427,13 @@ async fn hf_search(
     State(e): E,
     q: axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match downloads::hf_search(&e.http_out, q.get("q").map(String::as_str).unwrap_or("")).await {
+    match downloads::hf_search(
+        &e.http_out,
+        q.get("q").map(String::as_str).unwrap_or(""),
+        &e.engine_dir("llama"),
+    )
+    .await
+    {
         Ok(repos) => Json(json!({"repos": repos})).into_response(),
         Err(msg) => ApiError::new(400, "invalid_request", msg).into_response(),
     }
@@ -450,7 +456,12 @@ async fn downloads_peek(State(e): E, body: Bytes) -> Response {
         Ok(x) => x,
         Err(msg) => return ApiError::new(400, "invalid_request", msg).into_response(),
     };
-    let (size, moe) = downloads::peek(&e.http_out, &part).await;
+    let downloads::Head {
+        size,
+        moe,
+        arch,
+        too_new,
+    } = downloads::peek(&e.http_out, &part).await;
     // An mmproj file is the image reader of a model, not a model: no MoE status.
     let moe = moe.filter(|_| {
         !id.rsplit('/')
@@ -461,7 +472,17 @@ async fn downloads_peek(State(e): E, body: Bytes) -> Response {
     });
     let installed = downloads::dest_of(&e.settings(), &id).exists();
     let moe = moe.filter(|_| !downloads::side_model(&id));
-    Json(json!({"id": id, "url": part.url, "size": size, "moe": moe, "installed": installed}))
+    // Not for an image reader or a helper: other programs load them.
+    let known = match arch
+        .as_deref()
+        .filter(|a| *a != "clip" && !downloads::side_model(&id))
+    {
+        Some(a) => downloads::engine_texts(&e.engine_dir("llama")).map(|t| downloads::knows(&t, a)),
+        None => None,
+    };
+    let unsure = too_new && known == Some(true);
+    let known = known.filter(|_| !unsure);
+    Json(json!({"id": id, "url": part.url, "size": size, "moe": moe, "installed": installed, "arch": arch, "known": known, "unsure": unsure}))
         .into_response()
 }
 
@@ -951,6 +972,8 @@ async fn proxy_inner(
             .map_err(|err| ApiError::new(400, "image_url_refused", err).param("messages"))?;
     }
     let mut warnings = validate::check(&v, &model, s.strict_mode, chat)?;
+    let tps = (e.runs.lock().unwrap().get(&model.id)).and_then(|r| r.median_tps());
+    warnings.extend(validate::slow_note(&model, tps));
     let want_ctx = v
         .as_object_mut()
         .unwrap()

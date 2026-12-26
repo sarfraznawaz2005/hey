@@ -4,10 +4,11 @@ import { attachFile, formulasReady, onEvent, stopAttach, tools, voice, type Atta
 import { clock, insertAt } from "../lib/voice";
 import { DropdownMenu } from "radix-ui";
 import { Markdown } from "./Markdown";
-import { Button, Chip, gb, IconButton, itemCls, menuCls, Modal, Tag, Tip } from "./ui";
+import { Button, Chip, gb, IconButton, itemCls, menuCls, Modal, MoeTag, Tag, Tip } from "./ui";
 import type { ThinkLevel } from "../lib/chat";
 import type { ModelInfo } from "../lib/types";
 import { cn } from "../lib/cn";
+import { slowDense } from "../lib/hf";
 
 const PICKED = "Selected text";
 /** A formula in the text of a picture. "$5 and $6" is money. */
@@ -32,7 +33,7 @@ export function ModelPicker({ models, value, onChange, disabled }: { models: Mod
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild disabled={disabled}>
         <button aria-label="Model" className="inline-flex h-8 max-w-56 min-w-0 items-center gap-1 rounded-lg px-2 text-sm hover:bg-hover disabled:opacity-50">
-          {cur && !cur.moe && <TriangleAlert size={14} className="text-warn" />}
+          {cur && slowDense({ moe: cur.moe, size: cur.size_bytes, tps: cur.median_tps }) && <TriangleAlert size={14} className="text-warn" />}
           <span className="truncate">{cur?.display_name ?? (models.length ? "Pick a model" : "No models")}</span>
           <ChevronDown size={14} className="shrink-0 text-muted" />
         </button>
@@ -58,7 +59,7 @@ export function ModelPicker({ models, value, onChange, disabled }: { models: Mod
                 {m.capabilities.thinking !== "none" && <Tag name="Thinking" />}
                 {m.capabilities.vision && <Tag name="Vision" />}
                 {m.capabilities.tools && <Tag name="Tools" />}
-                {!m.moe && <Chip warn>Not MoE: slow</Chip>}
+                <MoeTag moe={m.moe} size={m.size_bytes} />
                 {m.error && <Chip warn>{m.error}</Chip>}
               </span>
             </DropdownMenu.Item>

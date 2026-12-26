@@ -409,6 +409,23 @@ pub async fn pull(s: &Settings, words: &[String]) -> i32 {
         println!("\nPick one: hey pull {src} <FILE>");
         return OK;
     };
+    // Not a stop: an engine update may add the type, and the user can press Ctrl+C.
+    if let Ok(r) = c.post("/hey/downloads/peek").json(&body).send().await
+        && let Ok(p) = r.json::<Value>().await
+        && (p["known"] == false || p["unsure"] == true)
+    {
+        if p["unsure"] == true {
+            eprintln!(
+                "Warning: this file is a newer form of the model type '{}'. This engine may not load it.",
+                p["arch"].as_str().unwrap_or("")
+            );
+        } else {
+            eprintln!(
+                "Warning: this engine does not know the model type '{}', so the model will not load. A newer engine may know it.",
+                p["arch"].as_str().unwrap_or("")
+            );
+        }
+    }
     let job: Value = match c.post("/hey/downloads").json(&body).send().await {
         Ok(r) => r.json().await.unwrap_or(Value::Null),
         Err(e) => {
@@ -484,7 +501,10 @@ pub async fn pull(s: &Settings, words: &[String]) -> i32 {
             "done" => {
                 let moe = match j["moe"].as_bool() {
                     Some(true) => "It is a MoE model.",
-                    Some(false) => "Warning: it is NOT a MoE model, so it will be slow.",
+                    Some(false) if done > crate::engine::validate::SLOW_DENSE => {
+                        "Warning: it is NOT a MoE model, so it will be slow."
+                    }
+                    Some(false) => "It is not a MoE model, but small enough to be fast.",
                     None => "Hey could not read its header.",
                 };
                 eprintln!(

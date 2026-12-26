@@ -2,12 +2,13 @@
 import { useEffect, useRef, useState } from "react";
 import { DropdownMenu } from "radix-ui";
 import { Check, Download as DownloadIcon, FlaskConical, FolderOpen, Link, Loader2, MessageSquare, MoreHorizontal, Pause, Pencil, Play, Search, SlidersHorizontal, Trash2, TriangleAlert, X } from "lucide-react";
-import { Button, Chip, Confirm, fieldCls, gb, IconButton, itemCls, menuCls, Modal, Tag } from "./ui";
+import { Button, Chip, Confirm, fieldCls, gb, IconButton, itemCls, menuCls, Modal, MoeTag, Tag, WorksTag } from "./ui";
 import { ModelDetails } from "./ModelDetails";
 import { engineStatus, images, models as api, prefs, type ImageModel } from "../lib/api";
-import { CATALOG, IMAGE_CATALOG, UNCENSORED_NOTE, catalogPath, type CatalogEntry } from "../lib/catalog";
+import { CATALOG, IMAGE_CATALOG, sources, SUGGESTED, UNCENSORED_NOTE, catalogPath, type CatalogEntry } from "../lib/catalog";
 import type { Download, DownloadSource, ModelInfo, Peek } from "../lib/types";
 import { cn } from "../lib/cn";
+import { slowDense } from "../lib/hf";
 import { PARAMS } from "../lib/params";
 import { ModelTest, VERDICT_COLOR } from "./ModelTest";
 import { counted, passed, savedTest, verdict, type TestResult } from "../lib/modeltest";
@@ -43,6 +44,18 @@ function Fit({ bytes, ram }: { bytes: number; ram: number | null }) {
     </p>
   );
 }
+
+/** Too big for this PC in each form: the smallest files have about 2 bits per parameter. */
+export const tooBig = (params: number | null | undefined, ram: number | null) => !!params && !!ram && fit(params / 4, ram).level === "big";
+
+/** The engine knows the type name, but this file has a part that is newer. */
+export const newerForm = (arch?: string | null) => `This file is a newer form of the model type "${arch}". This engine may not load it.`;
+
+/** The engine cannot load this type of model. */
+export const unknownType = (arch?: string | null) => `This engine does not know the model type "${arch}", so the model will not load. A newer engine may know it: Settings > Engine.`;
+
+/** "2026-04" or "2026-04-01T…" -> "Apr 2026" */
+export const month = (d: string) => new Date(`${d.slice(0, 7)}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
 
 /** 30532122624 -> "30.5B" */
 export const count = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : `${Math.round(n / 1e6)}M`);
@@ -103,7 +116,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
   const [toCancel, setToCancel] = useState<Download | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
   const [q, setQ] = useState("");
-  const [found, setFound] = useState<{ id: string; downloads: number }[] | null>(null);
+  const [found, setFound] = useState<{ id: string; downloads: number; known?: boolean | null; params?: number | null; created?: string | null }[] | null>(null);
   const [searching, setSearching] = useState(false);
   /** The found model whose details are open. */
   const [details, setDetails] = useState<string | null>(null);
@@ -205,7 +218,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
 
   const bytesOf = (c: CatalogEntry) => { const s = sizes[c.name]; return typeof s === "object" ? s.total : 0; };
   // Sorted once, when all sizes are there, so the cards do not jump again and again.
-  const suggested = CATALOG.every((c) => sizes[c.name]) ? byFit(CATALOG, bytesOf, ram) : CATALOG;
+  const suggested = SUGGESTED.every((c) => sizes[c.name]) ? byFit(SUGGESTED, bytesOf, ram) : SUGGESTED;
 
   const installed = (path: string) => models.some((m) => m.file === path);
   // Same path, or a renamed copy with the exact same byte size.
@@ -259,7 +272,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                     </div>
                     {d.notice && <p className="mt-2 text-xs text-muted">{d.notice}</p>}
                     {d.error && <p className="mt-2 text-xs text-danger">{d.error}</p>}
-                    {d.state === "done" && d.moe === false && <p className="mt-2 text-xs text-warn">This file is not MoE. It will be slow on this PC.</p>}
+                    {d.state === "done" && slowDense(d) && <p className="mt-2 text-xs text-warn">This file is not MoE. It will be slow on this PC.</p>}
                   </li>
                 );
               })}
@@ -302,7 +315,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                   {m.status === "loading" && <Chip>Loading…</Chip>}
                 </div>
                 <div className="mt-2 flex flex-wrap gap-1">
-                  {!m.moe && <Chip warn>Not MoE: slow</Chip>}
+                  {!m.error && <MoeTag moe={m.moe} size={m.size_bytes} tps={m.median_tps} />}
                   {isUncensored(m) && <Tag name="Uncensored" />}
                   {(entryFor(m)?.tags ?? guessTags(m)).filter((t) => t !== "Thinking" && t !== "Vision" && t !== "Small uploader").map((t) => <Tag key={t} name={t} />)}
                   {m.capabilities.thinking !== "none" && <Tag name="Thinking">Thinking{m.capabilities.thinking === "effort" ? " (effort levels)" : m.capabilities.thinking === "always" ? " (always on)" : ""}</Tag>}
@@ -320,6 +333,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                   <Fact k="Parameters" v={m.params.total ? `${count(m.params.total)} total${m.moe && m.params.active ? `, about ${count(m.params.active)} active` : ""}` : "unknown"} />
                   <Fact k="Architecture" v={m.arch ?? "unknown"} />
                   <Fact k="Quant" v={m.quant ?? "unknown"} />
+                  {entryFor(m) && <Fact k="Released" v={month(entryFor(m)!.date)} />}
                   <Fact k="Max context" v={m.max_context ? ctxText(m.max_context) : "unknown"} />
                   <Fact k="Speed" v={m.median_tps ? `${m.median_tps.toFixed(1)} tok/s (median)` : "not measured yet"} />
                   <Fact k="Last used" v={m.last_used ? ago(m.last_used) : "never"} />
@@ -383,7 +397,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
 
         <section aria-label="Suggested models">
           <h2 className="text-base font-semibold">Suggested models</h2>
-          <p className="mb-3 text-sm text-muted">All are MoE models, so they are fast without a graphics card. Models that fit this PC come first, then small to big.</p>
+          <p className="mb-3 text-sm text-muted">MoE models are fast without a graphics card. Models that fit this PC come first, then small to big.</p>
           <ul className="grid gap-3 sm:grid-cols-2">
             {suggested.map((c) => {
               const size = sizes[c.name];
@@ -392,8 +406,9 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
               return (
                 <li key={c.name} className="flex flex-col rounded-xl border border-line p-4">
                   <p className="font-semibold">{c.name}</p>
-                  <p className="truncate text-xs text-muted">{c.official}</p>
+                  <p className="truncate text-xs text-muted">{month(c.date)} · {c.official}</p>
                   <div className="mt-1 flex flex-wrap gap-1">
+                    <MoeTag moe={!c.dense} size={typeof size === "object" ? size.total : 0} />
                     {c.uncensored && <Tag name="Uncensored" />}
                     {c.tags.map((t) => <Tag key={t} name={t} />)}
                     <Chip>{size === undefined ? "size…" : size === "error" ? "size unknown" : gb(size.total)}</Chip>
@@ -438,7 +453,8 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                 <li key={r.id}>
                   <button className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-panel" aria-haspopup="dialog" onClick={() => setDetails(r.id)}>
                     <span className="truncate font-medium">{r.id}</span>
-                    <span className="ml-auto shrink-0 text-xs text-muted">{r.downloads.toLocaleString()} downloads</span>
+                    <span className="flex shrink-0"><WorksTag known={r.known} tooBig={tooBig(r.params, ram)} /></span>
+                    <span className="ml-auto shrink-0 text-xs text-muted">{r.created && `${month(r.created)} · `}{r.downloads.toLocaleString()} downloads</span>
                   </button>
                 </li>
               ))}
@@ -481,8 +497,11 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
             <p className="mt-1 text-muted">Size: {p.size ? gb(p.size) : "unknown"}</p>
             <p className="text-muted break-all">From: {p.url}</p>
             {p.installed && <p className="mt-1 text-warn">This file is already in the models folder.</p>}
+            {p.known === false && <p className="mt-1 flex items-start gap-1.5 text-warn"><TriangleAlert size={14} className="mt-0.5 shrink-0" /> {unknownType(p.arch)}</p>}
+            {p.unsure && <p className="mt-1 flex items-start gap-1.5 text-warn"><TriangleAlert size={14} className="mt-0.5 shrink-0" /> {newerForm(p.arch)}</p>}
             {p.moe === true && <p className="mt-1 text-muted">Type: MoE, so it runs fast on this PC.</p>}
-            {p.moe === false && <p className="mt-1 flex items-start gap-1.5 text-warn"><TriangleAlert size={14} className="mt-0.5 shrink-0" /> This model is not MoE. Expect about 1 tok/s for a 30B model.</p>}
+            {p.moe === false && !slowDense(p) && <p className="mt-1 text-muted">Type: not MoE, but small enough to run fast.</p>}
+            {slowDense(p) && <p className="mt-1 flex items-start gap-1.5 text-warn"><TriangleAlert size={14} className="mt-0.5 shrink-0" /> This model is not MoE. Expect about 1 tok/s for a 30B model.</p>}
             {p.moe === null && !p.id.toLowerCase().startsWith("mmproj") && !p.id.toLowerCase().includes("/mmproj") && <p className="mt-1 text-muted">Hey could not read the model type before the download. It checks again after.</p>}
           </div>
         ))}
@@ -670,7 +689,3 @@ function ImageModels({ downloads, onDownload }: { downloads: Download[]; onDownl
   );
 }
 
-const sources = (c: CatalogEntry): DownloadSource[] => [
-  { repo: c.repo, file: c.file, folder: c.folder },
-  ...(c.mmproj ? [{ repo: c.repo, file: c.mmproj, folder: c.folder }] : []),
-];

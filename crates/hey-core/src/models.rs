@@ -48,6 +48,11 @@ const NAMES: &[(&str, &str)] = &[
     // The bigger file that was suggested before.
     ("LFM2.5-8B-A1B-Q4_K_M", "Liquid 8B"),
     ("Ling-3.0-tiny-IQ4_XS", "Ling Tiny 8B"),
+    ("LFM3-VL-2B", "Liquid Vision 2B"),
+    ("gpt-oss-20b-Q4_K_M", "GPT-OSS 20B"),
+    ("gemma-4-26B-A4B-it-qat", "Gemma 4 26B"),
+    ("GLM-4.7-Flash-Q3_K_M", "GLM 4.7 Flash"),
+    ("DeepSeek-V2-Lite-Chat.Q4_K_M", "DeepSeek Lite 16B"),
     (
         "Ling-3.0-tiny-Uncensored.i1-IQ4_XS",
         "Ling Tiny 8B Uncensored",

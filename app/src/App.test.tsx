@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies" | "offers", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -61,6 +61,12 @@ vi.mock("./lib/api", async () => {
     if (store.mode === "denies" && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
       for (const t of ["I don't have a web ", "search tool available, but I can share what I know. ", "He is a politician."]) yield { type: "content" as const, text: t };
       store.calls.push("denial written to the end");
+      yield { type: "finish" as const, reason: "stop" };
+      return;
+    }
+    if (store.mode === "offers" && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
+      yield { type: "warning" as const, text: "Model 'moe' is not a MoE model. It can be slow on this CPU." };
+      yield { type: "content" as const, text: "He is a well-known politician. Would you like me to search for recent news about him?" };
       yield { type: "finish" as const, reason: "stop" };
       return;
     }
@@ -129,7 +135,7 @@ vi.mock("./lib/api", async () => {
   const dense: ModelInfo = { ...other, id: "dense", display_name: "Dense 30B", moe: false, file: "dense.gguf" };
   const granite: ModelInfo = { ...other, id: "granite-4.0-h-tiny-Q4_K_M", display_name: "granite-4.0-h-tiny-Q4_K_M", file: "granite-4.0-h-tiny-Q4_K_M.gguf" };
   const qwen: ModelInfo = { ...other, id: "Qwen3-30B-A3B-Q4_K_M", display_name: "Qwen3 30B", file: "Qwen3-30B-A3B-Q4_K_M.gguf", size_bytes: 18e9, max_context: 40960, context_length: 8192, kv_bytes_per_token: 98304, status: "loaded" };
-  const listModels = async () => [model, other, ...(store.dense ? [dense] : []), ...(store.granite ? [granite] : []), ...(store.qwen ? [qwen] : [])].map((m) => ({ ...m, display_name: store.names[m.id] ?? m.display_name, capabilities: { ...m.capabilities, tools: store.toolModel, vision: store.visionModel } }));
+  const listModels = async () => [model, other, ...(store.dense ? [{ ...dense, size_bytes: store.denseSize }] : []), ...(store.granite ? [granite] : []), ...(store.qwen ? [qwen] : [])].map((m) => ({ ...m, display_name: store.names[m.id] ?? m.display_name, capabilities: { ...m.capabilities, tools: store.toolModel, vision: store.visionModel } }));
   const models = {
     load: async (id: string) => { store.calls.push(`load ${id}`); },
     readAhead: async (b: Record<string, unknown>) => { store.ahead.push(b); },
@@ -148,13 +154,13 @@ vi.mock("./lib/api", async () => {
     downloads: async () => [],
     peek: async (src: { file?: string; url?: string; folder?: string }) => {
       const file = src.file ?? src.url!.split("/").pop()!;
-      return { id: `${src.folder ? src.folder + "/" : ""}${file}`, url: src.url ?? `https://huggingface.co/x/${file}`, size: 5e9, moe: !file.includes("dense"), installed: false };
+      return { id: `${src.folder ? src.folder + "/" : ""}${file}`, url: src.url ?? `https://huggingface.co/x/${file}`, size: 5e9, moe: !file.includes("dense"), installed: false, arch: "dory2", known: store.unsure ? null : store.known, unsure: store.unsure };
     },
     download: async (src: { repo?: string; file?: string; folder?: string; kind?: string }) => { store.calls.push(`download ${src.repo} ${src.file} ${src.folder ?? "-"}${src.kind ? ` ${src.kind}` : ""}`); return {}; },
     control: async () => ({}),
     hfFiles: async (repo: string) => CATALOG.filter((c) => c.repo === repo).flatMap((c) => [c.file, c.mmproj ?? ""]).filter(Boolean).map((file) => ({ file, size: 5e9, sha256: null })),
-    hfRepo: async () => ({ files: [{ file: "x/dense-Q4-00001-of-00002.gguf", size: 9e9, sha256: null }, { file: "x/dense-Q4-00002-of-00002.gguf", size: 9e9, sha256: null }], info: { params: 30e9, arch: "qwen3moe", context: 40960, moe: true, thinking: true, tools: true, license: "mit", base_model: null, updated: "2026-01-02T00:00:00Z", gated: false, downloads: 5, likes: 1 } }),
-    hfSearch: async () => [{ id: "org/dense-GGUF", downloads: 5, likes: 1 }],
+    hfRepo: async () => ({ files: [{ file: "x/dense-Q4-00001-of-00002.gguf", size: 9e9, sha256: null }, { file: "x/dense-Q4-00002-of-00002.gguf", size: 9e9, sha256: null }], info: { params: 30e9, arch: "qwen3moe", context: 40960, moe: store.hfMoe, thinking: true, tools: true, license: "mit", base_model: null, updated: "2026-01-02T00:00:00Z", gated: false, downloads: 5, likes: 1 } }),
+    hfSearch: async () => [{ id: "org/dense-GGUF", downloads: 5, likes: 1, known: store.known, params: store.params, created: "2026-04-01T10:00:00.000Z" }],
   };
   const basePrefs = () => ({ onboarded: true, voice: true, voice_max_secs: 120, api_port: 4747, idle_unload_minutes: 5, close_to_tray: true, start_in_tray: false, update_check: true, confirm_delete: true, read_ahead: false, models_max: 1, threads: 0, params: {}, allowed_origins: [], tool_trust: {}, api_key: null,
     system: { path: false, cli_dir: "C:\\Hey\\cli", login: "off", background: "off", stale: [] as string[] }, hf_token: false, paths: { data: "C:\\d", logs: "C:\\l", app: "C:\\Hey", images: "C:\\pics", taesd: null }, version: "0.1.0" });
@@ -222,11 +228,11 @@ import App from "./App";
 import { dropDraft } from "./components/Composer";
 import { byFit, fit, guessTags } from "./components/ModelsPage";
 import { pickOffers } from "./components/Onboarding";
-import { CATALOG } from "./lib/catalog";
+import { SUGGESTED } from "./lib/catalog";
 
 beforeEach(() => {
   for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
-  Object.assign(store, { portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -683,6 +689,16 @@ describe("desktop tools", () => {
     expect(store.calls.filter((c) => c.startsWith("tool "))).toEqual([]);
   });
 
+  it("a short answer that asks to search leads to the search at once, without a slow warning below it", async () => {
+    Object.assign(store, { toolModel: true, mode: "offers" });
+    render(<App />);
+    await sendText("tell me about imran khan");
+    expect(await screen.findByText("Answer number 3")).toBeTruthy();
+    expect(store.calls).toContain('tool web_search {"query":"tell me about imran khan"} web-only');
+    expect(store.msgs.at(-1)!.content).toBe("Answer number 3");
+    expect(screen.queryByText(/not a MoE/)).toBeNull();
+  });
+
   it("a shell command shows a Run card; Run runs it, Stop answers no", async () => {
     Object.assign(store, { toolModel: true, toolsOn: true, toolPlan: ["run_shell"] });
     render(<App />);
@@ -1044,7 +1060,12 @@ describe("first-run setup (PLAN 8.5)", () => {
     const all = Object.entries({ granite: 4.23e9, qwen: 18.56e9, nemotron: 17.97e9, "Ling Tiny 8B": 4.39e9 }).map(([name, size]) => ({ name, repo: "r", file: name, size }));
     const offers = (gib: number, disk: number | null = null) => pickOffers(all, gib * 2 ** 30, disk);
     const names = (gib: number, disk: number | null = null) => offers(gib, disk).map((o) => o.name);
-    expect(CATALOG.filter((c) => c.tags.includes("Tested")).map((c) => c.name)).toEqual(["Granite Tiny 7B", "Qwen3 30B", "Nemotron 30B", "Ling Tiny 8B"]);
+    expect(SUGGESTED.filter((c) => c.tags.includes("Tested")).map((c) => c.name)).toEqual(["Granite Tiny 7B", "Nemotron 30B", "Ling Tiny 8B", "Liquid Vision 2B"]);
+    const eyes = [...all, { name: "Liquid Vision 2B", repo: "r", file: "lv", size: 1.3e9 }];
+    const withEyes = (gib: number) => pickOffers(eyes, gib * 2 ** 30, null).map((o) => o.name);
+    expect(withEyes(32)).toEqual(["qwen", "Ling Tiny 8B", "Liquid Vision 2B"]);
+    expect(withEyes(8)).toEqual(["Ling Tiny 8B", "Liquid Vision 2B"]);
+    expect(withEyes(4)).toEqual(["Liquid Vision 2B"]); // before: nothing
     expect(names(32)).toEqual(["qwen", "Ling Tiny 8B"]);
     expect(names(16)).toEqual(["Ling Tiny 8B"]);
     expect(names(8)).toEqual(["Ling Tiny 8B"]);
@@ -1383,6 +1404,51 @@ describe("UI points of 2026-12-25", () => {
     await waitFor(() => expect(JSON.stringify(store.bodies.at(-1))).toContain("The user is in Karachi, Pakistan."));
   });
 
+  it("details of a found model: Hey reads the type from a file when the repo does not say it", async () => {
+    store.hfMoe = false;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    fireEvent.change(await screen.findByPlaceholderText(/For example: qwen3/), { target: { value: "dense" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    fireEvent.click(await screen.findByRole("button", { name: /org\/dense-GGUF/ }));
+    const d = await screen.findByRole("dialog", { name: "org/dense-GGUF" });
+    expect(await within(d).findByText(/^Not MoE: files over 3 GB are slow/)).toBeTruthy();
+    expect(within(d).queryByText("MoE")).toBeNull();
+    expect(within(d).getByText("Yes, the engine can load this type")).toBeTruthy();
+    expect(within(d).getByText("Works with Hey", { selector: "span" })).toBeTruthy();
+  });
+
+  it("Ling 3.3: no green tag in the list or the details, although the type name is known", async () => {
+    Object.assign(store, { unsure: true, params: 564e9 });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    fireEvent.change(await screen.findByPlaceholderText(/For example: qwen3/), { target: { value: "dense" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText("Too big for this PC")).toBeTruthy();
+    expect(screen.getByText("Apr 2026 · 5 downloads")).toBeTruthy();
+    expect(screen.getByText("Aug 2025 · OpenAI gpt-oss-20b")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: /org\/dense-GGUF/ }));
+    const d = await screen.findByRole("dialog", { name: "org/dense-GGUF" });
+    expect(await within(d).findByText("May not load")).toBeTruthy();
+    expect(within(d).getByText(/newer form of the model type "dory2"/)).toBeTruthy();
+    expect(screen.queryByText("Works with Hey")).toBeNull();
+  });
+
+  it("says before the download that the engine cannot load the model type", async () => {
+    store.known = false;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    fireEvent.change(await screen.findByPlaceholderText(/For example: qwen3/), { target: { value: "dense" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText("Will not load")).toBeTruthy(); // in the list, before a click
+    fireEvent.click(await screen.findByRole("button", { name: /org\/dense-GGUF/ }));
+    const d = await screen.findByRole("dialog", { name: "org/dense-GGUF" });
+    expect(await within(d).findByText(/does not know the model type "dory2"/)).toBeTruthy();
+    fireEvent.click(within(d).getByRole("button", { name: "Download dense-Q4" }));
+    const ask = await screen.findByRole("dialog", { name: /Download dense-Q4/ });
+    expect((await within(ask).findAllByText(/does not know the model type/)).length).toBeGreaterThan(0);
+  });
+
   it("a found model opens a window with facts and one row for a split file; an empty field clears the list", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Models" }));
@@ -1522,6 +1588,11 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     const other = within(list).getByText("Other MoE").closest("li")!;
     expect(within(other).getByText("not measured yet")).toBeTruthy();
     expect(within(other).getByText("never")).toBeTruthy();
+    expect(within(other).getByText("MoE")).toBeTruthy();
+    const sugg = within(screen.getByRole("region", { name: "Suggested models" }));
+    expect(sugg.getAllByText("MoE")).toHaveLength(SUGGESTED.length - 1);
+    expect(sugg.queryByText("Qwen3 30B")).toBeNull(); // not suggested any more
+    expect(within(sugg.getByText("Liquid Vision 2B").closest("li")!).queryByText("MoE")).toBeNull();
   });
 
   it("tests a model: progress, Stop, results per step, and the result stays on the card", async () => {
@@ -1593,16 +1664,16 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     await openModels();
     const sugg = screen.getByRole("region", { name: "Suggested models" });
     await waitFor(() => expect(within(sugg).getAllByText("5.0 GB").length).toBeGreaterThan(3));
-    expect(within(sugg).getAllByText("10.0 GB")).toHaveLength(2); // Qwen3-VL and Kimi-VL: model + mmproj
+    expect(within(sugg).getAllByText("10.0 GB")).toHaveLength(3); // Kimi-VL, LFM3-VL and Gemma 4: model + mmproj
     expect(within(sugg).getAllByText("This model does not refuse harmful requests. You are responsible for its use.").length).toBe(9);
-    const vl = within(sugg).getByText("Qwen3 Vision 30B").closest("li")!;
+    const vl = within(sugg).getByText("Kimi Vision 16B").closest("li")!;
     fireEvent.click(within(vl).getByRole("button", { name: "Download" }));
     const dialog = await screen.findByRole("dialog");
-    await within(dialog).findByText("Qwen3-VL-30B-A3B-Instruct/mmproj-Qwen3VL-30B-A3B-Instruct-Q8_0.gguf");
+    await within(dialog).findByText("Kimi-VL-A3B-Thinking-2506/mmproj-Kimi-VL-A3B-Thinking-2506-Q8_0.gguf");
     expect(store.calls.filter((c) => c.startsWith("download"))).toEqual([]);
     fireEvent.click(within(dialog).getByRole("button", { name: "Download" }));
     await waitFor(() => expect(store.calls.filter((c) => c.startsWith("download")).length).toBe(2));
-    expect(store.calls).toContain("download Qwen/Qwen3-VL-30B-A3B-Instruct-GGUF Qwen3VL-30B-A3B-Instruct-Q4_K_M.gguf Qwen3-VL-30B-A3B-Instruct");
+    expect(store.calls).toContain("download ggml-org/Kimi-VL-A3B-Thinking-2506-GGUF Kimi-VL-A3B-Thinking-2506-Q4_K_M.gguf Kimi-VL-A3B-Thinking-2506");
   });
 
   it("image models have their own section; SD-Turbo downloads with its TAESD helper into the image models folder", async () => {
@@ -1632,10 +1703,10 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     await openModels();
     const sugg = screen.getByRole("region", { name: "Suggested models" });
     // 16 GB RAM: 5 GB file -> 6.5 GB need (38%), the 10 GB vision pair -> 11.5 GB (67%).
-    await waitFor(() => expect(within(sugg).getAllByText("Runs well on this PC. Needs about 6 GB of your 16 GB RAM.").length).toBe(CATALOG.filter((c) => !c.mmproj).length));
-    expect(within(sugg).getAllByText("Runs, but close other apps first. Needs about 11 GB of your 16 GB RAM.")).toHaveLength(2);
-    // The two that need more RAM are last.
-    expect(within(sugg).getAllByRole("listitem").slice(-2).every((li) => /close other apps/.test(li.textContent!))).toBe(true);
+    await waitFor(() => expect(within(sugg).getAllByText("Runs well on this PC. Needs about 6 GB of your 16 GB RAM.").length).toBe(SUGGESTED.filter((c) => !c.mmproj).length));
+    expect(within(sugg).getAllByText("Runs, but close other apps first. Needs about 11 GB of your 16 GB RAM.")).toHaveLength(3);
+    // The ones that need more RAM are last.
+    expect(within(sugg).getAllByRole("listitem").slice(-3).every((li) => /close other apps/.test(li.textContent!))).toBe(true);
     const installed = screen.getByRole("region", { name: "Installed models" });
     expect(within(installed).getAllByText(/^Runs well on this PC/).length).toBeGreaterThan(0);
     const coding = within(sugg).getAllByText("Coding")[0];
@@ -1649,7 +1720,7 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     await waitFor(() => expect(store.calls).toContain("rename granite-4.0-h-tiny-Q4_K_M Granite Tiny 7B"));
     expect(await within(list).findByText("Granite Tiny 7B")).toBeTruthy();
     expect(store.calls.filter((c) => c.startsWith("rename")).length).toBe(1); // models with own names are left alone
-    expect(within(screen.getByRole("region", { name: "Suggested models" })).getByText("Granite 4.0 H-Tiny")).toBeTruthy(); // official name, small
+    expect(within(screen.getByRole("region", { name: "Suggested models" })).getByText(/Granite 4.0 H-Tiny$/)).toBeTruthy(); // official name, small
   });
 
   it("guesses tags for models that are not in the catalog", () => {
@@ -1702,14 +1773,24 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     expect(store.calls).not.toContain("load moe");
   });
 
-  it("a non-MoE model asks once before the first use", async () => {
+  it("a small non-MoE model is not called slow and does not ask", async () => {
+    Object.assign(store, { dense: true, denseSize: 1.3e9 });
+    const list = await openModels();
+    const card = within(list).getByText("Dense 30B").closest("li")!;
+    expect(within(card).getByText("Not MoE")).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Load" }));
+    await waitFor(() => expect(store.calls).toContain("load dense"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a big non-MoE model asks once before the first use", async () => {
     store.dense = true;
     const list = await openModels();
     const card = within(list).getByText("Dense 30B").closest("li")!;
     expect(within(card).getByText("Not MoE: slow")).toBeTruthy();
     fireEvent.click(within(card).getByRole("button", { name: "Load" }));
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/about 1 tok\/s/)).toBeTruthy();
+    expect(within(dialog).getByText(/can be slow without a graphics card/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "Use it anyway" }));
     await waitFor(() => expect(store.calls).toContain("load dense"));
     fireEvent.click(within(card).getByRole("button", { name: "Load" }));

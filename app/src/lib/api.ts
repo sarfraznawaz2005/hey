@@ -248,7 +248,7 @@ export const models = {
   control: (id: string, action: "pause" | "resume" | "cancel", keep_part = false) => post<Download>("/hey/downloads/action", { id, action, keep_part }),
   hfFiles: async (repo: string) => (await get<{ files: HfFile[] }>(`/hey/hf/files?repo=${encodeURIComponent(repo)}`)).files,
   hfRepo: (repo: string) => get<{ files: HfFile[]; info: HfInfo }>(`/hey/hf/files?repo=${encodeURIComponent(repo)}`),
-  hfSearch: async (q: string) => (await get<{ repos: { id: string; downloads: number; likes: number }[] }>(`/hey/hf/search?q=${encodeURIComponent(q)}`)).repos,
+  hfSearch: async (q: string) => (await get<{ repos: { id: string; downloads: number; likes: number; known?: boolean | null; params?: number | null; created?: string | null }[] }>(`/hey/hf/search?q=${encodeURIComponent(q)}`)).repos,
 };
 
 /** Engine builds (PLAN 9): "llama" writes answers, "sd" draws pictures. */

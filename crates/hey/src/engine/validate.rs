@@ -161,14 +161,23 @@ pub fn check(
         }
         warnings.push(format!("{msg} Thinking was ignored."));
     }
-    if !model.moe() {
-        warnings.push(format!(
-            "Model '{}' is not a MoE model. It can be slow on this CPU.",
-            model.id
-        ));
-    }
     Ok(warnings)
 }
+
+/// The warning for a slow model that is not MoE. `tps` = its measured speed on this PC, which counts more than a guess
+/// from the size (a graphics card makes big ones fast). 10 tokens per second is good (user rule).
+pub fn slow_note(model: &Model, tps: Option<f64>) -> Option<String> {
+    let slow = !model.moe() && model.size_bytes > SLOW_DENSE && tps.is_none_or(|t| t < 10.0);
+    slow.then(|| {
+        format!(
+            "Model '{}' is not a MoE model. It can be slow on this CPU.",
+            model.id
+        )
+    })
+}
+
+/// A model that is not MoE reads its whole file for each word. Up to this size it is still fast (the window: `slowDense`).
+pub const SLOW_DENSE: u64 = 3_000_000_000;
 
 fn wants_thinking(body: &Value) -> bool {
     body.pointer("/chat_template_kwargs/enable_thinking") == Some(&Value::Bool(true))
@@ -575,8 +584,15 @@ mod tests {
 
     #[test]
     fn non_moe_warns() {
-        let w = check(&json!({"messages":[]}), &model(0, "", false), false, true).unwrap();
-        assert!(w[0].contains("not a MoE"));
+        let mut m = model(0, "", false);
+        m.size_bytes = SLOW_DENSE + 1;
+        assert!(slow_note(&m, None).unwrap().contains("not a MoE"));
+        assert!(slow_note(&m, Some(9.9)).is_some());
+        assert!(slow_note(&m, Some(10.0)).is_none()); // measured: fast on this PC
+        // Small: fast enough without MoE.
+        m.size_bytes = SLOW_DENSE;
+        assert!(slow_note(&m, None).is_none());
+        assert!(slow_note(&m, Some(1.8)).is_none()); // one slow answer right after the load
     }
 
     #[test]

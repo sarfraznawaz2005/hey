@@ -97,9 +97,9 @@ export type Download = {
 
 /** A download request: a Hugging Face repo + file, or a URL. */
 export type DownloadSource = { repo?: string; url?: string; file?: string; folder?: string; kind?: "image" | "voice" | "formula" | "search" };
-export type Peek = { id: string; url: string; size: number | null; moe: boolean | null; installed: boolean };
+export type Peek = { id: string; url: string; size: number | null; moe: boolean | null; installed: boolean; arch?: string | null; /** Can the chosen engine load this type? null = Hey cannot say. */ known?: boolean | null; /** A newer form of a type that the engine knows. */ unsure?: boolean };
 /** Facts about a Hugging Face repo. null = not given. */
-export type HfInfo = { params: number | null; arch: string | null; context: number | null; moe: boolean; thinking: boolean; tools: boolean; license: string | null; base_model: string | null; updated: string | null; gated: boolean; downloads: number; likes: number };
+export type HfInfo = { params: number | null; arch: string | null; context: number | null; moe: boolean; thinking: boolean; tools: boolean; license: string | null; base_model: string | null; updated: string | null; created?: string | null; gated: boolean; downloads: number; likes: number };
 export type HfFile = { file: string; size: number; sha256: string | null };
 
 export type ChatPatch = Partial<Pick<Chat, "title" | "model" | "system_prompt" | "params" | "thinking" | "pinned">>;

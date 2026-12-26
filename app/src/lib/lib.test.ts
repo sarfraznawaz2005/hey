@@ -1,10 +1,10 @@
-import { callMessage, netQuery, shortSteps, webDenied } from "./tools";
+import { callMessage, netQuery, offersSearch, shortSteps, webDenied } from "./tools";
 import { describe, expect, it } from "vitest";
 import { SseParser } from "./sse";
 import { STEPS, counted, verdict } from "./modeltest";
 import { checkParam, paramFields } from "./params";
 import { buildBody, dayGroup, slowRead, splitAttachments, timeLeft, statsFrom, statsLine, titleFrom } from "./chat";
-import { groupFiles, saneTotal } from "./hf";
+import { groupFiles, saneTotal, slowDense } from "./hf";
 
 describe("safety net for 'I cannot search'", () => {
   it("sees it in many words, and leaves normal answers alone", () => {
@@ -59,6 +59,19 @@ describe("safety net for 'I cannot search'", () => {
   it("searches for the typed words, with the question before a short follow-up", () => {
     expect(netQuery("", " tell me about\n imran khan ")).toBe("tell me about imran khan");
     expect(netQuery("tell me about imran khan", "and his wife?")).toBe("tell me about imran khan and his wife?");
+    expect(netQuery("who are you, what can you do", "tell me about imran khan in detail")).toBe("tell me about imran khan in detail"); // short, but a new topic
+    for (const said of [
+      "I don't have detailed personal information on individuals like Imran Khan. However, he is a prominent political figure.\n\nWould you like me to search for recent news or updates about him?",
+      "I am not sure. Shall I look it up online?",
+      "I know little about it. If you\u2019d like, I can search the web for it.",
+    ]) expect(offersSearch(said), said).toBe(true);
+    for (const fine of [
+      "Hi! Would you like me to search for something?",
+      "Do you want me to search your files for it?",
+      "I can look up recent events and new versions. Is there something you'd like to know?",
+      "Would you like me to explain it in more detail?",
+      `${"A full answer. ".repeat(40)} Would you like me to search for more?`,
+    ]) expect(offersSearch(fine), fine).toBe(false);
     expect(netQuery("x".repeat(170), "and now?")).toBe("and now?");
     expect(netQuery("who is elon musk?", "tell me about the history of the city of lahore")).toBe("tell me about the history of the city of lahore");
     expect(netQuery("a", "")).toBe("");
@@ -334,4 +347,13 @@ describe("read aloud", () => {
     expect(pickVoice([v("net", "en-US", false, true), v("de", "de-DE", true), v("en", "en-GB", true)], "en-US")?.name).toBe("en");
     expect(pickVoice([v("net", "en-US", false, true)], "en-US")).toBeUndefined();
   });
+});
+
+it("slow = not MoE, over 3 GB, and not measured at 10 tokens per second or more", () => {
+  const big = { moe: false, size: 8e9 };
+  expect(slowDense(big)).toBe(true);
+  expect(slowDense({ ...big, tps: 9.9 })).toBe(true);
+  expect(slowDense({ ...big, tps: 10 })).toBe(false);
+  expect(slowDense({ moe: false, size: 1.3e9, tps: 1.8 })).toBe(false); // one slow answer right after the load
+  expect(slowDense({ moe: true, size: 20e9, tps: 2 })).toBe(false);
 });

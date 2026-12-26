@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import { Download as DownloadIcon, ExternalLink, Loader2, TriangleAlert } from "lucide-react";
 import { models as api, win } from "../lib/api";
 import { groupFiles, saneTotal } from "../lib/hf";
-import type { DownloadSource, HfFile, HfInfo } from "../lib/types";
-import { count, fit } from "./ModelsPage";
-import { Button, gb, Modal, Tag } from "./ui";
+import type { DownloadSource, HfFile, HfInfo, Peek } from "../lib/types";
+import { count, fit, newerForm, tooBig, unknownType } from "./ModelsPage";
+import { Button, gb, Modal, Tag, WorksTag } from "./ui";
 
 /** What Hugging Face knows about a found model, and its files. Only facts that are there show; all of it is plain text. */
 export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string; ram: number | null; onClose: () => void; onDownload: (title: string, sources: DownloadSource[]) => void }) {
@@ -16,6 +16,19 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
     return () => { live = false; };
   }, [repo]);
   const i = got?.info;
+  // MoE or not, and if the engine knows the type: the start of a model file tells it (2 MB, nothing is saved).
+  // The middle one by size: the smallest and the biggest are sometimes helper files (draft model, imatrix, n-gram table).
+  const [head, setHead] = useState<Pick<Peek, "moe" | "known" | "arch" | "unsure"> | null>(null);
+  const moe = got?.info.moe || head?.moe;
+  useEffect(() => {
+    if (!got) return;
+    const own = groupFiles(got.files).filter((g) => !g.reader);
+    const first = own[own.length >> 1]?.files[0];
+    if (!first) return setHead({ moe: null });
+    let live = true;
+    api.peek({ repo, file: first }).then((p) => live && setHead(p), () => live && setHead({ moe: null }));
+    return () => { live = false; };
+  }, [got, repo]);
   const groups = groupFiles(got?.files ?? []);
   const total = saneTotal(i?.params ?? null, groups);
   const sizes = groups.filter((g) => !g.reader).map((g) => g.size); // small to big, a split model counts all its parts
@@ -24,15 +37,18 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
     ["Based on", i.base_model],
     ["Parameters", total ? count(total) : null],
     ["Download size", !sizes.length ? null : sizes.length === 1 ? gb(sizes[0]) : `${gb(sizes[0])} to ${gb(sizes.at(-1)!)}. You choose one of ${sizes.length} below.`],
-    ["Type", i.moe ? "MoE: fast without a graphics card" : "Not known yet. Hey checks it before the download."],
+    ["Type", moe === undefined ? "Checking…" : moe ? "MoE: fast without a graphics card" : moe === false ? "Not MoE: files over 3 GB are slow without a graphics card" : "Not known. Hey checks it after the download."],
     ["Architecture", i.arch],
+    ["Works with Hey", !head ? "Checking…" : head.known ? "Yes, the engine can load this type" : head.known === false || head.unsure ? null : "Not known. Hey checks it after the download."],
     ["Longest context", i.context ? `${i.context.toLocaleString("en-US")} tokens` : null],
     ["License", i.license],
+    ["Published", i.created?.slice(0, 10)],
     ["Last change", i.updated?.slice(0, 10)],
     ["Downloads", i.downloads.toLocaleString("en-US")],
     ["Likes", i.likes.toLocaleString("en-US")],
   ] : [];
   const tags = i ? [
+    moe && "MoE",
     i.thinking && "Thinking", i.tools && "Tools", groups.some((g) => g.reader) && "Vision",
     /abliterated|uncensored/i.test(repo) && "Uncensored", /(^|[^a-z])(code|coder|coding)([^a-z]|$)/i.test(repo) && "Coding",
   ].filter((t) => typeof t === "string") : [];
@@ -42,10 +58,11 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
       {err && <p role="alert" className="text-sm text-danger">{err}</p>}
       {i && (
         <>
-          {tags.length > 0 && <div className="mb-3 flex flex-wrap gap-1">{tags.map((t) => <Tag key={t} name={t} />)}</div>}
+          {(tags.length > 0 || head) && <div className="mb-3 flex flex-wrap gap-1"><WorksTag known={head?.known} unsure={head?.unsure} tooBig={tooBig(total, ram)} />{tags.map((t) => <Tag key={t} name={t} />)}</div>}
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
             {facts.map(([k, v]) => v && <div key={k} className="contents"><dt className="text-muted">{k}</dt><dd className="[overflow-wrap:anywhere]">{v}</dd></div>)}
           </dl>
+          {(head?.known === false || head?.unsure) && <p role="alert" className="mt-3 flex items-start gap-1.5 text-sm text-warn"><TriangleAlert size={14} className="mt-0.5 shrink-0" /> {head.unsure ? newerForm(head.arch) : unknownType(head.arch)}</p>}
           {i.gated && <p className="mt-3 flex items-start gap-1.5 text-xs text-warn"><TriangleAlert size={13} className="mt-0.5 shrink-0" /> You must accept the terms of this model on Hugging Face first, and add your token in Settings &gt; Downloads.</p>}
           <h3 className="mt-4 mb-1 text-sm font-semibold">Files</h3>
           <p className="mb-2 text-xs text-muted">All are the same model. A bigger file gives better answers, but it is slower and needs more RAM. Q4_K_M is a good choice.</p>

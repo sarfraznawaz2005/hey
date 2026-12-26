@@ -3,6 +3,7 @@ import { Dialog, Tooltip } from "radix-ui";
 import { Loader2, X } from "lucide-react";
 import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { cn } from "../lib/cn";
+import { slowDense } from "../lib/hf";
 
 type Variant = "primary" | "outline" | "ghost" | "danger";
 const variants: Record<Variant, string> = {
@@ -128,16 +129,32 @@ export function Chip({ children, warn, accent }: { children: ReactNode; warn?: b
 
 /** Fixed colors, the same on every card, so a user learns them once. Other tags are grey. */
 const TAG_COLORS: Record<string, string> = {
+  MoE: "bg-indigo-100 text-indigo-800",
   Tested: "bg-accent-soft text-accent",
   General: "bg-slate-100 text-slate-700",
   Coding: "bg-sky-100 text-sky-800",
   Vision: "bg-violet-100 text-violet-800",
   Thinking: "bg-teal-100 text-teal-800",
   Fastest: "bg-emerald-100 text-emerald-800",
+  "Works with Hey": "bg-emerald-100 text-emerald-800",
   Tools: "bg-pink-100 text-pink-800",
   Uncensored: "bg-orange-100 text-orange-800",
 };
 
 export function Tag({ name, children }: { name: string; children?: ReactNode }) {
   return <span className={cn("rounded px-1.5 py-0.5 text-[11px] leading-none", TAG_COLORS[name] ?? "bg-panel text-muted")}>{children ?? name}</span>;
+}
+
+/** Can Hey's engine load this type of model? Nothing when Hey cannot say. It says nothing about the answers. */
+export function WorksTag({ known, unsure, tooBig }: { known?: boolean | null; unsure?: boolean; tooBig?: boolean }) {
+  if (unsure) return <Chip warn>May not load</Chip>;
+  if (tooBig && known !== false) return <Chip warn>Too big for this PC</Chip>;
+  if (known) return <Tag name="Works with Hey" />;
+  return known === false ? <Chip warn>Will not load</Chip> : null;
+}
+
+/** "MoE", or what it means when a model is not. */
+export function MoeTag({ moe, size, tps }: { moe: boolean; size: number | null; tps?: number | null }) {
+  if (moe) return <Tag name="MoE" />;
+  return slowDense({ moe, size, tps }) ? <Chip warn>Not MoE: slow</Chip> : <Chip>Not MoE</Chip>;
 }

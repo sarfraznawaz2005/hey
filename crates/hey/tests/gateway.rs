@@ -411,19 +411,14 @@ async fn row_bad_api_key_401() {
 }
 
 #[tokio::test]
-async fn non_moe_model_gets_warning_header() {
+async fn small_non_moe_model_gets_no_warning_header() {
     let h = start(|_| {}).await;
     h.set_loaded("dense");
     let (st, hd, _) = h
         .post("/v1/chat/completions", chat("dense", json!({})))
         .await;
     assert_eq!(st, 200);
-    assert!(
-        hd["x-hey-warning"]
-            .to_str()
-            .unwrap()
-            .contains("not a MoE model")
-    );
+    assert!(hd.get("x-hey-warning").is_none());
 }
 
 #[tokio::test]

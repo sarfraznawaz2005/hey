@@ -331,6 +331,77 @@ pub fn web_denied(text: &str, done: bool) -> Option<bool> {
     (hit || !early).then_some(hit)
 }
 
+const OFFERS: &[&str] = &[
+    "would you like me to",
+    "do you want me to",
+    "want me to",
+    "you'd like me to",
+    "you would like me to",
+    "shall i",
+    "should i",
+    "if you'd like, i can",
+    "if you want, i can",
+    "if you like, i can",
+];
+/// Not an offer for this question: "search for something", "search your files".
+const OFFER_NOT: &[&str] = &[
+    "something",
+    "anything",
+    "your",
+    "file",
+    "files",
+    "folder",
+    "folders",
+    "document",
+    "documents",
+    "computer",
+    "pc",
+    "code",
+];
+/// A short answer that ends with "Would you like me to search?". Web search needs no permission, so Hey does it at once.
+/// A long answer that offers more stays: it has the answer already. Same rule and words as `offersSearch` in tools.ts.
+pub fn offers_search(text: &str) -> bool {
+    let t: Vec<char> = (text.trim().replace('\u{2019}', "'").to_lowercase())
+        .chars()
+        .collect();
+    if t.len() > 600 {
+        return false;
+    }
+    let tail: String = t[t.len().saturating_sub(250)..].iter().collect();
+    OFFERS.iter().any(|cue| {
+        let Some(i) = tail.rfind(cue) else {
+            return false;
+        };
+        let rest = tail[i + cue.len()..].split(['.', '!', '?', '\n']).next();
+        let words: Vec<&str> = (rest.unwrap_or(""))
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .collect();
+        let has = |w: &str| words.contains(&w);
+        let look = has("look") && (has("up") || has("online"));
+        !tail[..i].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && (look
+                || words
+                    .iter()
+                    .any(|w| w.starts_with("search") || w.starts_with("brows")))
+            && !OFFER_NOT.iter().any(|w| has(w))
+    })
+}
+
+/// These words mean the question before this one; so does a question of 1 or 2 words.
+fn follows(typed: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "he", "she", "it", "they", "him", "her", "them", "his", "its", "their", "this", "that",
+        "these", "those", "same", "more", "else",
+    ];
+    let t = typed.to_lowercase();
+    t.split(' ').count() < 3
+        || ["and ", "what about ", "how about "]
+            .iter()
+            .any(|s| t.starts_with(s))
+        || t.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| WORDS.contains(&w))
+}
+
 /// What Hey searches for then: only words the user typed, never the text of a file. `before` = the question before
 /// this one: a short follow-up ("and his wife?") means nothing alone. `None`: no usable words, so no search.
 pub fn net_query(before: &str, typed: &str) -> Option<String> {
@@ -340,7 +411,7 @@ pub fn net_query(before: &str, typed: &str) -> Option<String> {
     if typed.is_empty() || n(&typed) > 300 {
         return None;
     }
-    let both = n(&typed) < 40 && !before.is_empty() && n(&before) <= 160;
+    let both = n(&typed) < 40 && follows(&typed) && !before.is_empty() && n(&before) <= 160;
     let q = if both {
         format!("{before} {typed}")
     } else {
@@ -1890,6 +1961,33 @@ mod tests {
             net_query("tell me about imran khan", "and his wife?"),
             Some("tell me about imran khan and his wife?".into())
         );
+        // Short, but a new topic.
+        assert_eq!(
+            net_query(
+                "who are you, what can you do",
+                "tell me about imran khan in detail"
+            ),
+            Some("tell me about imran khan in detail".into())
+        );
+        for said in [
+            "I don't have detailed personal information on individuals like Imran Khan. However, he is a prominent political figure.\n\nWould you like me to search for recent news or updates about him?",
+            "I am not sure. Shall I look it up online?",
+            "I know little about it. If you\u{2019}d like, I can search the web for it.",
+        ] {
+            assert!(offers_search(said), "{said}");
+        }
+        for fine in [
+            "Hi! Would you like me to search for something?",
+            "Do you want me to search your files for it?",
+            "I can look up recent events and new versions. Is there something you'd like to know?",
+            "Would you like me to explain it in more detail?",
+        ] {
+            assert!(!offers_search(fine), "{fine}");
+        }
+        assert!(!offers_search(&format!(
+            "{} Would you like me to search for more?",
+            "A full answer. ".repeat(40)
+        )));
         let long = "x".repeat(170);
         assert_eq!(net_query(&long, "and now?"), Some("and now?".into()));
         assert_eq!(

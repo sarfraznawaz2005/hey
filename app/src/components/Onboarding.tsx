@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { chatStream, connect, models as modelApi, prefs, voice, type SystemState } from "../lib/api";
 import { VOICE_MODELS, VOICE_REPO } from "../lib/voice";
-import { CATALOG } from "../lib/catalog";
+import { type CatalogEntry, sources, SUGGESTED } from "../lib/catalog";
 import { statsFrom, statsLine } from "../lib/chat";
 import type { ModelInfo } from "../lib/types";
 import { fit } from "./ModelsPage";
@@ -11,21 +11,25 @@ import { Button, fieldCls, gb, Switch } from "./ui";
 type Pc = { cpu: string; threads: number; ram_total: number; ram_free: number; disk_free: number | null; models_dir: string };
 const STEPS = ["Welcome", "Models folder", "A model", "Options", "Test"] as const;
 
-type Offer = { name: string; repo: string; file: string; size: number };
+type Offer = Pick<CatalogEntry, "name" | "repo" | "file" | "mmproj" | "folder"> & { size: number };
 
 const SMALL = "Ling Tiny 8B";
+/** Always offered, last: some people want a model that reads pictures (user choice 2026-12-26). Weaker than Ling Tiny in our test. */
+const EYES = "Liquid Vision 2B";
 
 /** What a new user is offered: the biggest model that runs well here, and Ling Tiny if it can run at all (user choice: 8 of 8 in the
  *  model test, Granite Tiny 7 of 8, for nearly the same RAM).
- *  Smaller models were often wrong in our tests (PLAN 36). */
+ *  Other smaller models were often wrong in our tests (PLAN 36). */
 export function pickOffers(all: Offer[], ram: number, disk: number | null): (Offer & { why: string })[] {
   const can = all.filter((o) => fit(o.size, ram).level !== "big" && (disk === null || o.size < disk));
-  const good = can.filter((o) => fit(o.size, ram).level === "good").sort((a, b) => a.size - b.size);
+  const good = can.filter((o) => o.name !== EYES && fit(o.size, ram).level === "good").sort((a, b) => a.size - b.size);
   const best = good.at(-1);
   const base = can.find((o) => o.name === SMALL && o !== best);
+  const eyes = can.find((o) => o.name === EYES);
   return [
     ...(best ? [{ ...best, why: "Best for this PC: the strongest model that runs well here." }] : []),
     ...(base ? [{ ...base, why: good.includes(base) ? "Smaller and fast. Good for everyday questions." : "Runs on this PC, but close other apps first." }] : []),
+    ...(eyes ? [{ ...eyes, why: "The smallest. Reads pictures you attach." }] : []),
   ];
 }
 
@@ -62,9 +66,10 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
   useEffect(() => {
     if (step !== 2 || models.length || offers || !pc) return;
     (async () => {
-      const all = await Promise.all(CATALOG.filter((x) => x.tags.includes("Tested")).map(async (c) => {
-        const size = (await modelApi.hfFiles(c.repo).catch(() => [])).find((f) => f.file === c.file)?.size ?? 0;
-        return { name: c.name, repo: c.repo, file: c.file, size };
+      const all = await Promise.all(SUGGESTED.filter((x) => x.tags.includes("Tested")).map(async (c) => {
+        const files = await modelApi.hfFiles(c.repo).catch(() => []);
+        const size = (f?: string) => files.find((x) => x.file === f)?.size ?? 0;
+        return { ...c, size: size(c.file) && size(c.file) + size(c.mmproj) };
       }));
       setOnline(all.every((o) => o.size));
       setOffers(all.every((o) => o.size) ? pickOffers(all, pc.ram_total, pc.disk_free) : []);
@@ -152,7 +157,7 @@ export function Onboarding({ models, refreshModels, onDone }: { models: ModelInf
                     <li key={o.file} className="flex items-center gap-3 rounded-lg border border-line p-3">
                       <span className="flex-1">{o.name} · {gb(o.size)}<span className="block text-xs text-muted">{o.why}</span></span>
                       {asked === o.file ? (
-                        <Button variant="primary" onClick={() => run("dl", async () => { await modelApi.download({ repo: o.repo, file: o.file }); setAsked(null); setNote(`Downloading ${o.name}. The Models page shows the progress. You can finish the setup now.`); })}>Download {gb(o.size)}</Button>
+                        <Button variant="primary" onClick={() => run("dl", async () => { for (const s of sources(o)) await modelApi.download(s); setAsked(null); setNote(`Downloading ${o.name}. The Models page shows the progress. You can finish the setup now.`); })}>Download {gb(o.size)}</Button>
                       ) : <Button onClick={() => setAsked(o.file)}>Get it</Button>}
                     </li>
                   ))}

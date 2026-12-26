@@ -13,7 +13,7 @@ Local AI app for Windows. It runs MoE models on your own PC: on the processor, o
 | API | `http://127.0.0.1:4747/v1` (OpenAI format) | Your other apps |
 | Phone | A chat app that calls the API | The PC's model on Android |
 
-**First start:** Hey looks at the PC and offers a model that fits it (Ling Tiny 8B, and Qwen3 30B with about 29 GB RAM or more). More models: "Models" at the bottom left. "Test" there shows if a model works well on this PC.
+**First start:** Hey looks at the PC and offers a model that fits it (Ling Tiny 8B, Liquid Vision 2B for pictures, and Nemotron 30B with about 28 GB RAM or more). More models: "Models" at the bottom left. "Test" there shows if a model works well on this PC.
 
 ### Desktop and quick window
 

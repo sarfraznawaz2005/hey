@@ -367,6 +367,7 @@ pub fn hf_info(v: &Value) -> Value {
         "license": license,
         "base_model": base.as_str().or(base[0].as_str()),
         "updated": v["lastModified"].as_str(),
+        "created": v["createdAt"].as_str(),
         // false, "auto" or "manual"
         "gated": v["gated"].is_string() || v["gated"] == true,
         "downloads": v["downloads"].as_u64().unwrap_or(0),
@@ -455,15 +456,25 @@ pub struct HfRepo {
     pub id: String,
     pub downloads: u64,
     pub likes: u64,
+    /// Can the chosen engine load this type of model? None = Hey cannot say.
+    pub known: Option<bool>,
+    /// The number of parameters.
+    pub params: Option<u64>,
+    /// The day the repo was made, like "2026-04-01T…".
+    pub created: Option<String>,
 }
 
-pub async fn hf_search(http: &reqwest::Client, q: &str) -> Result<Vec<HfRepo>, String> {
+pub async fn hf_search(
+    http: &reqwest::Client,
+    q: &str,
+    llama_dir: &Path,
+) -> Result<Vec<HfRepo>, String> {
     let q = q.trim();
     if q.is_empty() || q.len() > 100 {
         return Err("Type 1 to 100 characters to search.".into());
     }
     let url = format!(
-        "{}/api/models?search={}&filter=gguf&sort=downloads&limit=30",
+        "{}/api/models?search={}&filter=gguf&sort=downloads&limit=30&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=createdAt",
         hf_base(),
         enc(q)
     );
@@ -478,28 +489,92 @@ pub async fn hf_search(http: &reqwest::Client, q: &str) -> Result<Vec<HfRepo>, S
         .json()
         .await
         .map_err(|e| format!("Hugging Face sent a bad answer: {e}"))?;
+    let texts = engine_texts(llama_dir);
     Ok(v.as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
+            // "clip" is an image reader file, not the model.
+            let arch = m["gguf"]["architecture"]
+                .as_str()
+                .filter(|a| !a.is_empty() && *a != "clip");
             Some(HfRepo {
                 id: m["id"].as_str()?.to_string(),
                 downloads: m["downloads"].as_u64().unwrap_or(0),
                 likes: m["likes"].as_u64().unwrap_or(0),
+                known: arch.and_then(|a| Some(knows(texts.as_ref()?, a))),
+                params: m["gguf"]["total"].as_u64(),
+                created: m["createdAt"].as_str().map(String::from),
             })
         })
         .collect())
 }
 
-/// Before a download: the size and the MoE status from the first 2 MB of the file (PLAN 7.6).
-pub async fn peek(http: &reqwest::Client, part: &Part) -> (Option<u64>, Option<bool>) {
+/// The short texts in the engine's `llama.dll`. The model types that llama.cpp knows are among them, so this is right
+/// for each build the user picks. None = no such file, or a build that looks different.
+pub fn engine_texts(llama_dir: &Path) -> Option<Vec<String>> {
+    let dll = std::fs::read(llama_dir.join("llama.dll")).ok()?;
+    let texts: Vec<String> = dll
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.is_ascii())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    // Two old types that every build has.
+    (knows(&texts, "falcon") && knows(&texts, "starcoder2")).then_some(texts)
+}
+
+/// The end of a text, not all of it: the linker stores "qwen2" only as the end of "rwkv6qwen2".
+pub fn knows(texts: &[String], arch: &str) -> bool {
+    texts.iter().any(|t| t.ends_with(arch))
+}
+
+/// Model types whose sparse attention ("indexer") llama.cpp b13526 has. Ling 3.3 has it too, under the type name of
+/// the older Ling models, and the engine refuses that file.
+/// shortcut: a list, because the DLL does not tell it; a newer engine may do more, so Hey only says "may not load".
+const SPARSE: &[&str] = &[
+    "deepseek32",
+    "deepseek4",
+    "deepseek41",
+    "dots3note",
+    "glm-dsa",
+    "glm5-next",
+    "hy_v4",
+    "hy_v4_flash",
+    "kimi-k31",
+    "minimax-m3",
+    "mistral-large4",
+    "nemochonk",
+    "qwen4exp",
+];
+
+/// The engine knows the type name, but maybe not this newer form of it.
+fn too_new(head: &[u8], arch: &str) -> bool {
+    let key = format!("{arch}.attention.indexer.");
+    !SPARSE.contains(&arch) && head.windows(key.len()).any(|w| w == key.as_bytes())
+}
+
+/// What the start of a model file says.
+#[derive(Default)]
+pub struct Head {
+    pub size: Option<u64>,
+    pub moe: Option<bool>,
+    pub arch: Option<String>,
+    pub too_new: bool,
+}
+
+/// Before a download, from the first 2 MB of the file (PLAN 7.6): the size, the MoE status and the model type.
+pub async fn peek(http: &reqwest::Client, part: &Part) -> Head {
+    let none = Head {
+        size: part.size,
+        ..Head::default()
+    };
     const HEAD: u64 = 2 << 20;
     let Ok(r) = hf_auth(http.get(&part.url), &part.url)
         .header(RANGE, format!("bytes=0-{}", HEAD - 1))
         .send()
         .await
     else {
-        return (part.size, None);
+        return none;
     };
     let total = match r.status() {
         // "bytes 0-2097151/18556685824"
@@ -509,7 +584,7 @@ pub async fn peek(http: &reqwest::Client, part: &Part) -> (Option<u64>, Option<b
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit('/').next()?.parse().ok()),
         s if s.is_success() => r.content_length(),
-        _ => return (part.size, None),
+        _ => return none,
     };
     // Read at most HEAD bytes, also from a server that ignores Range.
     let mut buf = Vec::new();
@@ -520,7 +595,13 @@ pub async fn peek(http: &reqwest::Client, part: &Part) -> (Option<u64>, Option<b
             break;
         }
     }
-    (part.size.or(total), hey_core::gguf::moe_from_prefix(&buf))
+    let arch = hey_core::gguf::arch_from_prefix(&buf);
+    Head {
+        size: part.size.or(total),
+        moe: hey_core::gguf::moe_from_prefix(&buf),
+        too_new: arch.as_deref().is_some_and(|a| too_new(&buf, a)),
+        arch,
+    }
 }
 
 /// A start request: a Hugging Face repo + file, or any http(s) URL.
@@ -1291,7 +1372,9 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let (size, moe) = peek(
+        let Head {
+            size, moe, arch, ..
+        } = peek(
             &reqwest::Client::new(),
             &Part {
                 url: format!("{base}/m.gguf"),
@@ -1301,6 +1384,40 @@ mod tests {
         .await;
         assert!(size.unwrap() > 0);
         assert_eq!(moe, Some(true));
+        assert_eq!(arch.as_deref(), Some("qwen3moe"));
+    }
+
+    #[test]
+    fn a_newer_form_of_a_known_type_is_seen() {
+        let ling33 = b"GGUF..bailingmoe3.attention.indexer.top_k..";
+        assert!(too_new(ling33, "bailingmoe3"));
+        assert!(!too_new(
+            b"GGUF..bailingmoe3.attention.head_count..",
+            "bailingmoe3"
+        ));
+        assert!(!too_new(
+            b"GGUF..qwen4exp.attention.indexer.top_k..",
+            "qwen4exp"
+        ));
+    }
+
+    #[test]
+    fn the_engine_file_says_which_types_it_knows() {
+        let d = std::env::temp_dir().join(format!("hey-arch-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ask = |a: &str| engine_texts(&d).map(|t| knows(&t, a));
+        assert_eq!(ask("gemma4"), None); // no engine
+        std::fs::write(d.join("llama.dll"), b"MZ\0something else\0").unwrap();
+        assert_eq!(ask("gemma4"), None); // not readable: never a false "no"
+        std::fs::write(
+            d.join("llama.dll"),
+            b"MZ\0falcon\0starcoder2\0gemma4\0rwkv6qwen2\0x",
+        )
+        .unwrap();
+        assert_eq!(ask("gemma4"), Some(true));
+        assert_eq!(ask("qwen2"), Some(true));
+        assert_eq!(ask("gemma"), Some(false));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

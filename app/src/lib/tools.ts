@@ -66,13 +66,34 @@ export function webDenied(text: string, done = false): boolean | null {
   return hit || (early ? null : false);
 }
 
+const OFFERS = ["would you like me to", "do you want me to", "want me to", "you'd like me to", "you would like me to", "shall i", "should i", "if you'd like, i can", "if you want, i can", "if you like, i can"];
+/** Not an offer for this question: "search for something", "search your files". */
+const OFFER_NOT = /^(something|anything|your|files?|folders?|documents?|computer|pc|code)$/;
+/** A short answer that ends with "Would you like me to search?". Web search needs no permission, so Hey does it at once.
+ *  A long answer that offers more stays: it has the answer already. Same rule and words as `offers_search` in the CLI's tools.rs. */
+export function offersSearch(text: string): boolean {
+  const t = text.trim().replace(/\u2019/g, "'").toLowerCase();
+  if (t.length > 600) return false;
+  const tail = t.slice(-250);
+  return OFFERS.some((cue) => {
+    const i = tail.lastIndexOf(cue);
+    if (i < 0 || /[a-z0-9]$/.test(tail.slice(0, i))) return false;
+    const words = tail.slice(i + cue.length).split(/[.!?\n]/)[0].split(/[^a-z0-9]+/);
+    const look = words.includes("look") && (words.includes("up") || words.includes("online"));
+    return (look || words.some((w) => w.startsWith("search") || w.startsWith("brows"))) && !words.some((w) => OFFER_NOT.test(w));
+  });
+}
+
+/** These words mean the question before this one; so does a question of 1 or 2 words. */
+const FOLLOW = /(^and |^what about |^how about |\b(he|she|it|they|him|her|them|his|its|their|this|that|these|those|same|more|else)\b)/i;
+
 /** What Hey searches for then: only words the user typed, never the text of a file. `before` = the question before
  *  this one: a short follow-up ("and his wife?") means nothing alone. "": no usable words, so no search. */
 export function netQuery(before: string, typed: string): string {
   const clean = (s: string) => s.replace(/\s+/g, " ").trim();
   [before, typed] = [clean(before), clean(typed)];
   if (!typed || [...typed].length > 300) return "";
-  return [...(typed.length < 40 && before && before.length <= 160 ? `${before} ${typed}` : typed)].slice(0, 200).join("");
+  return [...(typed.length < 40 && (FOLLOW.test(typed) || typed.split(" ").length < 3) && before && before.length <= 160 ? `${before} ${typed}` : typed)].slice(0, 200).join("");
 }
 
 export const MAX_STEPS = 20;

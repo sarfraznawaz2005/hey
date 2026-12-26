@@ -14,8 +14,9 @@ import { fieldCls, Button, Confirm, gb, IconButton, itemCls, menuCls } from "./c
 import { ApiError, chatStream, connect, db, engineStatus, images, listModels, models as modelApi, onEvent, prefs, saveFile, tools, win, type ImageJob, type ImageModel, type ToolAsk } from "./lib/api";
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
-import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, shortSteps, type ToolCall, webDenied } from "./lib/tools";
+import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, offersSearch, shortSteps, type ToolCall, webDenied } from "./lib/tools";
 import { buildBody, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, timeLeft, titleFrom } from "./lib/chat";
+import { slowDense } from "./lib/hf";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
 import type { Chat, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
 
@@ -263,10 +264,10 @@ export default function App() {
     };
   }, []);
 
-  /** The first use of a non-MoE model asks once (PLAN 14.2). */
+  /** The first use of a big non-MoE model asks once (PLAN 14.2). */
   const guard = (id: string, then: () => void) => {
     const m = models.find((x) => x.id === id);
-    if (m && !m.moe && !localStorage.getItem(`hey.nonMoeOk.${id}`)) setNonMoe({ m, then });
+    if (m && slowDense({ moe: m.moe, size: m.size_bytes, tps: m.median_tps }) && !localStorage.getItem(`hey.nonMoeOk.${id}`)) setNonMoe({ m, then });
     else then();
   };
 
@@ -407,6 +408,7 @@ export default function App() {
     const asked = history.filter((m) => m.role === "user").map((m) => splitAttachments(m.content).text);
     const netQ = schemas.some((x) => (x as { function: { name: string } }).function.name === "web_search") ? netQuery(asked.at(-2) ?? "", asked.at(-1) ?? "") : "";
     let net: boolean | null = netQ ? null : false; // null = the first sentence is not complete yet
+    let mayOffer = !!netQ; // also once: "Would you like me to search?"
     let forced = false;
     try {
       for (;;) {
@@ -418,7 +420,7 @@ export default function App() {
             continue;
           }
           if (ev.type === "warning" && (ev.text.includes("raised the context") || ev.text.startsWith(QUICK_READ))) { note = !note || note.includes(ev.text) ? ev.text : `${note} ${ev.text}`; setLive((l) => l && { ...l, msg: { ...l.msg, stats: { ...l.msg.stats, note } } }); continue; }
-          if (ev.type === "warning") { if (!ev.text.startsWith("Reloaded")) warns.push(ev.text); continue; }
+          if (ev.type === "warning") { if (!ev.text.startsWith("Reloaded") && !ev.text.includes("is not a MoE") && !warns.includes(ev.text)) warns.push(ev.text); continue; } // "not MoE": Hey asked before the first use, and the model button has a sign
           if (ev.type === "progress") { setLive((l) => l && { ...l, read: slowRead(ev.p, l.read) }); continue; }
           if (forced && !calls.length && (ev.type === "reasoning" || (ev.type === "content" && ev.text.trim()))) break;
           if (ev.type !== "reasoning") thinkEnd(); // a tool step is not thinking time
@@ -432,8 +434,8 @@ export default function App() {
           if (net === null && ev.type === "content" && !calls.length && (net = webDenied(content))) break;
           paint();
         }
-        const denied = (net ?? webDenied(content, true)) && !calls.length;
-        net = false;
+        const denied = ((net ?? webDenied(content, true)) || (mayOffer && offersSearch(content))) && !calls.length;
+        net = mayOffer = false;
         if (denied) {
           content = "";
           forced = true;
@@ -993,7 +995,7 @@ export default function App() {
         open={!!nonMoe}
         onOpenChange={(o) => !o && setNonMoe(null)}
         title={`${nonMoe?.m.display_name} is not MoE`}
-        text="This model is not MoE. Expect about 1 tok/s for a 30B model. Hey asks this only once for this model."
+        text="This model is not MoE and its file is big, so it can be slow without a graphics card. Hey asks this only once for this model."
         action="Use it anyway"
         onConfirm={() => { localStorage.setItem(`hey.nonMoeOk.${nonMoe!.m.id}`, "1"); nonMoe!.then(); }}
       />

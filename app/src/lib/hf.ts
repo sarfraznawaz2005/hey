@@ -22,3 +22,8 @@ export const saneTotal = (total: number | null, groups: HfGroup[]) => {
   const big = Math.max(0, ...groups.filter((g) => !g.reader).map((g) => g.size));
   return total && big / total > 0.2 && big / total < 4.5 ? total : null;
 };
+
+/** A model that is not MoE reads its whole file for each word, so its size decides the speed: 1.1 GB gave 15 tokens per
+ * second on a laptop processor. The measured speed on this PC counts more: 10 tokens per second is good (user rule).
+ * Same rule as `slow_note` in validate.rs. */
+export const slowDense = (m: { moe?: boolean | null; size: number | null; tps?: number | null }) => m.moe === false && (m.size === null || m.size > 3e9) && !(m.tps && m.tps >= 10);

@@ -312,6 +312,25 @@ impl Gguf {
     }
 }
 
+/// The model type (`general.architecture`) from the first bytes of a GGUF file. It is one of the first keys.
+pub fn arch_from_prefix(buf: &[u8]) -> Option<String> {
+    let mut r = R(std::io::Cursor::new(buf));
+    if &r.bytes::<4>().ok()? != b"GGUF" {
+        return None;
+    }
+    r.u32().ok()?;
+    r.u64().ok()?;
+    for _ in 0..r.u64().ok()?.min(1_000_000) {
+        let key = r.string().ok()?;
+        let t = r.u32().ok()?;
+        let v = r.value(t).ok()?;
+        if key == "general.architecture" {
+            return v.as_str().map(String::from);
+        }
+    }
+    None
+}
+
 /// MoE or not, from only the first bytes of a GGUF file (a Range download, PLAN 7.6).
 /// None = these bytes do not say (cut before the keys, or not GGUF).
 pub fn moe_from_prefix(buf: &[u8]) -> Option<bool> {
@@ -322,9 +341,14 @@ pub fn moe_from_prefix(buf: &[u8]) -> Option<bool> {
     r.u32().ok()?;
     r.u64().ok()?;
     let n_kv = r.u64().ok()?;
-    let mut arch = None;
+    let mut arch: Option<String> = None;
+    let mut facts = false;
     for _ in 0..n_kv.min(1_000_000) {
         let key = r.string().ok()?;
+        // The word list comes after the model facts and is often longer than the bytes we have.
+        if facts && key.starts_with("tokenizer.") {
+            return Some(false);
+        }
         let t = r.u32().ok()?;
         let v = r.value(t).ok()?;
         if key == "general.architecture" {
@@ -334,6 +358,11 @@ pub fn moe_from_prefix(buf: &[u8]) -> Option<bool> {
             .is_some_and(|a| key == format!("{a}.expert_count"))
         {
             return Some(v.as_u64().unwrap_or(0) > 0);
+        } else if arch
+            .as_ref()
+            .is_some_and(|a| key == format!("{a}.block_count"))
+        {
+            facts = true;
         }
     }
     arch.map(|_| false) // all keys read and no expert count
@@ -457,8 +486,6 @@ pub mod testutil {
         let mut kv = vec![
             ("general.architecture", V::Str(arch)),
             ("general.file_type", V::U32(15)),
-            ("tokenizer.chat_template", V::Str(template)),
-            ("tokenizer.ggml.tokens", V::StrArray(&["a", "b", "c"])),
             (cl.as_str(), V::U32(32768)),
             (bc.as_str(), V::U32(2)),
         ];
@@ -466,6 +493,9 @@ pub mod testutil {
             kv.push((ec.as_str(), V::U32(experts)));
             kv.push((eu.as_str(), V::U32(2)));
         }
+        // Last, as in real files.
+        kv.push(("tokenizer.chat_template", V::Str(template)));
+        kv.push(("tokenizer.ggml.tokens", V::StrArray(&["a", "b", "c"])));
         build(
             &kv,
             &[
@@ -508,10 +538,15 @@ mod tests {
         let moe = model("qwen3moe", 8, "t");
         let dense = model("llama", 0, "t");
         assert_eq!(moe_from_prefix(&moe), Some(true));
+        assert_eq!(arch_from_prefix(&moe).as_deref(), Some("qwen3moe"));
+        assert_eq!(arch_from_prefix(&moe[..30]), None);
         assert_eq!(moe_from_prefix(&dense), Some(false));
         // Cut after the expert count: still known. Cut in the first key: unknown.
         assert_eq!(moe_from_prefix(&moe[..moe.len() - 100]), Some(true));
         assert_eq!(moe_from_prefix(&moe[..30]), None);
+        // Cut inside the word list, before the end of the keys: a real dense model looks like this.
+        let words = dense.windows(10).position(|w| w == b"tokenizer.").unwrap();
+        assert_eq!(moe_from_prefix(&dense[..words + 30]), Some(false));
         assert_eq!(moe_from_prefix(b"<html>not found</html>"), None);
     }
 
