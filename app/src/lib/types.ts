@@ -17,6 +17,9 @@ export type Chat = {
   updated_at: number;
 };
 
+/** One thing the model did before its last text. `thought` = where that thought ends in `reasoning`. */
+export type Done = { tool: string } | { text: string } | { thought: number; s: number };
+
 export type Stats = {
   tps?: number;
   tokens?: number;
@@ -33,6 +36,8 @@ export type Stats = {
   /** Tool steps in this answer (CLI and desktop) and their one-line summaries (desktop). */
   tool_steps?: number;
   tools?: string[];
+  /** Thoughts, texts and tool steps in the order they came (PLAN 79). The last text is the message's `content`. */
+  flow?: Done[];
   /** The tool calls and (cut) results of this answer as OpenAI messages: the next request shows them to the model. */
   history?: Record<string, unknown>[];
   /** Written after one web search, without opening a page (PLAN 77): "Look deeper" shows. */

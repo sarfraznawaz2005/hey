@@ -1,6 +1,6 @@
 import { forModel } from "./images";
 import { paramFields } from "./params";
-import type { Chat, Message, ModelInfo, Stats } from "./types";
+import type { Chat, Done, Message, ModelInfo, Stats } from "./types";
 
 /** A user message split for display: attached files (CLI and desktop format) and the typed text. */
 export function splitAttachments(content: string): { files: { name: string; image: boolean }[]; text: string } {
@@ -38,6 +38,18 @@ function lastThought(reasoning: string | null, steps: Record<string, unknown>[])
   const before = steps.map((s) => s.reasoning_content ?? "").join("");
   const all = reasoning ?? "";
   return all.startsWith(before) ? all.slice(before.length) : all;
+}
+
+/** What the model did before its last text, in order. Older answers did not save it: their thought, then their steps. */
+export function flowOf(m: Pick<Message, "reasoning" | "stats">): Done[] {
+  const { flow, tools, thinking_s } = m.stats ?? {};
+  if (flow || !tools?.length) return flow ?? [];
+  return [...(m.reasoning ? [{ thought: m.reasoning.length, s: thinking_s ?? 0 }] : []), ...tools.map((tool) => ({ tool }))];
+}
+/** Where the last thought in `flow` ends in `reasoning`, and the seconds of all its thoughts. */
+export function thoughtSoFar(flow: Done[]): { end: number; s: number } {
+  const all = flow.filter((d) => "thought" in d);
+  return { end: all.at(-1)?.thought ?? 0, s: all.reduce((n, d) => n + d.s, 0) };
 }
 
 export type ThinkLevel = "off" | "low" | "medium" | "high";

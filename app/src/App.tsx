@@ -15,10 +15,10 @@ import { ApiError, chatStream, connect, db, engineStatus, images, listModels, mo
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
 import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
-import { buildBody, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, timeLeft, titleFrom } from "./lib/chat";
+import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, thoughtSoFar, timeLeft, titleFrom } from "./lib/chat";
 import { slowDense } from "./lib/hf";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
-import type { Chat, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
+import type { Chat, Done, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
 
 const draft = (model: string | null): Chat => ({ id: 0, title: "New chat", model, system_prompt: null, params: {}, thinking: null, pinned: false, created_at: 0, updated_at: 0 });
 
@@ -357,13 +357,16 @@ export default function App() {
     setBanner(null);
     setWarnings([]);
     // Look deeper: the same messages as a new question after the quick answer, so only the new pages are read. The quick
-    // answer stays on the screen until the new text comes.
+    // answer stays above them.
     const quickOld = deeper && mode.kind === "regen" ? mode.target : null;
     const { body, sent, schemas, webOnly } = request(chat, quickOld ? [...history, quickOld, { ...quickOld, ...DEEPER, reasoning: null, stats: null }] : history, mode.kind === "continue", loadAnyway);
     const thinkOff = (body.chat_template_kwargs as { enable_thinking?: boolean } | undefined)?.enable_thinking === false;
     const tool_thought = (thinkOff && schemas.length > 0) || undefined;
     const firstStep = quickOld ? sent.indexOf(quickOld.stats!.history![0]) : sent.length;
     const steps: string[] = [];
+    // What stays above the last text, in order (PLAN 79). Look deeper goes on below the quick answer.
+    const flow: Done[] = mode.kind === "continue" || quickOld ? [...flowOf((mode as { target: Message }).target)] : [];
+    const step = (t: string) => { steps.push(t); flow.push({ tool: t }); };
     const offered = (name: string) => schemas.some((x) => (x as { function: { name: string } }).function.name === name);
     if (quickOld) {
       steps.push(...(quickOld.stats?.tools ?? []));
@@ -384,18 +387,25 @@ export default function App() {
         : { ...mode.target, stats: null };
     const prefix = mode.kind === "continue" ? mode.target.content : "";
     let content = "";
-    let reasoning = mode.kind === "continue" ? (mode.target.reasoning ?? "") : "";
-    let thoughtFrom = 0; // where the thought of this tool step starts in `reasoning`
+    let reasoning = (mode.kind === "continue" || quickOld) && mode.kind !== "new" ? (mode.target.reasoning ?? "") : "";
+    let thoughtFrom = quickOld ? reasoning.length : 0; // where the thought of this tool step starts in `reasoning`
     let timings: Record<string, number> | null = null;
     let usage: Record<string, number> | null = null;
     let finish: string | null = null;
     let thinkStart: number | null = null;
-    let thinkMs: number | null = null;
+    let thinkMs = mode.kind === "continue" || quickOld ? ((mode as { target: Message }).target.stats?.thinking_s ?? 0) * 1000 || null : null;
     const thinkEnd = () => {
       if (thinkStart == null) return;
       thinkMs = (thinkMs ?? 0) + Date.now() - thinkStart;
       thinkStart = null;
     };
+    /** A round is over: its thought and its text go into the flow. */
+    const roundEnds = (text: string) => {
+      const last = thoughtSoFar(flow);
+      if (reasoning.length > last.end) flow.push({ thought: reasoning.length, s: Math.max(0, (thinkMs ?? 0) / 1000 - last.s) });
+      if (text.trim()) flow.push({ text });
+    };
+    if (quickOld) roundEnds(quickOld.content);
     // Each paint reads the whole text again, and on a small PC the model needs that processor time. So: the first words
     // at once, then a gap that grows with the text (from 0.1 to 0.5 s).
     let timer = 0;
@@ -404,17 +414,18 @@ export default function App() {
     let doing: string | null = null;
     /** The engine raised the context for this chat (PLAN 45). */
     let note: string | undefined;
+    const liveMsg = (): Message => ({ ...base, content: [picText(), prefix + content].filter(Boolean).join("\n\n"), reasoning: reasoning || null, stats: flow.length || note || tool_thought ? { note, tool_thought, flow: [...flow], ...(thinkMs != null && { thinking_s: thinkMs / 1000 }) } : null });
     const paint = () => {
       if (timer) return;
       const gap = Math.min(500, 100 + (prefix.length + content.length + reasoning.length) / 27);
       timer = window.setTimeout(() => {
         timer = 0;
         painted = performance.now();
-        setLive((l) => ({ since: l?.since ?? Date.now(), notice: doing, picture: l?.picture, msg: { ...base, content: [picText(), prefix + (content || (quickOld?.content ?? ""))].filter(Boolean).join("\n\n"), reasoning: reasoning || null, stats: steps.length || note || tool_thought ? { note, tool_thought, tools: [...steps] } : null } }));
+        setLive((l) => ({ since: l?.since ?? Date.now(), notice: doing, picture: l?.picture, msg: liveMsg() }));
       }, Math.max(0, painted + gap - performance.now()));
     };
     let failed: { message: string; loadAnyway: boolean } | null = null;
-    setLive({ since: Date.now(), notice: null, msg: { ...base, content: quickOld?.content ?? prefix, reasoning: reasoning || null } });
+    setLive({ since: Date.now(), notice: quickOld ? (doing = "Looking deeper…") : null, msg: liveMsg() });
     const warns: string[] = [];
     // Safety net (PLAN 69), once per answer: the model says it cannot search while web_search is offered. Then it must
     // search (`tool_choice`), and if its reply does not start with the search, Hey searches itself.
@@ -464,6 +475,8 @@ export default function App() {
         quickWeb = false; // the model goes on by itself
         // One round of tool calls: run each (Rust asks the user when needed), send the results back.
         sent.push(callMessage(content, calls, reasoning.slice(thoughtFrom)));
+        roundEnds(content);
+        content = "";
         thoughtFrom = reasoning.length;
         for (const [i, c] of calls.entries()) {
           ctrl.signal.throwIfAborted();
@@ -476,21 +489,22 @@ export default function App() {
               pics.push({ links: pictureLinks(a.prompt, job.files), meta: pictureMeta(job) });
               text = `Done: ${job.files.length} picture(s) made and shown to the user (seed ${job.ask.seed}, ${job.seconds} s). Reply with one short sentence. Do not add links or images.`;
             }
-            steps.push(`generate_image: ${typeof a === "string" ? "bad arguments" : a.prompt}`);
+            step(`generate_image: ${typeof a === "string" ? "bad arguments" : a.prompt}`);
+            if (typeof a !== "string") flow.push({ text: pics.at(-1)!.links });
             sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: text });
             if (typeof a === "string" && ++badArgs >= 2) throw new Error(`The model sent bad tool arguments again, so Hey stopped. Last error: ${text}`);
             continue;
           }
           // Only tools this request offered run (the image tool is offered without the switches).
           if (!offered(c.name)) {
-            steps.push(`${c.name}: not offered`);
+            step(`${c.name}: not offered`);
             sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: `The tool ${c.name} is not available in this chat.` });
             continue;
           }
           // The same step right after it failed: small models do this again and again.
           if (failedCall === c.name + c.args) {
             if (repeated++) throw new Error("The model tried the same failed step again and again, so Hey stopped. Ask in other words, or ask for less.");
-            steps.push(`${c.name} (the same step again: not run)`);
+            step(`${c.name} (the same step again: not run)`);
             sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: AGAIN });
             continue;
           }
@@ -499,7 +513,7 @@ export default function App() {
           const r = await tools.call(chat.id, c.name, c.args, webOnly);
           if (ctrl.signal.aborted) throw new DOMException("stopped", "AbortError");
           failedCall = isFailure(r.text) ? c.name + c.args : "";
-          steps.push(r.summary || c.name); // the summary starts with the tool name
+          step(r.summary || c.name); // the summary starts with the tool name
           sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: r.text });
           if (r.bad_args && ++badArgs >= 2) throw new Error(`The model sent bad tool arguments again, so Hey stopped. Last error: ${r.text}`);
         }
@@ -507,7 +521,6 @@ export default function App() {
           sent.push(...ANSWER_NOW);
           quickWeb = told = true;
         }
-        content = "";
         doing = "Reading the result…";
         paint();
       }
@@ -522,17 +535,19 @@ export default function App() {
       finish = failed ? "error" : "stopped";
     }
     clearTimeout(timer);
-    const nothing = !!failed && !content && !pics.length && !(reasoning && mode.kind !== "continue");
+    const nothing = !!failed && !content && !pics.length && (!!quickOld || !(reasoning && mode.kind !== "continue"));
     thinkEnd();
     setWarnings(warns);
     content = [picText(), content].filter(Boolean).join("\n\n");
-    if (!content && !reasoning.trim() && finish === "stopped") {
+    // Look deeper without a new text: the quick answer stays as it was.
+    if (!content && (quickOld ? !failed : !reasoning.trim() && finish === "stopped" && !flow.some((d) => "text" in d))) {
+      if (quickOld && finish !== "stopped") show("The model wrote no fuller answer. The quick answer stays.");
       setLive(null);
       return;
     }
     if (!nothing) lastUsed.current = chat.model;
     const error = failed && { message: failed.message, ram: failed.loadAnyway || undefined, more: mode.kind === "continue" || undefined };
-    const stats = { ...statsFrom(timings, usage, thinkMs, finish), ...(note && { note }), ...(tool_thought && reasoning && { tool_thought }), ...(quickWeb && content && { quick: true }), ...(steps.length ? { tool_steps: steps.length, tools: steps, history: shortSteps(sent.slice(firstStep)) } : {}), ...(pics.length ? { images: pics.map((p) => p.meta) } : {}), ...(error && { error }) };
+    const stats = { ...statsFrom(timings, usage, thinkMs, finish), ...(note && { note }), ...(tool_thought && reasoning && { tool_thought }), ...(quickWeb && content && { quick: true }), ...(steps.length ? { tool_steps: steps.length, tools: steps, history: shortSteps(sent.slice(firstStep)) } : {}), ...(flow.length ? { flow } : {}), ...(pics.length ? { images: pics.map((p) => p.meta) } : {}), ...(error && { error }) };
     const v = { content, reasoning: reasoning || null, stats };
     let saved: Message | null = null;
     try {
@@ -541,7 +556,7 @@ export default function App() {
       } else if (nothing && error && (mode.kind === "continue" || mode.target.content)) {
         saved = await db.saveMessage({ ...mode.target, stats: { ...mode.target.stats, error } }); // the good text stays
       } else if (mode.kind === "regen") {
-        const versions = [...mode.target.versions.filter((x) => !x.stats?.error || x.content || x.reasoning), v];
+        const versions = [...mode.target.versions.filter((x, i) => (!x.stats?.error || x.content || x.reasoning) && !(quickOld && i === quickOld.active)), v];
         saved = await db.saveMessage({ ...mode.target, ...v, versions, active: versions.length - 1 });
       } else {
         const t = mode.target;
@@ -916,7 +931,7 @@ export default function App() {
                 <p role="note" className="flex items-start gap-2 rounded-lg border border-accent/25 bg-accent-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-accent" />
                   <span>The model must read about {live.read.tokens.toLocaleString("en-US")} tokens first (the tool rules, this chat and your message). This is slow now, but the next messages in this chat are much faster. <b className="font-medium">{timeLeft(live.read.end - Date.now())}</b></span></p>
               )}
-              {live && !live.notice && !live.picture && !live.msg.content && !live.msg.reasoning && !live.msg.stats?.tools?.length && !ask && (
+              {live && !live.notice && !live.picture && !live.msg.content && !live.msg.reasoning && !live.msg.stats?.flow?.length && !ask && (
                 <p role="status" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={15} className="animate-spin" /> Reading your message…</p>
               )}
               {warnings.map((w) => (

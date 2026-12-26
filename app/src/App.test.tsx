@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies" | "offers", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -74,6 +74,7 @@ vi.mock("./lib/api", async () => {
     // Tool test: the first round asks for the planned tools, in pieces like llama-server streams them.
     const lastMsg = (body.messages as { role: string; content: string }[]).at(-1)!;
     if (store.mode !== "thought" && store.toolPlan.length && body.tools && lastMsg.role !== "tool" && !String(lastMsg.content).startsWith("Answer my question now")) {
+      if (store.mode === "says") yield { type: "content" as const, text: "I look first." };
       for (const [i, name] of store.toolPlan.entries()) {
         yield { type: "tool_call" as const, index: i, id: `c${i}`, name };
         yield { type: "tool_call" as const, index: i, args: name === "generate_image" ? '{"prompt": "a red fox"' : '{"path"' };
@@ -713,14 +714,47 @@ describe("desktop tools", () => {
     expect(deep.messages.slice(0, -2)).toEqual(quickBody.messages);
     expect(deep.messages.slice(-2)).toMatchObject([{ role: "assistant", content: "Answer number 2" }, { role: "user" }]);
     const m = store.msgs.at(-1)!;
-    expect(m.versions.map((v) => v.content)).toEqual(["Answer number 2", "Answer number 4"]);
-    expect(m.stats).toMatchObject({ tools: ["web_search .", "web_fetch ."] });
+    // One answer in the order it came; the quick one is no own version any more.
+    expect(m.versions.map((v) => v.content)).toEqual(["Answer number 4"]);
+    expect(m.stats).toMatchObject({ tools: ["web_search .", "web_fetch ."], flow: [{ tool: "web_search ." }, { text: "Answer number 2" }, { tool: "web_fetch ." }] });
+    expect(screen.getAllByTestId("msg-assistant").at(-1)!.textContent).toMatch(/web_search.*Answer number 2.*web_fetch.*Answer number 4/s);
     expect(m.stats!.quick).toBeUndefined();
     expect(screen.queryByRole("button", { name: "Look deeper" })).toBeNull();
     // The next question goes on after all of it.
     await sendText("thanks");
     await screen.findByText("Answer number 5");
     expect((store.bodies[4] as B).messages.slice(0, (store.bodies[3] as B).messages.length)).toEqual((store.bodies[3] as B).messages);
+  });
+
+  it("Look deeper that fails keeps the quick answer", async () => {
+    Object.assign(store, { toolModel: true, pages: true, toolPlan: ["web_search"] });
+    render(<App />);
+    await sendText("news today");
+    const b = await screen.findByRole("button", { name: "Look deeper" });
+    Object.assign(store, { toolPlan: ["web_fetch"], mode: "ram" });
+    fireEvent.click(b);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/free RAM/);
+    expect(store.msgs.at(-1)).toMatchObject({ content: "Answer number 2", stats: { quick: true }, versions: [{ content: "Answer number 2" }] });
+    expect(screen.getAllByText("Answer number 2")).toHaveLength(1);
+  });
+
+  it("text before a tool stays above its step, for any tool; Continue keeps both", async () => {
+    Object.assign(store, { mode: "says", toolModel: true, toolsOn: true, toolPlan: ["list_dir", "read_file"] });
+    render(<App />);
+    await sendText("list");
+    await screen.findByText("Answer number 2");
+    await waitFor(() => expect(store.msgs).toHaveLength(2));
+    const flow = [{ text: "I look first." }, { tool: "list_dir ." }, { tool: "read_file: not offered" }];
+    const m = store.msgs.at(-1)!;
+    expect(m).toMatchObject({ content: "Answer number 2", stats: { flow } });
+    m.stats!.finish = "length";
+    cleanup();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "list" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue the answer" }));
+    await waitFor(() => expect(store.msgs.at(-1)!.content).toBe("Answer number 2Answer number 3"));
+    expect(store.msgs.at(-1)!.stats!.flow).toEqual(flow);
+    await waitFor(() => expect(screen.getByTestId("msg-assistant").textContent).toMatch(/I look first\..*list_dir.*read_file.*Answer number 2/s));
   });
 
   it("no quick answer after a pasted link, with a file in the chat, or with the wrench on", async () => {

@@ -4,7 +4,7 @@ import { Markdown, CopyButton } from "./Markdown";
 import { Button, IconButton, Modal, Tip } from "./ui";
 import { images, savePicture, type ImageJob } from "../lib/api";
 import { progressOf, splitImages, type Picture } from "../lib/images";
-import { splitAttachments, STATS_HELP, statsLine, QUICK_READ } from "../lib/chat";
+import { flowOf, splitAttachments, STATS_HELP, thoughtSoFar, statsLine, QUICK_READ } from "../lib/chat";
 import { plainText } from "../lib/exporters";
 import type { Message } from "../lib/types";
 import { cn } from "../lib/cn";
@@ -185,7 +185,22 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
     );
   }
 
-  const { pictures, text } = splitImages(msg.content);
+  const flow = flowOf(msg);
+  const before = thoughtSoFar(flow);
+  const lastThought = msg.reasoning?.slice(before.end);
+  /** The flow, with tool steps that follow each other in one list, and each thought with its words. */
+  const groups: ({ tools: string[] } | { text: string } | { thought: number; s: number; words: string })[] = [];
+  let from = 0;
+  for (const d of flow) {
+    const last = groups.at(-1);
+    if ("thought" in d) { groups.push({ ...d, words: msg.reasoning?.slice(from, d.thought) ?? "" }); from = d.thought; }
+    else if ("text" in d) groups.push(d);
+    else if (last && "tools" in last) last.tools.push(d.tool);
+    else groups.push({ tools: [d.tool] });
+  }
+  const { pictures: all, text } = splitImages(msg.content);
+  /** `content` has every picture (for copy, export and the model); one that shows in the flow shows only there. */
+  const pictures = all.filter((p) => !flow.some((d) => "text" in d && d.text.includes(p.file)));
   const stats = statsLine(msg.stats);
   /** Only the error is there; App shows it with Retry. */
   const failed = !!msg.stats?.error && !msg.content;
@@ -195,20 +210,32 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
       {msg.stats?.note && (
         <p role="note" className="mb-3 flex items-start gap-2 rounded-lg border border-accent/25 bg-accent-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-accent" /> <span>{msg.stats.note}{isLast && !streaming && onReadAll && msg.stats.note.includes(QUICK_READ) && <> <button disabled={busy} onClick={onReadAll} className="font-medium text-accent underline disabled:opacity-50">Read everything (slow)</button></>}</span></p>
       )}
-      {msg.reasoning && <Thinking text={msg.reasoning} seconds={msg.stats?.thinking_s} short={msg.stats?.tool_thought} live={!!streaming && !msg.content} />}
-      {!!msg.stats?.tools?.length && (
-        <ul className="mb-2 space-y-0.5 text-xs text-muted" aria-label="Tool steps">
-          {msg.stats.tools.map((t, i) => {
-            const [name] = /^[\w-]+/.exec(t) ?? [""]; // each step starts with the name of its tool
-            return <li key={i} className="truncate font-mono">· <span className="font-medium text-accent">{name}</span>{t.slice(name.length)}</li>;
-          })}
-        </ul>
-      )}
+      {groups.map((g, i) => {
+        if ("thought" in g) return <Thinking key={i} text={g.words} seconds={g.s} short={msg.stats?.tool_thought} live={false} />;
+        if ("text" in g) {
+          const part = splitImages(g.text);
+          return (
+            <div key={i} className="mb-3">
+              {part.pictures.map((p) => <PictureCard key={p.file} pic={p} busy={busy} onPicture={onPicture} />)}
+              {part.text && <Markdown text={part.text} />}
+            </div>
+          );
+        }
+        return (
+          <ul key={i} className="mb-2 space-y-0.5 text-xs text-muted" aria-label="Tool steps">
+            {g.tools.map((t, j) => {
+              const [name] = /^[\w-]+/.exec(t) ?? [""]; // each step starts with the name of its tool
+              return <li key={j} className="truncate font-mono">· <span className="font-medium text-accent">{name}</span>{t.slice(name.length)}</li>;
+            })}
+          </ul>
+        );
+      })}
+      {lastThought && <Thinking text={lastThought} seconds={(msg.stats?.thinking_s ?? 0) - before.s} short={msg.stats?.tool_thought} live={!!streaming && !text} />}
       {msg.stats?.picture_from && pictures.length > 0 && (
         <p className="mb-1 flex items-center gap-1.5 text-xs text-muted" data-testid="picture-from"><Images size={13} className="shrink-0" /> <span className="truncate">{msg.stats.picture_from}</span></p>
       )}
       {pictures.map((p) => <PictureCard key={p.file} pic={p} busy={busy} onPicture={onPicture} />)}
-      {text ? <Markdown text={text} /> : streaming || failed || pictures.length ? null : <p className="text-sm text-muted italic">(empty answer)</p>}
+      {text ? <Markdown text={text} /> : streaming || failed || all.length || flow.some((d) => "text" in d) ? null : <p className="text-sm text-muted italic">(empty answer)</p>}
       {streaming && text && <span className="ml-0.5 inline-block h-4 w-2 animate-pulse rounded-sm bg-ink/60 align-middle" aria-hidden />}
       {isLast && !streaming && onDeeper && msg.stats?.quick && (
         <Tip text="Hey opens web pages and writes a fuller answer. This can take some minutes. The quick answer stays.">
