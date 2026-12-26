@@ -15,7 +15,7 @@ import { ApiError, chatStream, connect, db, engineStatus, images, listModels, mo
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
 import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
-import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, thoughtSoFar, timeLeft, titleFrom } from "./lib/chat";
+import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, type ThinkLevel, thoughtSoFar, timeLeft, titleFrom, withDefaultThink } from "./lib/chat";
 import { slowDense } from "./lib/hf";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
 import type { Chat, Done, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
@@ -108,6 +108,7 @@ export default function App() {
   /** Where the user is (a setting): the model gets it in every chat. */
   const [place, setPlace] = useState("");
   const [roles, setRoles] = useState<Record<string, string>>({});
+  const [newThink, setNewThink] = useState<ThinkLevel>("off");
   const [moved, setMoved] = useState(false);
   const [onboard, setOnboard] = useState(false);
   const [nonMoe, setNonMoe] = useState<{ m: ModelInfo; then: () => void } | null>(null);
@@ -127,7 +128,7 @@ export default function App() {
   const askRef = useRef<ToolAsk | null>(null);
   const showAsk = (a: ToolAsk | null) => { askRef.current = a; setAsk(a); };
   const loadTools = () => tools.info().then((i) => { toolInfo.current = i; setToolsOn(i.on); setWebOn(i.web); }).catch(() => {});
-  const loadPrefs = () => prefs.get().then((p) => { setAskDelete(p.confirm_delete !== false); setPlace(String(p.location ?? "")); setRoles((p.roles ?? {}) as Record<string, string>); setAhead(p.read_ahead === true); setImagesDir(p.paths?.images ?? ""); setMoved(p.system.stale.length > 0); return p; }).catch(() => null);
+  const loadPrefs = () => prefs.get().then((p) => { setAskDelete(p.confirm_delete !== false); setPlace(String(p.location ?? "")); setRoles((p.roles ?? {}) as Record<string, string>); setAhead(p.read_ahead === true); setNewThink((p.new_chat_thinking ?? "off") as ThinkLevel); setImagesDir(p.paths?.images ?? ""); setMoved(p.system.stale.length > 0); return p; }).catch(() => null);
   useEffect(() => {
     loadTools();
     loadPrefs().then(async (p) => {
@@ -346,10 +347,10 @@ export default function App() {
     if (!ahead || !front || busy || view !== "chat" || !usable || onboard) return;
     const t = setTimeout(() => {
       const next = { role: "user", content: draftText } as Message;
-      modelApi.readAhead(request(cur.chat, [...cur.msgs, next], false).body).catch(() => {}); // no RAM: the real message tells the user
+      modelApi.readAhead(request(withDefaultThink(cur.chat, newThink), [...cur.msgs, next], false).body).catch(() => {}); // no RAM: the real message tells the user
     }, 700);
     return () => clearTimeout(t);
-  }, [ahead, front, busy, view, onboard, usable, cur.chat.id, cur.chat.thinking, cur.chat.system_prompt, cur.chat.params, cur.msgs, draftText, toolsOn, webOn, imageModels.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ahead, front, busy, view, onboard, usable, cur.chat.id, cur.chat.thinking, cur.chat.system_prompt, cur.chat.params, cur.msgs, newThink, draftText, toolsOn, webOn, imageModels.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function generate(chat: Chat, history: Message[], mode: Mode, loadAnyway = false, deeper = false) {
     toBottom();
@@ -628,7 +629,7 @@ export default function App() {
   };
 
   const send = async (text: string) => {
-    let chat = curRef.current.chat;
+    let chat = withDefaultThink(curRef.current.chat, newThink);
     const { cmd, direct } = directPicture(chat, text);
     if (direct !== null && !imageModels.length) return show("No image model is installed. Get one on the Models page (Image models).");
     if (!chat.model && direct === null) return show("Pick a model first.");
@@ -645,7 +646,8 @@ export default function App() {
     await generate(chat, msgs, { kind: "new" });
   };
 
-  const { chat, msgs } = cur;
+  const { msgs } = cur;
+  const chat = withDefaultThink(cur.chat, newThink);
   const model = models.find((m) => m.id === chat.model);
   const role = Object.keys(roles).find((r) => roles[r] === chat.system_prompt);
   const roleNow = role && `role:${role}`;

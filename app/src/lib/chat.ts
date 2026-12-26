@@ -57,6 +57,10 @@ export type ThinkLevel = "off" | "low" | "medium" | "high";
 export const thinkLevel = (chat: Chat, kind: ModelInfo["capabilities"]["thinking"]): ThinkLevel | null =>
   kind === "none" ? null : kind === "toggle" && !chat.thinking ? "off" : (chat.params.reasoning_effort ?? "medium");
 
+/** A new chat without an own choice takes the level from Settings (PLAN 81). Saved chats never change. */
+export const withDefaultThink = (chat: Chat, level: ThinkLevel): Chat =>
+  chat.id || chat.thinking !== null || level === "off" ? chat : { ...chat, thinking: true, params: { ...chat.params, reasoning_effort: level } };
+
 /** OpenAI request body for this chat. `history` ends with the message to answer (or to continue).
  *  `steps` = the request has tools: the tool calls of earlier answers go in too. */
 export function buildBody(chat: Chat, history: Message[], model: ModelInfo | undefined, loadAnyway = false, now = new Date(), tools = false, steps = tools, place = ""): Record<string, unknown> {

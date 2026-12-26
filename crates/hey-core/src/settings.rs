@@ -23,6 +23,8 @@ pub struct Settings {
     pub load_anyway: bool,
     pub strict_mode: bool,
     pub cli_thinking: bool,
+    /// Thinking level a new chat in the app starts with: off, low, medium or high (PLAN 81).
+    pub new_chat_thinking: String,
     pub api_key: Option<String>,
     /// Web origins (browser apps) that may call the API. Others get 403.
     pub allowed_origins: Vec<String>,
@@ -157,6 +159,7 @@ impl Default for Settings {
             load_anyway: false,
             strict_mode: false,
             cli_thinking: false,
+            new_chat_thinking: "off".into(),
             api_key: None,
             // The Tauri desktop window (Epic 2).
             allowed_origins: DESKTOP_ORIGINS.iter().map(|o| o.to_string()).collect(),
@@ -365,6 +368,14 @@ impl Settings {
         if key == "location" && (value.chars().count() > 80 || value.contains(char::is_control)) {
             return Err("location must be one line with up to 80 characters.".into());
         }
+        if key == "new_chat_thinking" {
+            let v = value.trim().to_ascii_lowercase();
+            if !["off", "low", "medium", "high"].contains(&v.as_str()) {
+                return Err("new_chat_thinking must be off, low, medium or high.".into());
+            }
+            self.new_chat_thinking = v;
+            return Ok(());
+        }
         if key == "image_size" {
             parse_size(value)?;
             self.image_size = value.trim().to_ascii_lowercase();
@@ -516,6 +527,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("load_anyway", "true/false"),
     ("strict_mode", "true/false"),
     ("cli_thinking", "true/false"),
+    ("new_chat_thinking", "off, low, medium or high"),
     ("api_key", "text, or none"),
     (
         "location",
@@ -658,7 +670,7 @@ fn find_key(key: &str) -> Result<Kind, String> {
         "cli_default_model" | "api_default_model" | "api_key" | "exa_api_key"
         | "tavily_api_key" | "image_model" | "image_negative" => Kind::Text,
         // Checked in set_key; listed here so get_key knows them.
-        "image_size" | "image_seed" => Kind::Text,
+        "image_size" | "image_seed" | "new_chat_thinking" => Kind::Text,
         "image_steps" => Kind::Int {
             min: 1,
             max: 50,
@@ -898,6 +910,15 @@ mod tests {
         s.set_key("voice_device", "none").unwrap();
         assert_eq!(s.voice_device, None);
         assert!(s.set_key("whisper_dir", "Z:\\no\\such").is_err());
+    }
+
+    #[test]
+    fn new_chat_thinking_takes_only_the_levels() {
+        let mut s = Settings::default();
+        assert_eq!(s.new_chat_thinking, "off");
+        assert!(s.set_key("new_chat_thinking", "max").is_err());
+        s.set_key("new_chat_thinking", " High ").unwrap();
+        assert_eq!(s.new_chat_thinking, "high");
     }
 
     #[test]

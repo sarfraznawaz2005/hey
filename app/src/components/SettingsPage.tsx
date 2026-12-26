@@ -170,7 +170,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             <Row label="Start minimized to the tray" hint="Hey opens no window when it starts. Click its icon near the clock to open it."><Switch label="Start minimized to the tray" on={b("start_in_tray")} onChange={(on) => set("start_in_tray", on)} /></Row>
             <Row label="Close button hides to the tray" hint="Off: the close button quits Hey."><Switch label="Close button hides to the tray" on={b("close_to_tray")} onChange={(on) => set("close_to_tray", on)} /></Row>
             <Row label="Global hotkey" hint="Opens the quick window from any app, for example Alt+Space. Empty = off. Used after Hey restarts."><Field label="Global hotkey" value={t("global_hotkey")} placeholder="off" onSave={(v) => set("global_hotkey", v || null)} /></Row>
-            <Row label="Selected text hotkey" hint="Select text in any app and press this key: Hey can explain, translate or rewrite it. Empty = off. Used after Hey restarts."><Field label="Selected text hotkey" value={t("selection_hotkey")} placeholder="off" onSave={(v) => set("selection_hotkey", v || null)} /></Row>
+            <Row label="Selected text hotkey" hint="Select text in any app and press this key: a menu shows what Hey can do with it, for example improve, summarize or translate. Empty = off. Used after Hey restarts."><Field label="Selected text hotkey" value={t("selection_hotkey")} placeholder="off" onSave={(v) => set("selection_hotkey", v || null)} /></Row>
             <Row label="Your location" hint="The model uses it for local news, weather and prices. It stays on this PC, but a web search can contain it. After a change, each old chat is read again once. Empty = not used."><Field label="Your location" value={t("location")} placeholder="Karachi, Pakistan" onSave={(v) => set("location", v || null)} /></Row>
             <Row label="Ask before deleting a chat or message"><Switch label="Ask before deleting a chat or message" on={b("confirm_delete")} onChange={(on) => set("confirm_delete", on)} /></Row>
           </>
@@ -183,6 +183,11 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             </Row>
             <Row label="Default model for the CLI">{modelSelect("cli_default_model", "Default model for the CLI")}</Row>
             <Row label="Default model for the API" hint="Used when a request names no model.">{modelSelect("api_default_model", "Default model for the API")}</Row>
+            <Row label="Thinking in new chats" hint="For models that can think; others ignore it. Longer is better for hard questions, but slower. You can change it in each chat with Think. A model that always thinks uses Medium when this is Off.">
+              <select aria-label="Thinking in new chats" value={t("new_chat_thinking") || "off"} onChange={(e) => set("new_chat_thinking", e.target.value)} className={fieldCls}>
+                {["Off", "Low", "Medium", "High"].map((x) => <option key={x} value={x.toLowerCase()}>{x}</option>)}
+              </select>
+            </Row>
             <h3 className="mt-6 mb-1 text-sm font-semibold">Loading and memory</h3>
             <Row label="Keep the model loaded while Hey runs" hint="The model you used last stays in RAM, also when Hey is hidden in the tray. It unloads when you quit Hey, unload it yourself, or use another model."><Switch label="Keep the model loaded while Hey runs" on={p.idle_unload_minutes === 0} onChange={(on) => set("idle_unload_minutes", on ? "never" : "5")} /></Row>
             {p.idle_unload_minutes !== 0 && <Row label="Unload the model after" hint="Minutes without use (1–120), when no Hey window is open. Frees the RAM."><Field label="Unload after minutes" width="w-24" value={t("idle_unload_minutes")} onSave={(v) => set("idle_unload_minutes", v)} /></Row>}

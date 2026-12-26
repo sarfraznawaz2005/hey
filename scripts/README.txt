@@ -68,12 +68,14 @@ The first question starts the engine in the background. It unloads the model aft
 5 minutes with no use, and stops 1 minute later.
 
 Selected text: select text in any app (browser, mail, PDF, editor) and press Ctrl+Alt+H.
-The quick window opens with the text. Click Explain, Rewrite or Translate to, or type your
-own question. What you copied before stays in the clipboard. Change the key, or turn it
+The quick window opens with the text and a menu: answer, improve, explain, summarize, make
+detailed, key points, autocomplete, fix grammar, translate. Click one or press its number,
+or type your own question. What you copied before stays in the clipboard. Change the key, or turn it
 off, in Settings > General.
 
 Thinking: "Think" under the message box is Off, Low, Medium or High. Longer is better for
-hard questions, but slower. In the terminal: --think, or --effort low|medium|high.
+hard questions, but slower. New chats start with Off; change that in Settings > Models.
+In the terminal: --think, or --effort low|medium|high.
 
 API for other apps (OpenAI format): http://127.0.0.1:4747/v1
 If another app already uses port 4747, Hey takes a free one and tells you the new address.

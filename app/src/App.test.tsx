@@ -1366,8 +1366,40 @@ describe("desktop chat", () => {
     await screen.findByRole("button", { name: "Explain" });
     fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "which language?" } });
     expect(screen.queryByRole("button", { name: "Explain" })).toBeNull();
+    // The numbers of the menu.
+    cleanup();
+    render(<App />);
+    act(() => store.events["hey://selection"]("Hola"));
+    const names = within(await screen.findByRole("group", { name: "What to do with the text" })).getAllByRole("button").map((b) => b.textContent!.replace(/\s+/g, ""));
+    expect(names).toEqual(["1Answer", "2Improve", "3Explain", "4Summarize", "5MakeDetailed", "6ListKeyPoints", "7Autocomplete", "8FixGrammar&Spelling", "9Translateto"]);
+    const n = store.bodies.length;
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "8" });
+    await waitFor(() => expect(store.bodies).toHaveLength(n + 1));
+    expect(JSON.stringify(store.bodies.at(-1))).toContain("Correct the grammar and spelling");
     act(() => store.events["hey://selection"](""));
     expect(await screen.findByText("No selected text was found.")).toBeTruthy();
+  });
+
+  it("a new chat starts with the thinking level from Settings; an own choice and old chats stay", async () => {
+    store.prefs = { new_chat_thinking: "high" };
+    store.chats.push({ id: 99, title: "Old", model: "moe", system_prompt: null, params: {}, thinking: null, pinned: false, created_at: 1, updated_at: 1 } as Chat);
+    render(<App />);
+    const think = () => screen.getByRole("combobox", { name: "Thinking" }) as HTMLSelectElement;
+    await waitFor(() => expect(think().value).toBe("high"));
+    await sendText("hard question");
+    await screen.findByText("Answer number 1");
+    expect(store.bodies[0]).toMatchObject({ reasoning_effort: "high" });
+    expect(store.chats.at(-1)).toMatchObject({ thinking: true, params: { reasoning_effort: "high" } });
+    await waitFor(() => expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Old" }));
+    await waitFor(() => expect(think().value).toBe("off"));
+    fireEvent.click(screen.getByRole("button", { name: /New chat/ }));
+    await waitFor(() => expect(think().value).toBe("high"));
+    fireEvent.change(think(), { target: { value: "off" } });
+    await waitFor(() => expect(think().value).toBe("off"));
+    await sendText("easy question");
+    await screen.findByText("Answer number 2");
+    expect(store.bodies[1]).toMatchObject({ chat_template_kwargs: { enable_thinking: false } });
   });
 
   it("edit and resend replaces the question and the answer", async () => {

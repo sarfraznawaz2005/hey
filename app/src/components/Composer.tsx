@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUp, Brain, Check, ChevronDown, FileText, FolderOpen, Globe, ImagePlus, Loader2, Mic, MoreHorizontal, Paperclip, SlidersHorizontal, Square, TriangleAlert, Wrench, X } from "lucide-react";
+import { ArrowUp, Brain, Check, ChevronDown, CircleHelp, ClipboardList, FileText, FolderOpen, Globe, ImagePlus, Key, Languages, Lightbulb, Loader2, Mic, MoreHorizontal, Paperclip, PenLine, SlidersHorizontal, Sparkles, SpellCheck, Square, TriangleAlert, Wrench, X } from "lucide-react";
 import { attachFile, formulasReady, onEvent, stopAttach, tools, voice, type Attachment, type VoiceInfo } from "../lib/api";
 import { clock, insertAt } from "../lib/voice";
 import { DropdownMenu } from "radix-ui";
@@ -11,15 +11,29 @@ import { cn } from "../lib/cn";
 import { slowDense } from "../lib/hf";
 
 const PICKED = "Selected text";
+const TRANSLATE = "Translate to";
+/** What Hey can do with the selected text of another app (PLAN 80). The number key is the place in this list. */
+const ACTIONS: [typeof Brain, string, string][] = [
+  [CircleHelp, "Answer", "Answer this text. If it asks a question, answer it. If it is a message to me, write my reply."],
+  [Sparkles, "Improve", "Improve this text: make it clear, correct and nice to read. Keep every fact and the language, and add nothing new. Answer only with the new text."],
+  [Lightbulb, "Explain", "Explain this text in simple words."],
+  [ClipboardList, "Summarize", "Summarize this text in one to three short sentences, in the language of the text. Answer only with the summary."],
+  [FileText, "Make Detailed", "Write a longer version of this text, about twice as long. Explain each point more, in the language of the text. Do not invent names, numbers or events. Answer only with the new text."],
+  [Key, "List Key Points", "List the key points of this text as short bullet points, in the language of the text."],
+  [PenLine, "Autocomplete", "Continue this text from where it ends, in the same language and style, with one short paragraph. Answer only with the new part."],
+  [SpellCheck, "Fix Grammar & Spelling", "Correct the grammar and spelling mistakes in this text. Keep every sentence, every detail and the language. Answer only with the corrected text."],
+  [Languages, TRANSLATE, ""], // the language comes from the choice next to it
+];
 /** A formula in the text of a picture. "$5 and $6" is money. */
 const FORMULA = /\$+[^$\n]*[\\^_][^$\n]*\$+/;
 const LANGUAGES = ["English", "Urdu", "Hindi", "Arabic", "Spanish", "French", "German", "Portuguese", "Italian", "Turkish", "Russian", "Chinese", "Japanese"];
-/** The language of Windows, for example "Spanish". */
+/** The first choice for Translate: the language of Windows, for example "Spanish". With an English Windows: Urdu (user choice). */
 const homeLanguage = () => {
+  const code = navigator.language.split("-")[0];
   try {
-    return new Intl.DisplayNames(["en"], { type: "language" }).of(navigator.language.split("-")[0]) ?? "English";
+    return (code !== "en" && new Intl.DisplayNames(["en"], { type: "language" }).of(code)) || "Urdu";
   } catch {
-    return "English";
+    return "Urdu";
   }
 };
 /** Same format as an attached text file. About 5,000 tokens is the most a small PC reads in a useful time. */
@@ -248,7 +262,8 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy
     setFiles([{ name: PICKED, kind: "text", content: pickedBlock(picked.text) }]);
   }, [picked]);
   const [lang, setLang] = useState(() => localStorage.getItem("hey.translateTo") ?? homeLanguage());
-  const act = (what: string) => { setText(""); setFiles([]); onSend(`${files[0].content}\n\n${what}`); };
+  const act = (what: string) => { setText(""); setFiles([]); onSend(`${files[0].content}\n\n${what || `Translate this text to ${lang}. Answer only with the translation.`}`); };
+  const menu = files.length === 1 && files[0].name === PICKED && !text;
   const content = () => [...files.map((f) => f.content), text.trim()].filter(Boolean).join("\n\n");
   useEffect(() => {
     const c = content();
@@ -305,14 +320,20 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy
           Is there maths in the picture? Powers and fractions can be wrong. <button className="underline" onClick={() => onSetup("Images")}>Get the formula reader</button>
         </p>
       )}
-      {files.length === 1 && files[0].name === PICKED && !text && (
-        <div aria-label="What to do with the text" role="group" className="mb-1 flex flex-wrap items-center gap-1.5 px-1">
-          <Button disabled={busy || !model} onClick={() => act("Explain this text in simple words.")}>Explain</Button>
-          <Button disabled={busy || !model} onClick={() => act("Rewrite this text so it is clear and correct. Keep its language and its meaning. Answer only with the new text.")}>Rewrite</Button>
-          <Button disabled={busy || !model} onClick={() => act(`Translate this text to ${lang}. Answer only with the translation.`)}>Translate to</Button>
-          <select aria-label="Language" value={lang} onChange={(e) => { setLang(e.target.value); localStorage.setItem("hey.translateTo", e.target.value); }} className="h-8 rounded-lg bg-transparent px-1 text-sm hover:bg-hover">
-            {[...new Set([lang, ...LANGUAGES])].map((l) => <option key={l}>{l}</option>)}
-          </select>
+      {menu && (
+        <div aria-label="What to do with the text" role="group" className="mb-1 max-h-[55vh] overflow-y-auto px-1 text-sm">
+          {ACTIONS.map(([Icon, label, what], i) => (
+            <div key={label} className="flex items-center rounded-lg hover:bg-hover">
+              <button disabled={busy || !model} aria-keyshortcuts={`${i + 1}`} onClick={() => act(what)} className={cn("flex h-8 min-w-0 items-center gap-2.5 rounded-lg px-2 text-left disabled:opacity-45", label !== TRANSLATE && "flex-1")}>
+                <Icon size={15} className="shrink-0 text-muted" /> <span aria-hidden className="w-3 text-muted tabular-nums">{i + 1}</span> <span>{label}</span>
+              </button>
+              {label === TRANSLATE && (
+                <select aria-label="Language" value={lang} onChange={(e) => { setLang(e.target.value); localStorage.setItem("hey.translateTo", e.target.value); }} className="h-8 rounded-lg bg-transparent px-1 hover:bg-hover">
+                  {[...new Set([lang, ...LANGUAGES])].map((l) => <option key={l}>{l}</option>)}
+                </select>
+              )}
+            </div>
+          ))}
         </div>
       )}
       {reading > 0 && <p role="status" className="flex items-center gap-1.5 px-2 pb-1 text-xs text-muted"><Loader2 size={13} className="animate-spin" /> {page ? <>Reading page {page.page} of {page.pages}… <button className="text-accent underline" onClick={() => { stopAttach().catch(() => {}); }}>Stop and use the pages so far</button></> : "Reading the file…"}</p>}
@@ -349,6 +370,11 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy
           }
         }}
         onKeyDown={(e) => {
+          if (menu && /^[1-9]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            e.preventDefault();
+            if (model && !busy && !e.repeat) act(ACTIONS[+e.key - 1][2]);
+            return;
+          }
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
             if (mic?.state === "rec") stopMic(); // Enter stops the recording; the text is not sent

@@ -8,7 +8,7 @@ Local AI app for Windows. It runs MoE models on your own PC: on the processor, o
 |---|---|---|
 | Desktop | Start `Hey.exe` | Chats, files, pictures, models, settings |
 | Quick window | Click the tray icon | A fast question while you work |
-| Selected text | Select text in any app, press **Ctrl+Alt+H** | Explain, rewrite or translate it |
+| Selected text | Select text in any app, press **Ctrl+Alt+H** | Answer, improve, explain, summarize, fix or translate it |
 | Terminal | `hey how does rain form` | Scripts, files, tasks on this PC |
 | API | `http://127.0.0.1:4747/v1` (OpenAI format) | Your other apps |
 | Phone | A chat app that calls the API | The PC's model on Android |
@@ -20,7 +20,7 @@ Local AI app for Windows. It runs MoE models on your own PC: on the processor, o
 - Type and press Enter. Shift+Enter makes a new line, Esc stops the answer.
 - Attach files with the paperclip, or drop or paste them: text, code, csv, json, pdf, docx, pictures. Scanned PDFs work too: the Hey window reads the pages like pictures (about 5 seconds per page, more with many formulas, at most 40 pages). A model that cannot see gets the text in the picture. For maths and physics pictures, first download the formula reader (Settings > Images > Read formulas in pictures, 200 MB): it reads powers, fractions and integrals. Click "Text read from the image" to check them before you send.
 - Globe: web search (on by default). Hey answers after one search; the "Look deeper" button below that answer opens web pages for a fuller one. Wrench: the model can use files and PowerShell; it asks before it runs a command or deletes something.
-- "Think": how long the model thinks first: Off, Low, Medium, High. Longer is better for hard questions, but slower.
+- "Think": how long the model thinks first: Off, Low, Medium, High. Longer is better for hard questions, but slower. New chats start with Off; change that in Settings > Models > Thinking in new chats.
 - Role: in a new chat, pick saved instructions, for example "Translator". Make one with "Make a role…" or in Chat settings.
 - **Preview** on an HTML or SVG code block shows the page at once. It runs in a closed box: no internet, no files.
 - Speaker under an answer: a Windows voice on this PC reads it. Click again to stop.
@@ -35,7 +35,7 @@ Local AI app for Windows. It runs MoE models on your own PC: on the processor, o
 
 1. Select text in any app: browser, mail, PDF, editor.
 2. Press **Ctrl+Alt+H**. The quick window opens with the text.
-3. Click Explain, Rewrite or Translate to, or type your own question about it.
+3. Click a choice in the menu, or press its number: 1 Answer, 2 Improve, 3 Explain, 4 Summarize, 5 Make Detailed, 6 List Key Points, 7 Autocomplete, 8 Fix Grammar & Spelling, 9 Translate to (choose the language next to it). Or type your own question about the text.
 
 What you copied before stays in the clipboard. Change the key, or turn it off, in Settings > General > Selected text hotkey.
 
@@ -94,7 +94,7 @@ Away from home: install [Tailscale](https://tailscale.com) on the PC and the pho
 - Tray icon (click = quick window, right click = menu; "Open in full window" or the menu opens the full window), the quick window, window leases, Quit.
   - `Hey.exe --tray` starts hidden in the tray. A second `Hey.exe` shows the first one.
   - The quick window snaps into the bottom-right corner (taskbar bottom or right), can be resized, and remembers its size (`%APPDATA%\Hey\quick-window.json`).
-  - Settings: `hey config set close_to_tray false` (the close button quits), `hey config set global_hotkey Alt+Space` (off by default). Select text in any app and press Ctrl+Alt+H: Hey explains, rewrites or translates it (`selection_hotkey`, `none` = off).
+  - Settings: `hey config set close_to_tray false` (the close button quits), `hey config set global_hotkey Alt+Space` (off by default). Select text in any app and press Ctrl+Alt+H: a menu shows what Hey can do with it (`selection_hotkey`, `none` = off).
   - Models page > **Test**: 8 short tasks show if a model works well on this PC (about 1 to 3 minutes).
 - Models page ("Models" at the bottom left of the full window): installed models with facts, speed and last use; Load, Unload, Chat, rename, CLI/API default, Show in folder, Delete (Recycle Bin). Suggested models (`app\src\lib\catalog.ts`, sizes live from Hugging Face), Hugging Face search, any URL.
   - The engine owns all downloads: `<file>.part` + `<file>.part.json`, Range resume, size + SHA-256 check, then rename. Unfinished downloads continue when the engine starts (`auto_resume_downloads`).
