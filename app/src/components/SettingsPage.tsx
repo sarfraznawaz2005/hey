@@ -327,7 +327,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             <EngineBuilds />
             <EngineCompare />
             <Row label="CPU threads" hint="auto = physical cores (best on most PCs), or 1–64."><Field label="CPU threads" width="w-24" value={p.threads === 0 ? "auto" : t("threads")} onSave={(v) => set("threads", v)} /></Row>
-            <Row label="Use the graphics card" hint={gpu ? `In use: ${gpu}. Turn it off if models do not load or Hey stops.` : "Used when this PC has a real graphics card. Built-in graphics are slower than the processor, so Hey does not use them."}><Switch label="Use the graphics card" on={b("gpu")} onChange={(on) => set("gpu", on)} /></Row>
+            <Row label="Use the graphics card" hint={gpu ? `In use: ${gpu}. Turn it off if models do not load or Hey stops.` : "On by itself when this PC has a dedicated graphics card with 4 GB or more. Built-in graphics are slower than the processor, so Hey never uses them."}><Switch label="Use the graphics card" on={(p.gpu as boolean | null) ?? !!gpu} onChange={(on) => set("gpu", on)} /></Row>
             <Row label="Load time limit" hint="Seconds a model may take to load (10–3600)."><Field label="Load time limit" width="w-24" value={t("load_timeout_secs")} onSave={(v) => set("load_timeout_secs", v)} /></Row>
             <Row label="Engine logs"><Button onClick={() => prefs.openDir("logs")}>Open logs folder</Button></Row>
           </>

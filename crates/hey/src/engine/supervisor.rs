@@ -63,10 +63,14 @@ pub(super) fn watch(
     job
 }
 
+/// MiB. A "4 GB" card can report a little less. Smaller cards hold too little of a model to help.
+const GOOD_CARD: u64 = 3800;
+
 /// Names and free memory (bytes) of the dedicated cards in `llama-server -v --list-devices`.
 /// Built-in graphics (`uma: 1`) do not count: an Intel UHD 620 was 3 times slower than its CPU (PLAN 32).
-fn cards(out: &str) -> Option<(String, u64)> {
-    let (mut names, mut free) = (vec![], 0);
+/// `any`: the user turned the card on, so a small one counts too.
+fn cards(out: &str, any: bool) -> Option<(String, u64)> {
+    let (mut names, mut free, mut good) = (vec![], 0, any);
     for l in out.lines().filter(|l| l.contains("| uma: 0 |")) {
         // "... ggml_vulkan: 0 = NVIDIA GeForce RTX 3070 (NVIDIA) | uma: 0 | ..."
         let Some((n, rest)) = l
@@ -77,25 +81,25 @@ fn cards(out: &str) -> Option<(String, u64)> {
         };
         // "  Vulkan0: NVIDIA GeForce RTX 3070 (8192 MiB, 7500 MiB free)"
         let start = format!("Vulkan{n}: ");
-        free += out
+        let (total, left) = out
             .lines()
             .find_map(|d| d.trim().strip_prefix(&start))
             .and_then(|d| {
-                d.strip_suffix(" MiB free)")?
-                    .rsplit(' ')
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
+                let (d, left) = d.strip_suffix(" MiB free)")?.rsplit_once(" MiB, ")?;
+                let total = d.rsplit('(').next()?;
+                Some((total.parse::<u64>().ok()?, left.parse::<u64>().ok()?))
             })
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
+        free += left;
+        good |= total >= GOOD_CARD;
         let name = rest.split(" | ").next().unwrap_or(rest);
         names.push(name.rsplit_once(" (").map_or(name, |(a, _)| a));
     }
-    (!names.is_empty()).then(|| (names.join(" + "), free << 20))
+    (good && !names.is_empty()).then(|| (names.join(" + "), free << 20))
 }
 
 /// Runs in its own process with a time limit, so a bad graphics driver cannot stop Hey.
-async fn find_cards(exe: &std::path::Path) -> Option<(String, u64)> {
+async fn find_cards(exe: &std::path::Path, any: bool) -> Option<(String, u64)> {
     let run = Command::new(exe)
         .args(["-v", "--list-devices"])
         .stdin(std::process::Stdio::null())
@@ -110,6 +114,7 @@ async fn find_cards(exe: &std::path::Path) -> Option<(String, u64)> {
         &[o.stdout, o.stderr]
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .join("\n"),
+        any,
     )
 }
 
@@ -126,8 +131,9 @@ async fn spawn(e: &Arc<Engine>) -> Result<(Child, Option<Job>), String> {
     let models_dir = e.settings().models_dir();
     // The release zip has no models folder, and llama-server does not start without it.
     let _ = std::fs::create_dir_all(&models_dir);
-    let gpu = if e.settings().gpu {
-        find_cards(&exe).await
+    let want = e.settings().gpu;
+    let gpu = if want != Some(false) {
+        find_cards(&exe, want == Some(true)).await
     } else {
         None
     };
@@ -290,12 +296,16 @@ mod tests {
     #[test]
     fn only_dedicated_cards_count() {
         let intel = "0.00 D ggml_vulkan: 0 = Intel(R) UHD Graphics 620 (Intel Corporation) | uma: 1 | fp16: 1\nAvailable devices:\n  Vulkan0: Intel(R) UHD Graphics 620 (16305 MiB, 15537 MiB free)\n";
-        assert_eq!(cards(intel), None);
-        assert_eq!(cards("Available devices:\n  (none)\n"), None);
+        assert_eq!(cards(intel, true), None);
+        assert_eq!(cards("Available devices:\n  (none)\n", true), None);
         let both = "0.00 D ggml_vulkan: 0 = Intel(R) UHD Graphics 620 (Intel Corporation) | uma: 1 | fp16: 1\r\n0.00 D ggml_vulkan: 1 = NVIDIA GeForce RTX 3070 Laptop GPU (NVIDIA) | uma: 0 | fp16: 1\r\nAvailable devices:\r\n  Vulkan0: Intel(R) UHD Graphics 620 (16305 MiB, 15537 MiB free)\r\n  Vulkan1: NVIDIA GeForce RTX 3070 Laptop GPU (8192 MiB, 7500 MiB free)\r\n";
         assert_eq!(
-            cards(both),
+            cards(both, false),
             Some(("NVIDIA GeForce RTX 3070 Laptop GPU".into(), 7500 << 20))
         );
+        // A small card only when the user turned it on.
+        let small = both.replace("8192 MiB, 7500", "2048 MiB, 1900");
+        assert_eq!(cards(&small, false), None);
+        assert_eq!(cards(&small, true).unwrap().1, 1900 << 20);
     }
 }

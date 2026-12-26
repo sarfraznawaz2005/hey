@@ -17,8 +17,8 @@ pub struct Settings {
     pub default_ctx: u32,
     /// 0 = auto (physical cores).
     pub threads: u32,
-    /// Use a real graphics card when the PC has one (built-in graphics are never used).
-    pub gpu: bool,
+    /// Use a dedicated graphics card (built-in graphics are never used). None = only a good one, see `cards`.
+    pub gpu: Option<bool>,
     pub lock_model: bool,
     pub load_anyway: bool,
     pub strict_mode: bool,
@@ -152,7 +152,7 @@ impl Default for Settings {
             load_timeout_secs: 300,
             default_ctx: 8192,
             threads: 0,
-            gpu: true,
+            gpu: None,
             lock_model: false,
             load_anyway: false,
             strict_mode: false,
@@ -431,6 +431,7 @@ impl Settings {
         let v = value.trim();
         let new: serde_json::Value = match kind {
             Kind::Bool => match v.to_ascii_lowercase().as_str() {
+                "auto" if key == "gpu" => serde_json::Value::Null,
                 "true" | "on" | "yes" | "1" => true.into(),
                 "false" | "off" | "no" | "0" => false.into(),
                 _ => return Err(format!("{key} must be true or false, got '{v}'.")),
@@ -507,7 +508,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("load_timeout_secs", "10-3600"),
     ("default_ctx", "512-1048576"),
     ("threads", "1-64, or auto"),
-    ("gpu", "true/false (use a real graphics card)"),
+    (
+        "gpu",
+        "true/false, or auto (a dedicated graphics card with 4 GB or more)",
+    ),
     ("lock_model", "true/false"),
     ("load_anyway", "true/false"),
     ("strict_mode", "true/false"),
@@ -847,6 +851,11 @@ mod tests {
         assert!(s.set_key("global_hotkey", "Q").is_err());
         s.set_key("global_hotkey", "Alt+Space").unwrap();
         assert_eq!(s.global_hotkey.as_deref(), Some("Alt+Space"));
+        assert_eq!(s.gpu, None);
+        s.set_key("gpu", "off").unwrap();
+        assert_eq!(s.gpu, Some(false));
+        s.set_key("gpu", "auto").unwrap();
+        assert_eq!(s.gpu, None);
         s.set_key("global_hotkey", "none").unwrap();
         assert_eq!(s.global_hotkey, None);
     }
