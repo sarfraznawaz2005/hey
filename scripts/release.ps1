@@ -1,4 +1,4 @@
-# The whole release (PLAN 43): checks, version, build, zip, notes, then after a "y": commit, push, GitHub release.
+# The whole release (PLAN 43): checks, version, build, zip, notes, commit, push, GitHub release. No question after the version (user choice).
 # Before the "y" nothing leaves this PC, and every stop puts the old version number back.
 param([string]$Version)
 . "$PSScriptRoot\common.ps1"
@@ -75,11 +75,9 @@ if ($bad) { Remove-Item -Force $zip; Stop-Release "These files must not be in th
 $notes = "$dist\notes-$Version.md"
 $say = New-Notes $notes
 
-Write-Host "`nHey $Version is ready, but not published yet." -ForegroundColor Green
-Write-Host "  Try it:  $dist\Hey\Hey.exe"
+Write-Host "`nHey $Version is ready." -ForegroundColor Green
 Write-Host ("  Zip:     $zip ({0:N0} MB)" -f ((Get-Item $zip).Length / 1MB))
-Write-Host "  Notes:   $notes (change and save them now if you want)`n`n$say`n"
-if ((Read-Host "Publish Hey $Version for all users now? (y/N)") -ne 'y') { Stop-Release "Stopped by you. Run release.bat again with $Version when you are ready." }
+Write-Host "  Notes:   $notes`n`n$say`n"
 
 Write-Host '== Publish' -ForegroundColor Cyan
 git add -A

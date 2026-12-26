@@ -146,7 +146,7 @@ Windows 10 or 11 (64-bit) and a model; Hey offers one at the first start. The zi
 | `run.bat engine` | Dev engine only, in this window (Ctrl+C stops it). It prints the API address. |
 | `run.bat how does rain form` | Dev CLI. Same as `hey how does rain form`, with dev settings. |
 | `build.bat` | Tests, release build, portable folder `dist\Hey\`, smoke check. Never deletes `dist\Hey\models\`. |
-| `release.bat` | The whole release: asks for the new version, tests, builds, makes `dist\Hey-<version>-windows-x64.zip` (no models or user files), and Claude Code writes the notes from the commits since the last release. Then it asks "Publish?"; after `y` it commits, pushes and makes the GitHub release. Needs `gh auth login` once. |
+| `release.bat` | The whole release: asks for the new version, tests, builds, makes `dist\Hey-<version>-windows-x64.zip` (no models or user files), and Claude Code writes the notes from the commits since the last release. Then it commits, pushes and makes the GitHub release, without another question. Needs `gh auth login` once. |
 
 Both call `scripts\run.ps1` / `scripts\build.ps1`. Needs Rust (MSVC) and Node.js. They run `npm ci` in `app\` only when `package-lock.json` changed.
 
