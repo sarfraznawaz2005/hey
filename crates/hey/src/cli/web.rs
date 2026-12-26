@@ -33,6 +33,16 @@ impl Default for Web {
 }
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
+/// Pages are asked for with an honest name first (PLAN 78): many sites notice a program that says it is Chrome.
+const NAME: &str = "DesktopAssistant/1.0";
+const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+/// The Chrome version of the second try. Real Chrome gets a new number every 2 weeks; a fixed one gets too old, so
+/// it counts up every 3 weeks from a known release (159 on 2026-12-08) and stays at or behind the real one.
+fn chrome_major(unix_secs: u64) -> u64 {
+    159 + unix_secs.saturating_sub(1_796_688_000) / (3 * 7 * 86_400)
+}
+/// A page with less text than this can be a "turn on JavaScript" page.
+const THIN: usize = 400;
 /// Pages bigger than this are cut while reading (the tool result is cut to 20 KB later).
 const MAX_BODY: usize = 2 << 20;
 
@@ -160,20 +170,62 @@ impl Web {
         let text_kind = |k: &str| {
             k.is_empty() || k.starts_with("text/") || k.contains("json") || k.contains("xml")
         };
-        let (url, kind, body, _) = self.get(url, MAX_BODY, "a text page", text_kind).await?;
-        let text = String::from_utf8_lossy(&body);
-        let out = if kind.contains("html") || text.trim_start().starts_with('<') {
-            page_text(&text)
-        } else {
-            text.into_owned()
+        let read = |kind: &str, body: &[u8]| {
+            let text = String::from_utf8_lossy(body);
+            if kind.contains("html") || text.trim_start().starts_with('<') {
+                (page_text(&text), true)
+            } else {
+                (text.into_owned(), false)
+            }
         };
+        let first = self.get(url, MAX_BODY, "a text page", text_kind).await;
+        let (mut url, kind, body, _) = first.map_err(|e| match refused(&e) {
+            true if e.contains("answered HTTP") => {
+                format!("{e} It does not let programs in. Use another source.")
+            }
+            _ => e,
+        })?;
+        let (mut out, html) = read(&kind, &body);
+        if html && out.trim().chars().count() < THIN {
+            let again = self
+                .get_as(true, url.as_str(), MAX_BODY, "a text page", text_kind)
+                .await;
+            if let Ok((u, kind, body, _)) = again {
+                let more = read(&kind, &body).0;
+                if more.len() > out.len() {
+                    (url, out) = (u, more);
+                }
+            }
+            // A big page with almost no text is only a frame for a script (Reddit).
+            let left = out.trim().chars().count();
+            if left < THIN && (human_check(&out) || (left < 60 && body.len() > 2000)) {
+                return Err(format!(
+                    "Error: {url} does not let programs in. Use another source."
+                ));
+            }
+        }
         Ok(format!("{url}\n\n{}", useful(out.trim(), about, PAGE)))
+    }
+
+    /// `get_as` with the honest name, and when the site refuses it, once more as a current Chrome.
+    pub async fn get(
+        &self,
+        url: &str,
+        max: usize,
+        what: &str,
+        ok: impl Fn(&str) -> bool + Copy,
+    ) -> Result<(reqwest::Url, String, Vec<u8>, bool), String> {
+        match self.get_as(false, url, max, what, ok).await {
+            Err(e) if refused(&e) => self.get_as(true, url, max, what, ok).await,
+            r => r,
+        }
     }
 
     /// Downloads at most `max` bytes (true = cut there) of a public http(s) address whose
     /// content type passes `ok` (`what` names the kind in the error). Every redirect hop is checked against `allow`.
-    pub async fn get(
+    async fn get_as(
         &self,
+        chrome: bool,
         url: &str,
         max: usize,
         what: &str,
@@ -210,12 +262,24 @@ impl Web {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|e| e.to_string())?;
-            let mut r = client
+            let mut req = client
                 .get(url.clone())
-                .header("User-Agent", UA)
-                .send()
-                .await
-                .map_err(|e| format!("Error: cannot open {url}: {e}"))?;
+                .header("Accept", ACCEPT)
+                .header("Accept-Language", "en-US,en;q=0.9");
+            if chrome {
+                let v = chrome_major(crate::engine::unix_now());
+                req = req
+                    .header("User-Agent", format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v}.0.0.0 Safari/537.36"));
+            } else {
+                req = req.header("User-Agent", NAME);
+            }
+            let mut r = req.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    format!("Error: {url} did not answer in time.")
+                } else {
+                    format!("Error: cannot open {url}: {e}")
+                }
+            })?;
             if r.status().is_redirection() {
                 let to = r
                     .headers()
@@ -253,6 +317,31 @@ impl Web {
         }
         Err("Error: too many redirects.".into())
     }
+}
+
+/// The site was reached but said no, or cut the connection: another name can help.
+fn refused(e: &str) -> bool {
+    e.starts_with("Error: cannot open ")
+        || [401, 403, 406, 429, 503]
+            .iter()
+            .any(|c| e.ends_with(&format!("answered HTTP {c}.")))
+}
+
+/// The words of a "show that you are human" page. Hey does not try to get around it.
+fn human_check(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "just a moment",
+        "client challenge",
+        "prove your humanity",
+        "security verification",
+        "are you a robot",
+        "enable javascript",
+        "enable js",
+        "captcha",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
 }
 
 async fn post_json(req: reqwest::RequestBuilder, body: Value) -> Result<Value, String> {
@@ -797,6 +886,82 @@ mod tests {
         // A bad Exa key falls through to Tavily.
         w.exa_key = Some("bad".into());
         assert!(w.search("rust", 5).await.unwrap().contains("Tavily hit"));
+    }
+
+    #[test]
+    fn the_chrome_number_goes_up_with_time() {
+        assert_eq!(chrome_major(0), 159);
+        assert_eq!(chrome_major(1_796_688_000), 159);
+        assert_eq!(chrome_major(1_796_688_000 + 52 * 7 * 86_400), 159 + 17);
+    }
+
+    #[tokio::test]
+    async fn a_refused_page_is_tried_as_chrome_and_a_human_check_is_an_error() {
+        use axum::http::{HeaderMap, StatusCode};
+        let chrome = |h: &HeaderMap| h["user-agent"].to_str().unwrap().contains("Chrome/");
+        let html = || [(header::CONTENT_TYPE, "text/html")];
+        let long = format!("<p>{}</p>", "real text ".repeat(60));
+        let (l1, l2) = (long.clone(), long.clone());
+        let a = serve(
+            Router::new()
+                .route(
+                    "/honest",
+                    get(move |h: HeaderMap| async move {
+                        if chrome(&h) {
+                            (StatusCode::FORBIDDEN, html(), String::new())
+                        } else {
+                            (StatusCode::OK, html(), long)
+                        }
+                    }),
+                )
+                .route(
+                    "/chrome",
+                    get(move |h: HeaderMap| async move {
+                        if chrome(&h) {
+                            (StatusCode::OK, html(), l1)
+                        } else {
+                            (StatusCode::FORBIDDEN, html(), String::new())
+                        }
+                    }),
+                )
+                .route(
+                    "/js",
+                    get(move |h: HeaderMap| async move {
+                        (
+                            html(),
+                            if chrome(&h) {
+                                l2
+                            } else {
+                                "<p>Please enable JavaScript</p>".into()
+                            },
+                        )
+                    }),
+                )
+                .route(
+                    "/human",
+                    get(move || async move { (html(), "<p>Prove your humanity</p>") }),
+                )
+                .route("/no", get(|| async { StatusCode::FORBIDDEN })),
+        )
+        .await;
+        let w = Web {
+            allow: |_| true,
+            ..Web::default()
+        };
+        for p in ["honest", "chrome", "js"] {
+            let r = w.fetch(&format!("{a}/{p}"), "").await;
+            assert!(
+                r.as_ref().is_ok_and(|t| t.contains("real text")),
+                "{p}: {r:?}"
+            );
+        }
+        for p in ["human", "no"] {
+            let r = w.fetch(&format!("{a}/{p}"), "").await.unwrap_err();
+            assert!(
+                r.starts_with("Error") && r.contains("does not let programs in"),
+                "{r}"
+            );
+        }
     }
 
     #[tokio::test]

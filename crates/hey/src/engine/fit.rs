@@ -71,6 +71,15 @@ pub fn raise(v: &Value, exact: Option<u64>, now: u32) -> Option<u32> {
         .filter(|c| *c > now)
 }
 
+/// Hey's own words inside a web answer (`ANSWER_NOW` and `DEEPER` in the app's tools.ts). No turn starts there: a cut
+/// would leave the pages without the question.
+fn own_words(m: &Value) -> bool {
+    m["content"].as_str().is_some_and(|t| {
+        t.starts_with("Answer my question now from these results")
+            || t.starts_with("Look deeper now:")
+    })
+}
+
 /// Leaves out old turns of `v` when the chat fills more than 3/4 of the context (the rest is for the answer).
 /// Returns the text for the user. The model must be loaded.
 pub async fn fit(e: &Engine, m: &Model, v: &mut Value, ctx: u32) -> Option<String> {
@@ -81,7 +90,7 @@ pub async fn fit(e: &Engine, m: &Model, v: &mut Value, ctx: u32) -> Option<Strin
     }
     let msgs = v["messages"].as_array()?;
     let starts: Vec<usize> = (0..msgs.len())
-        .filter(|&i| msgs[i]["role"] == "user")
+        .filter(|&i| msgs[i]["role"] == "user" && !own_words(&msgs[i]))
         .collect();
     if starts.len() < 2 {
         return None;
@@ -166,6 +175,22 @@ mod tests {
         // A picture is not counted by its file size.
         let pic = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x".repeat(500_000)}}]}]});
         assert_eq!(raise(&pic, None, 8192), None);
+    }
+
+    #[test]
+    fn a_web_answer_is_one_turn() {
+        // The app's own texts, so a change there fails here.
+        let ts = include_str!("../../../../app/src/lib/tools.ts");
+        let texts: Vec<&str> = (ts.split("role: \"user\"").skip(1))
+            .filter_map(|p| p.split_once("content: \"")?.1.split('"').next())
+            .collect();
+        assert_eq!(texts.len(), 2);
+        for t in texts {
+            assert!(own_words(&json!({"role": "user", "content": t})), "{t}");
+        }
+        assert!(!own_words(
+            &json!({"role": "user", "content": "Look deeper"})
+        ));
     }
 
     #[test]

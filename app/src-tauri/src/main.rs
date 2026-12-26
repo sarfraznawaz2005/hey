@@ -299,6 +299,7 @@ fn show_main(app: &AppHandle) {
         let _ = m.show();
         let _ = m.unminimize();
         let _ = m.set_focus();
+        let _ = app.emit_to("main", "hey://shown", ());
     }
 }
 

@@ -23,6 +23,7 @@ export const db = {
 /** This window ("main" or "quick") and the quick window commands (PLAN 8.2). */
 export const win = {
   label: () => getCurrentWindow().label,
+  visible: () => getCurrentWindow().isVisible(),
   hide: () => invoke<void>("quick_hide"),
   pin: (on: boolean) => invoke<void>("quick_pin", { on }),
   /** Opens a web link in the user's browser (http and https only). */

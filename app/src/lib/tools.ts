@@ -26,13 +26,14 @@ const KEEP = 6500; // characters: a whole web page (`PAGE` in web.rs) fits; the 
 export function shortSteps(msgs: Record<string, unknown>[]): Record<string, unknown>[] {
   // A stopped answer can end inside a round: a call without its result is not valid history.
   const last = msgs.findLastIndex((m) => m.tool_calls);
-  const whole = last < 0 || msgs.length - 1 - last === (msgs[last].tool_calls as unknown[]).length;
+  const whole = last < 0 || msgs.slice(last).filter((m) => m.role === "tool").length === (msgs[last].tool_calls as unknown[]).length;
   return (whole ? msgs : msgs.slice(0, last)).map((m) => {
     if (m.role === "tool") {
       const t = [...String(m.content)];
       return t.length > KEEP ? { ...m, content: `${t.slice(0, KEEP).join("")}… (cut)` } : m;
     }
-    const calls = m.tool_calls as { function: { arguments: string } }[];
+    const calls = m.tool_calls as { function: { arguments: string } }[] | undefined;
+    if (!calls) return m; // Hey's own words after a search (ANSWER_NOW, DEEPER)
     return { ...m, tool_calls: calls.map((c) => (c.function.arguments.length > 2000 ? { ...c, function: { ...c.function, arguments: "{}" } } : c)) };
   });
 }
@@ -95,6 +96,19 @@ export function netQuery(before: string, typed: string): string {
   if (!typed || [...typed].length > 300) return "";
   return [...(typed.length < 40 && (FOLLOW.test(typed) || typed.split(" ").length < 3) && before && before.length <= 160 ? `${before} ${typed}` : typed)].slice(0, 200).join("");
 }
+
+/** Quick web answer (PLAN 77). The model must answer after one search; a page costs a small PC a minute or more. Ling
+ *  opened pages anyway when this stood in the search result, and with `tool_choice: "none"` it wrote the call as text.
+ *  The first message is there because some templates want user and assistant in turns. They are saved with the steps.
+ *  fit.rs knows the start of both user texts: change them there too. */
+export const ANSWER_NOW = [
+  { role: "assistant", content: "I have the search results." },
+  { role: "user", content: "Answer my question now from these results: a short answer with the main facts, in the language of my question. Do not open pages. Name the sources." },
+];
+/** "Look deeper": comes after the quick answer, so the model reads only this and the new pages. */
+export const DEEPER = { role: "user" as const, content: "Look deeper now: open the best two pages from the results with web_fetch (if one does not open, open another), then answer my question again, more fully, in the language of my question. Name the sources." };
+/** The start of a search result that has results (`list` in web.rs). */
+export const FOUND = "Web results for ";
 
 export const MAX_STEPS = 20;
 

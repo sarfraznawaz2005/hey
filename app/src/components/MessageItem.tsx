@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Brain, ChevronDown, ChevronLeft, ChevronRight, Copy, Dices, Download, FastForward, FileText, Image as ImageIcon, Images, Info, Pencil, RefreshCw, Trash2, Volume2, VolumeX, X } from "lucide-react";
+import { Brain, ChevronDown, ChevronLeft, ChevronRight, Copy, Dices, Download, FastForward, FileText, Image as ImageIcon, Images, Info, Pencil, RefreshCw, Search, Trash2, Volume2, VolumeX, X } from "lucide-react";
 import { Markdown, CopyButton } from "./Markdown";
 import { Button, IconButton, Modal, Tip } from "./ui";
 import { images, savePicture, type ImageJob } from "../lib/api";
@@ -141,11 +141,13 @@ type Props = {
   onContinue: () => void;
   /** Answer again after reading the whole file. */
   onReadAll?: () => void;
+  /** Open web pages and answer again, after a quick web answer. */
+  onDeeper?: () => void;
   /** Make variations / a new seed for a picture in this message. */
   onPicture?: (prompt: string, opts: { n?: number }) => void;
 };
 
-export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwitch, onEdit, onDelete, onContinue, onReadAll, onPicture }: Props) {
+export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwitch, onEdit, onDelete, onContinue, onReadAll, onDeeper, onPicture }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const n = msg.versions.length;
 
@@ -208,6 +210,11 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
       {pictures.map((p) => <PictureCard key={p.file} pic={p} busy={busy} onPicture={onPicture} />)}
       {text ? <Markdown text={text} /> : streaming || failed || pictures.length ? null : <p className="text-sm text-muted italic">(empty answer)</p>}
       {streaming && text && <span className="ml-0.5 inline-block h-4 w-2 animate-pulse rounded-sm bg-ink/60 align-middle" aria-hidden />}
+      {isLast && !streaming && onDeeper && msg.stats?.quick && (
+        <Tip text="Hey opens web pages and writes a fuller answer. This can take some minutes. The quick answer stays.">
+          <Button className="mt-3" disabled={busy} onClick={onDeeper}><Search size={14} /> Look deeper</Button>
+        </Tip>
+      )}
       {!streaming && (
         <div className="mt-2 flex flex-wrap items-center gap-1 text-xs text-muted">
           {n > 1 && (

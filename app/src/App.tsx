@@ -14,7 +14,7 @@ import { fieldCls, Button, Confirm, gb, IconButton, itemCls, menuCls } from "./c
 import { ApiError, chatStream, connect, db, engineStatus, images, listModels, models as modelApi, onEvent, prefs, saveFile, tools, win, type ImageJob, type ImageModel, type ToolAsk } from "./lib/api";
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
-import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, offersSearch, shortSteps, type ToolCall, webDenied } from "./lib/tools";
+import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
 import { buildBody, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, timeLeft, titleFrom } from "./lib/chat";
 import { slowDense } from "./lib/hf";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
@@ -118,7 +118,7 @@ export default function App() {
   const [webOn, setWebOn] = useState(true);
   /** Read ahead (PLAN 35): on in Settings, this window is in front, and the long text in the message box. */
   const [ahead, setAhead] = useState(false);
-  const [front, setFront] = useState(() => document.hasFocus());
+  const [front, setFront] = useState(false);
   const [draftText, setDraftText] = useState("");
   /** The selected text of another app (PLAN 39). A new object each time, so the same text works twice. */
   const [picked, setPicked] = useState<{ text: string } | null>(null);
@@ -240,19 +240,21 @@ export default function App() {
   // Tray events and the other window: latest handlers via a ref, so the listeners subscribe once.
   const on = useRef({ newChat: () => {}, openChat: (_id: number) => {}, settings: () => {}, toast: (_t: string) => {}, selection: (_t: string) => {}, focus: () => {}, asked: () => {} });
   useEffect(() => {
+    // A hidden window can say that it has the focus (Hey started in the tray), so ask if it is visible too.
+    const look = () => void win.visible().then((v) => setFront(v && document.hasFocus()), () => {});
+    look();
     const subs = [
       onEvent("hey://new-chat", () => on.current.newChat()),
       onEvent<number>("hey://open-chat", (id) => on.current.openChat(id)),
       onEvent("hey://settings", () => on.current.settings()),
       onEvent<string>("hey://selection", (t) => on.current.selection(t)),
       onEvent<string>("hey://toast", (t) => on.current.toast(t)),
-      onEvent<string>("hey://hidden", (label) => { if (label === win.label()) stopReading(); }),
-      onEvent("hey://shown", () => inputRef.current?.focus()),
+      onEvent<string>("hey://hidden", (label) => { if (label === win.label()) { stopReading(); setFront(false); } }),
+      onEvent("hey://shown", () => { if (win.label() === "quick") inputRef.current?.focus(); look(); }),
       onEvent<ToolAsk>("hey://tool-ask", (a) => { showAsk(a); on.current.asked(); }),
     ];
     // Both windows share hey.db: show what the other window changed.
     const focus = () => on.current.focus();
-    const look = () => setFront(document.hasFocus());
     window.addEventListener("focus", focus);
     window.addEventListener("focus", look);
     window.addEventListener("blur", look);
@@ -349,16 +351,27 @@ export default function App() {
     return () => clearTimeout(t);
   }, [ahead, front, busy, view, onboard, usable, cur.chat.id, cur.chat.thinking, cur.chat.system_prompt, cur.chat.params, cur.msgs, draftText, toolsOn, webOn, imageModels.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function generate(chat: Chat, history: Message[], mode: Mode, loadAnyway = false) {
+  async function generate(chat: Chat, history: Message[], mode: Mode, loadAnyway = false, deeper = false) {
     toBottom();
     setError(null);
     setBanner(null);
     setWarnings([]);
-    const { body, sent, schemas, webOnly } = request(chat, history, mode.kind === "continue", loadAnyway);
+    // Look deeper: the same messages as a new question after the quick answer, so only the new pages are read. The quick
+    // answer stays on the screen until the new text comes.
+    const quickOld = deeper && mode.kind === "regen" ? mode.target : null;
+    const { body, sent, schemas, webOnly } = request(chat, quickOld ? [...history, quickOld, { ...quickOld, ...DEEPER, reasoning: null, stats: null }] : history, mode.kind === "continue", loadAnyway);
     const thinkOff = (body.chat_template_kwargs as { enable_thinking?: boolean } | undefined)?.enable_thinking === false;
     const tool_thought = (thinkOff && schemas.length > 0) || undefined;
-    const firstStep = sent.length;
+    const firstStep = quickOld ? sent.indexOf(quickOld.stats!.history![0]) : sent.length;
     const steps: string[] = [];
+    const offered = (name: string) => schemas.some((x) => (x as { function: { name: string } }).function.name === name);
+    if (quickOld) {
+      steps.push(...(quickOld.stats?.tools ?? []));
+      body.tool_choice = { type: "function", function: { name: "web_fetch" } };
+    }
+    // A long file is cut to the parts that fit the last message (quick.rs), so ANSWER_NOW must not come after one.
+    const mayQuick = webOnly && !deeper && offered("web_search") && !history.some((m) => m.role === "user" && splitAttachments(m.content).files.length);
+    let quickWeb = false, told = false;
     let failedCall = "", repeated = 0;
     const pics: { links: string; meta: ReturnType<typeof pictureMeta> }[] = [];
     const picText = () => pics.map((p) => p.links).join("\n");
@@ -397,16 +410,16 @@ export default function App() {
       timer = window.setTimeout(() => {
         timer = 0;
         painted = performance.now();
-        setLive((l) => ({ since: l?.since ?? Date.now(), notice: doing, picture: l?.picture, msg: { ...base, content: [picText(), prefix + content].filter(Boolean).join("\n\n"), reasoning: reasoning || null, stats: steps.length || note || tool_thought ? { note, tool_thought, tools: [...steps] } : null } }));
+        setLive((l) => ({ since: l?.since ?? Date.now(), notice: doing, picture: l?.picture, msg: { ...base, content: [picText(), prefix + (content || (quickOld?.content ?? ""))].filter(Boolean).join("\n\n"), reasoning: reasoning || null, stats: steps.length || note || tool_thought ? { note, tool_thought, tools: [...steps] } : null } }));
       }, Math.max(0, painted + gap - performance.now()));
     };
     let failed: { message: string; loadAnyway: boolean } | null = null;
-    setLive({ since: Date.now(), notice: null, msg: { ...base, content: prefix, reasoning: reasoning || null } });
+    setLive({ since: Date.now(), notice: null, msg: { ...base, content: quickOld?.content ?? prefix, reasoning: reasoning || null } });
     const warns: string[] = [];
     // Safety net (PLAN 69), once per answer: the model says it cannot search while web_search is offered. Then it must
     // search (`tool_choice`), and if its reply does not start with the search, Hey searches itself.
     const asked = history.filter((m) => m.role === "user").map((m) => splitAttachments(m.content).text);
-    const netQ = schemas.some((x) => (x as { function: { name: string } }).function.name === "web_search") ? netQuery(asked.at(-2) ?? "", asked.at(-1) ?? "") : "";
+    const netQ = offered("web_search") ? netQuery(asked.at(-2) ?? "", asked.at(-1) ?? "") : "";
     let net: boolean | null = netQ ? null : false; // null = the first sentence is not complete yet
     let mayOffer = !!netQ; // also once: "Would you like me to search?"
     let forced = false;
@@ -448,6 +461,7 @@ export default function App() {
         forced = false;
         delete body.tool_choice;
         if (!schemas.length || !calls.length) break;
+        quickWeb = false; // the model goes on by itself
         // One round of tool calls: run each (Rust asks the user when needed), send the results back.
         sent.push(callMessage(content, calls, reasoning.slice(thoughtFrom)));
         thoughtFrom = reasoning.length;
@@ -468,7 +482,7 @@ export default function App() {
             continue;
           }
           // Only tools this request offered run (the image tool is offered without the switches).
-          if (!schemas.some((x) => (x as { function: { name: string } }).function.name === c.name)) {
+          if (!offered(c.name)) {
             steps.push(`${c.name}: not offered`);
             sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: `The tool ${c.name} is not available in this chat.` });
             continue;
@@ -488,6 +502,10 @@ export default function App() {
           steps.push(r.summary || c.name); // the summary starts with the tool name
           sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: r.text });
           if (r.bad_args && ++badArgs >= 2) throw new Error(`The model sent bad tool arguments again, so Hey stopped. Last error: ${r.text}`);
+        }
+        if (mayQuick && !told && calls.length === calls.filter((c) => c.name === "web_search").length && sent.slice(-calls.length).some((m) => String(m.content).startsWith(FOUND))) {
+          sent.push(...ANSWER_NOW);
+          quickWeb = told = true;
         }
         content = "";
         doing = "Reading the result…";
@@ -514,7 +532,7 @@ export default function App() {
     }
     if (!nothing) lastUsed.current = chat.model;
     const error = failed && { message: failed.message, ram: failed.loadAnyway || undefined, more: mode.kind === "continue" || undefined };
-    const stats = { ...statsFrom(timings, usage, thinkMs, finish), ...(note && { note }), ...(tool_thought && reasoning && { tool_thought }), ...(steps.length ? { tool_steps: steps.length, tools: steps, history: shortSteps(sent.slice(firstStep)) } : {}), ...(pics.length ? { images: pics.map((p) => p.meta) } : {}), ...(error && { error }) };
+    const stats = { ...statsFrom(timings, usage, thinkMs, finish), ...(note && { note }), ...(tool_thought && reasoning && { tool_thought }), ...(quickWeb && content && { quick: true }), ...(steps.length ? { tool_steps: steps.length, tools: steps, history: shortSteps(sent.slice(firstStep)) } : {}), ...(pics.length ? { images: pics.map((p) => p.meta) } : {}), ...(error && { error }) };
     const v = { content, reasoning: reasoning || null, stats };
     let saved: Message | null = null;
     try {
@@ -876,6 +894,7 @@ export default function App() {
                   onDelete={() => (askDelete ? setMsgToDelete(m) : deleteMsg(m))}
                   onContinue={() => cont(m)}
                   onReadAll={() => readAll(m)}
+                  onDeeper={(webOn || toolsOn) && model?.capabilities.tools ? () => generate(chat, before(m), { kind: "regen", target: m }, false, true) : undefined}
                   onPicture={(prompt, opts) => makePicture(chat, prompt, opts, "", `${opts.n === 2 ? "Variations of" : "New seed"}: ${prompt}`)}
                 />
                 {m.stats?.error && live?.msg.id !== m.id && (i === shown.length - 1 || !m.content) && (

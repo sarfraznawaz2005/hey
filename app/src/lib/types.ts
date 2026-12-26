@@ -35,6 +35,8 @@ export type Stats = {
   tools?: string[];
   /** The tool calls and (cut) results of this answer as OpenAI messages: the next request shows them to the model. */
   history?: Record<string, unknown>[];
+  /** Written after one web search, without opening a page (PLAN 77): "Look deeper" shows. */
+  quick?: boolean;
   /** Pictures in this answer (PLAN 15.2): how each was made. */
   images?: { prompt: string; seed: number; steps: number; size: string; model: string; seconds: number | null; files: number }[];
   /** A picture made by a button (variations, new seed, regenerate): where it came from. */

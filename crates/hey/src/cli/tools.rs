@@ -593,6 +593,10 @@ pub struct Tools {
     /// Only web_search and web_fetch (no -x / wrench off, setting web_tools on).
     pub web_only: bool,
     last_search: String,
+    /// The addresses of the last search, and those Hey opened since: a page that does not open is replaced (PLAN 78).
+    results: Vec<String>,
+    opened: Vec<String>,
+    stand_ins: Vec<String>,
 }
 
 pub struct Outcome {
@@ -614,6 +618,9 @@ impl Tools {
             web: Default::default(),
             web_only: false,
             last_search: String::new(),
+            results: vec![],
+            opened: vec![],
+            stand_ins: vec![],
         }
     }
 
@@ -749,17 +756,27 @@ impl Tools {
             "get_system_info" => Ok(system_info(&self.root)),
             "web_search" => {
                 self.last_search = v["query"].as_str().unwrap_or("").to_string();
-                self.web
+                let r = self
+                    .web
                     .search(
                         v["query"].as_str().unwrap_or(""),
                         v["max_results"].as_u64().unwrap_or(5) as usize,
                     )
-                    .await
+                    .await;
+                self.results = (r.iter().flat_map(|t| t.lines()))
+                    .map(str::trim)
+                    .filter(|l| l.starts_with("http") && !l.contains(' '))
+                    .map(String::from)
+                    .collect();
+                self.opened.clear();
+                self.stand_ins.clear();
+                r
             }
             "web_fetch" => {
                 // Small models often leave `about` out: the last search says what the user wants.
-                let about = v["about"].as_str().unwrap_or(&self.last_search);
-                self.web.fetch(v["url"].as_str().unwrap_or(""), about).await
+                let about = v["about"].as_str().unwrap_or(&self.last_search).to_string();
+                self.open_page(v["url"].as_str().unwrap_or("").trim(), &about)
+                    .await
             }
             _ => unreachable!(),
         };
@@ -774,6 +791,46 @@ impl Tools {
             text: cap(text),
             bad_args: false,
         }
+    }
+
+    /// web_fetch. A search result that does not open is replaced by the next result (at most 2 tries): the model has
+    /// nothing to read otherwise, and asking it again costs a small PC many seconds.
+    async fn open_page(&mut self, url: &str, about: &str) -> Result<String, String> {
+        let key = |u: &str| u.trim_end_matches('/').to_string();
+        self.opened.push(key(url));
+        // The model can ask for a page that Hey gave it just now in place of another one.
+        let known = self.stand_ins.iter().position(|u| *u == key(url));
+        let first = match known {
+            Some(i) => {
+                self.stand_ins.remove(i);
+                Err("Error: the text of this page is already above.".to_string())
+            }
+            None => self.web.fetch(url, about).await,
+        };
+        let Err(e) = first else { return first };
+        if !self.results.iter().any(|u| key(u) == key(url)) {
+            return Err(e);
+        }
+        for _ in 0..2 {
+            let Some(next) =
+                (self.results.iter().find(|u| !self.opened.contains(&key(u)))).cloned()
+            else {
+                break;
+            };
+            self.opened.push(key(&next));
+            if let Ok(t) = self.web.fetch(&next, about).await {
+                self.stand_ins.push(key(&next));
+                let why = if known.is_some() {
+                    "is already above"
+                } else {
+                    "did not open"
+                };
+                return Ok(format!(
+                    "({url} {why}, so Hey opened another search result.)\n\n{t}"
+                ));
+            }
+        }
+        Err(e)
     }
 
     /// The safety check (TASK-037, PLAN 22). Err = the text the model gets instead of a result.
@@ -2466,5 +2523,40 @@ mod tests {
         assert!(o.bad_args && o.text.contains("there is no tool"));
         let o = t.call("read_file", "{not json", &mut |_| {}).await;
         assert!(o.bad_args && o.text.contains("not valid JSON"));
+    }
+
+    #[tokio::test]
+    async fn a_search_result_that_does_not_open_is_replaced_by_the_next() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let app = Router::new()
+            .route("/no", get(|| async { StatusCode::FORBIDDEN }))
+            .route("/two", get(|| async { "text two" }))
+            .route("/three", get(|| async { "text three" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let mut t = Tools::new(
+            std::env::temp_dir(),
+            false,
+            Default::default(),
+            Box::new(|_| Answer::No),
+        );
+        t.web.allow = |_| true;
+        // A pasted link: only the error.
+        let r = t.open_page(&format!("{a}/no"), "").await.unwrap_err();
+        assert!(r.contains("HTTP 403"), "{r}");
+        t.opened.clear();
+        t.results = ["no", "two", "three"].map(|p| format!("{a}/{p}")).to_vec();
+        let r = t.open_page(&format!("{a}/no/"), "").await.unwrap();
+        assert!(r.contains("did not open") && r.ends_with("text two"), "{r}");
+        // The model asked for both at once: not the same text again.
+        let r = t.open_page(&format!("{a}/two"), "").await.unwrap();
+        assert!(
+            r.contains("already above") && r.ends_with("text three"),
+            "{r}"
+        );
+        // Later, with other words, the page itself opens.
+        let r = t.open_page(&format!("{a}/two"), "other").await.unwrap();
+        assert!(r.starts_with(&a) && r.ends_with("text two"), "{r}");
     }
 }

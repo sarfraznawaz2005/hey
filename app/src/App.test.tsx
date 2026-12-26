@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies" | "offers", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies" | "offers", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -50,7 +50,8 @@ vi.mock("./lib/api", async () => {
     store.bodies.push(structuredClone(body));
     if (body.tool_choice) {
       if (store.toolPlan.length) {
-        yield { type: "tool_call" as const, index: 0, id: "own", name: "web_search", args: '{"query":"Imran Khan biography"}' };
+        yield { type: "tool_call" as const, index: 0, id: "own", name: (body.tool_choice as { function: { name: string } }).function.name, args: '{"query":"Imran Khan biography"}' };
+        store.toolPlan = [];
         yield { type: "finish" as const, reason: "tool_calls" };
         return;
       }
@@ -71,7 +72,8 @@ vi.mock("./lib/api", async () => {
       return;
     }
     // Tool test: the first round asks for the planned tools, in pieces like llama-server streams them.
-    if (store.mode !== "thought" && body.tools && (body.messages as { role: string }[]).at(-1)!.role !== "tool") {
+    const lastMsg = (body.messages as { role: string; content: string }[]).at(-1)!;
+    if (store.mode !== "thought" && store.toolPlan.length && body.tools && lastMsg.role !== "tool" && !String(lastMsg.content).startsWith("Answer my question now")) {
       for (const [i, name] of store.toolPlan.entries()) {
         yield { type: "tool_call" as const, index: i, id: `c${i}`, name };
         yield { type: "tool_call" as const, index: i, args: name === "generate_image" ? '{"prompt": "a red fox"' : '{"path"' };
@@ -103,6 +105,7 @@ vi.mock("./lib/api", async () => {
   const saveFile = async (name: string, text: string) => { store.saved = { name, text }; return "C:\\x\\" + name; };
   const win = {
     label: () => store.label,
+    visible: async () => !store.hidden,
     hide: async () => { store.calls.push("hide"); },
     pin: async (on: boolean) => { store.calls.push(`pin ${on}`); },
     hold: async (on: boolean) => { store.calls.push(`hold ${on}`); },
@@ -112,12 +115,13 @@ vi.mock("./lib/api", async () => {
   };
   const onEvent = async (name: string, cb: (p: unknown) => void) => { store.events[name] = cb; return () => {}; };
   const tools = {
-    info: async () => ({ on: store.toolsOn, web: store.webOn, schemas: [{ type: "function", function: { name: "list_dir" } }, { type: "function", function: { name: "run_shell" } }], note: "TOOL NOTE", web_schemas: [{ type: "function", function: { name: "web_search" } }], web_note: "WEB NOTE" }),
+    info: async () => ({ on: store.toolsOn, web: store.webOn, schemas: [{ type: "function", function: { name: "list_dir" } }, { type: "function", function: { name: "run_shell" } }, ...(store.pages ? [{ type: "function", function: { name: "web_search" } }] : [])], note: "TOOL NOTE", web_schemas: [{ type: "function", function: { name: "web_search" } }, ...(store.pages ? [{ type: "function", function: { name: "web_fetch" } }] : [])], web_note: "WEB NOTE" }),
     set: async (on: boolean) => { store.toolsOn = on; store.calls.push(`tools ${on}`); },
     setWeb: async (on: boolean) => { store.webOn = on; store.calls.push(`web ${on}`); },
     call: async (chatId: number, name: string, args: string, webOnly: boolean) => {
       store.calls.push(`tool ${name} ${args}${webOnly ? " web-only" : ""}`);
       if (store.mode === "fail") return { text: "Error: no", bad_args: false, summary: `${name} .` };
+      if (store.pages) return { text: name === "web_search" ? "Web results for 'x':\n1. A page" : "Page text", bad_args: false, summary: `${name} .` };
       if (name !== "run_shell") return { text: "a.txt", bad_args: false, summary: `${name} .` };
       // Like Rust: the question goes to the window and the call waits for the answer.
       const a = await new Promise<string>((r) => {
@@ -232,7 +236,7 @@ import { SUGGESTED } from "./lib/catalog";
 
 beforeEach(() => {
   for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
-  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -689,6 +693,50 @@ describe("desktop tools", () => {
     expect(store.calls.filter((c) => c.startsWith("tool "))).toEqual([]);
   });
 
+  it("quick web answer after one search; Look deeper opens a page and keeps the quick answer", async () => {
+    Object.assign(store, { toolModel: true, pages: true, toolPlan: ["web_search"] });
+    render(<App />);
+    await sendText("news today");
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    type B = { tool_choice?: { function: { name: string } }; messages: { role: string; content: string }[] };
+    const quickBody = store.bodies[1] as B;
+    expect(quickBody.messages.slice(-3).map((m) => m.role)).toEqual(["tool", "assistant", "user"]);
+    expect(quickBody.messages.at(-1)!.content).toMatch(/^Answer my question now/);
+    expect(quickBody.tool_choice).toBeUndefined();
+    expect(store.msgs.at(-1)!.stats).toMatchObject({ quick: true, tool_steps: 1 });
+    store.toolPlan = ["web_fetch"];
+    fireEvent.click(await screen.findByRole("button", { name: "Look deeper" }));
+    expect(await screen.findByText("Answer number 4")).toBeTruthy();
+    const deep = store.bodies[2] as B;
+    expect(deep.tool_choice!.function.name).toBe("web_fetch");
+    // Nothing to read again: the same messages, then the quick answer and the new request.
+    expect(deep.messages.slice(0, -2)).toEqual(quickBody.messages);
+    expect(deep.messages.slice(-2)).toMatchObject([{ role: "assistant", content: "Answer number 2" }, { role: "user" }]);
+    const m = store.msgs.at(-1)!;
+    expect(m.versions.map((v) => v.content)).toEqual(["Answer number 2", "Answer number 4"]);
+    expect(m.stats).toMatchObject({ tools: ["web_search .", "web_fetch ."] });
+    expect(m.stats!.quick).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Look deeper" })).toBeNull();
+    // The next question goes on after all of it.
+    await sendText("thanks");
+    await screen.findByText("Answer number 5");
+    expect((store.bodies[4] as B).messages.slice(0, (store.bodies[3] as B).messages.length)).toEqual((store.bodies[3] as B).messages);
+  });
+
+  it("no quick answer after a pasted link, with a file in the chat, or with the wrench on", async () => {
+    const own = () => store.bodies.some((b) => JSON.stringify(b).includes("Answer my question now"));
+    for (const [plan, wrench, q] of [["web_fetch", false, "what is on https://example.com"], ["web_search", true, "news today"], ["web_search", false, "File a.txt:\n```\nold\n```\n\nis this still right?"]] as const) {
+      Object.assign(store, { toolModel: true, pages: true, toolsOn: wrench, toolPlan: [plan], chats: [], msgs: [], bodies: [], calls: [] });
+      render(<App />);
+      await sendText(q);
+      expect(await screen.findByText("Answer number 2")).toBeTruthy();
+      expect(store.calls.some((c) => c.startsWith(`tool ${plan}`))).toBe(true);
+      expect(own()).toBe(false);
+      expect(screen.queryByRole("button", { name: "Look deeper" })).toBeNull();
+      cleanup();
+    }
+  });
+
   it("a short answer that asks to search leads to the search at once, without a slow warning below it", async () => {
     Object.assign(store, { toolModel: true, mode: "offers" });
     render(<App />);
@@ -986,6 +1034,20 @@ describe("settings pages (PLAN 8.4)", () => {
     // After the answer: the chat so far, with an empty next message.
     await waitFor(() => expect(store.ahead).toHaveLength(3), { timeout: 2000 });
     expect((store.ahead[2].messages as { role: string; content: string }[]).slice(3).map((m) => [m.role, m.content === ""])).toEqual([["user", false], ["assistant", false], ["user", true]]);
+    focus.mockRestore();
+  });
+
+  it("does not read ahead in a hidden window that says it has the focus; starts when it is shown", async () => {
+    store.prefs = { read_ahead: true };
+    store.hidden = true;
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    render(<App />);
+    await screen.findByRole("textbox", { name: "Message" });
+    await new Promise((r) => setTimeout(r, 900));
+    expect(store.ahead).toHaveLength(0);
+    store.hidden = false;
+    act(() => store.events["hey://shown"](undefined));
+    await waitFor(() => expect(store.ahead).toHaveLength(1), { timeout: 2000 });
     focus.mockRestore();
   });
 
