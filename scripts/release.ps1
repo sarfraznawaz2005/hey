@@ -67,7 +67,8 @@ foreach ($d in '', 'cli\', 'engine\llama\', 'engine\sd\', 'engine\whisper\') {
 }
 if (-not (Test-Path "$dist\Hey\engine\llama\ggml-cpu-haswell.original")) { Stop-Release 'The original llama.cpp file is missing. Delete the folder engine\llama and run this again.' }
 $tar = "$env:SystemRoot\System32\tar.exe"
-if (Test-Path $zip) { Remove-Item -Force $zip }
+# Only the newest zip and notes stay on this PC (user choice). The releases on GitHub keep theirs.
+Remove-Item -Force "$dist\Hey-*-windows-x64.zip", "$dist\notes-*.md" -ErrorAction SilentlyContinue
 & $tar -a -cf $zip -C $dist Hey/Hey.exe Hey/README.txt Hey/LICENSES Hey/cli Hey/engine/llama Hey/engine/sd Hey/engine/whisper Hey/engine/ocr @($VcFiles | ForEach-Object { "Hey/$_" })
 if ($LASTEXITCODE -ne 0) { Stop-Release 'The zip failed.' }
 $bad = & $tar -tf $zip | Where-Object { $_ -match '\.(gguf|safetensors|db|json)$|/(models|workspace|update)/' }
