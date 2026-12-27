@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     pub api_port: u16,
     pub models_dir: Option<String>,
+    /// Also list the models that LM Studio, Ollama and the Hugging Face folder have on this PC. Only read.
+    pub other_apps_models: bool,
+    /// One more folder with models, for example a moved LM Studio folder. Only read.
+    pub more_models_dir: Option<String>,
     pub llama_dir: Option<String>,
     pub cli_default_model: Option<String>,
     pub api_default_model: Option<String>,
@@ -53,6 +57,8 @@ pub struct Settings {
     pub app_tools: bool,
     /// CLI and desktop: web_search and web_fetch without -x / the wrench (PLAN 23). On by default.
     pub web_tools: bool,
+    /// CLI and desktop: one answer stops after this many tool steps, so a model cannot loop without end.
+    pub tool_steps: u32,
     /// web_search: Exa first, then Tavily, else DuckDuckGo (PLAN 22). Stored as plain text in this file.
     pub exa_api_key: Option<String>,
     pub tavily_api_key: Option<String>,
@@ -147,6 +153,8 @@ impl Default for Settings {
             // Dev uses another port, so a running real engine and the dev engine do not clash.
             api_port: if crate::paths::is_dev() { 4748 } else { 4747 },
             models_dir: None,
+            other_apps_models: true,
+            more_models_dir: None,
             llama_dir: None,
             cli_default_model: None,
             api_default_model: None,
@@ -172,6 +180,7 @@ impl Default for Settings {
             auto_resume_downloads: true,
             app_tools: false,
             web_tools: true,
+            tool_steps: 20,
             exa_api_key: None,
             tavily_api_key: None,
             lan_access: false,
@@ -512,6 +521,8 @@ enum Kind {
 pub const KEYS: &[(&str, &str)] = &[
     ("api_port", "1024-65535"),
     ("models_dir", "folder path, or none"),
+    ("other_apps_models", "true/false"),
+    ("more_models_dir", "folder path, or none"),
     ("llama_dir", "folder path, or none"),
     ("cli_default_model", "model id or name, or none"),
     ("api_default_model", "model id or name, or none"),
@@ -549,6 +560,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("tool_trust.<tool>", "allow, ask, deny, or none"),
     ("app_tools", "true/false"),
     ("web_tools", "true/false"),
+    ("tool_steps", "5-100 (tool steps in one answer)"),
     ("exa_api_key", "text, or none"),
     ("tavily_api_key", "text, or none"),
     ("lan_access", "true/false (other PCs need the api_key)"),
@@ -614,6 +626,8 @@ pub const DESKTOP_ORIGINS: &[&str] = &["http://tauri.localhost", "tauri://localh
 pub const RESTART_KEYS: &[&str] = &[
     "api_port",
     "models_dir",
+    "other_apps_models",
+    "more_models_dir",
     "llama_dir",
     "lan_access",
     "threads",
@@ -659,12 +673,17 @@ fn find_key(key: &str) -> Result<Kind, String> {
             max: 65535,
             zero_word: None,
         },
-        "models_dir" | "llama_dir" | "sd_dir" | "image_models_dir" | "images_dir"
-        | "whisper_dir" | "voice_models_dir" => Kind::Dir,
+        "models_dir" | "more_models_dir" | "llama_dir" | "sd_dir" | "image_models_dir"
+        | "images_dir" | "whisper_dir" | "voice_models_dir" => Kind::Dir,
         "voice_model" | "voice_device" | "location" => Kind::Text,
         "voice_max_secs" => Kind::Int {
             min: 10,
             max: 600,
+            zero_word: None,
+        },
+        "tool_steps" => Kind::Int {
+            min: 5,
+            max: 100,
             zero_word: None,
         },
         "cli_default_model" | "api_default_model" | "api_key" | "exa_api_key"
@@ -708,6 +727,7 @@ fn find_key(key: &str) -> Result<Kind, String> {
         | "cli_tools"
         | "app_tools"
         | "web_tools"
+        | "other_apps_models"
         | "lan_access"
         | "read_ahead"
         | "quick_read"
@@ -886,6 +906,10 @@ mod tests {
         assert!(s.voice && s.voice_max_secs == 120);
         s.set_key("voice", "false").unwrap();
         s.set_key("voice_max_secs", "30").unwrap();
+        assert_eq!(s.tool_steps, 20);
+        s.set_key("tool_steps", "50").unwrap();
+        assert_eq!(s.tool_steps, 50);
+        assert!(s.set_key("tool_steps", "1000").is_err());
         s.set_key("voice_model", "ggml-tiny.en.bin").unwrap();
         s.set_key("voice_device", "Microphone (Realtek)").unwrap();
         assert_eq!(

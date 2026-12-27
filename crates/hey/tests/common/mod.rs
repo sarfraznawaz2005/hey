@@ -423,6 +423,8 @@ pub async fn start(tweak: impl FnOnce(&mut Settings)) -> Harness {
         models_dir: Some(dir.to_string_lossy().into()),
         image_models_dir: Some(dir.join("img").to_string_lossy().into()),
         images_dir: Some(dir.join("pictures").to_string_lossy().into()),
+        // Never the models that LM Studio or Ollama have on the PC that runs the tests.
+        other_apps_models: false,
         ..Settings::default()
     };
     tweak(&mut s);

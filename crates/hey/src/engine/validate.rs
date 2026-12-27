@@ -421,6 +421,7 @@ mod tests {
             mmproj: vision.then(|| "mmproj.gguf".into()),
             meta: Some(meta),
             error: None,
+            from: None,
         }
     }
 

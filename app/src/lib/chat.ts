@@ -18,11 +18,15 @@ const pad = (n: number) => String(n).padStart(2, "0");
 /** Start of every system message (PLAN 24): who the model is, and where the answer shows. Nothing in it changes from
  *  day to day, or the model would read it and the tool lists again. Like the CLI's `base_note`.
  *  `tools` = tools are in this request; the tools note then says what they can do. */
-export const baseNote = (tools = false, place = "") =>
+/** The "Short answers" button of a chat: one more sentence at the end of Hey's note. */
+export const BRIEF = " Keep every answer short: give the answer first, in a few sentences, with no introduction and no closing remarks. Give more only when the user asks for detail or steps.";
+
+export const baseNote = (tools = false, place = "", brief = false) =>
   "You are Hey, an assistant running offline on the user's Windows PC. Your name is Hey: when the user asks who or what you are, say that you are Hey." +
   (tools ? "" : " You have no internet access in this chat, so say so when asked for live information.") +
   " Your answer is shown with Markdown and math (LaTeX) support." +
-  (place.trim() && ` The user is in ${place.trim()}. For news, weather and prices, use this place, also in the words of a web search (for example "news ${place.trim()}"). Do not mention it otherwise.`);
+  (place.trim() && ` The user is in ${place.trim()}. For news, weather and prices, use this place, also in the words of a web search (for example "news ${place.trim()}"). Do not mention it otherwise.`) +
+  (brief ? BRIEF : "");
 
 /** Models do not know the date. A question and its answer before the first message of each day tell it (PLAN 39), like
  *  `add_date` in the CLI. The day comes from the time the message was sent, so old messages never change and are not
@@ -63,9 +67,9 @@ export const withDefaultThink = (chat: Chat, level: ThinkLevel): Chat =>
 
 /** OpenAI request body for this chat. `history` ends with the message to answer (or to continue).
  *  `steps` = the request has tools: the tool calls of earlier answers go in too. */
-export function buildBody(chat: Chat, history: Message[], model: ModelInfo | undefined, loadAnyway = false, now = new Date(), tools = false, steps = tools, place = ""): Record<string, unknown> {
+export function buildBody(chat: Chat, history: Message[], model: ModelInfo | undefined, loadAnyway = false, now = new Date(), tools = false, steps = tools, place = "", brief = false): Record<string, unknown> {
   const messages: Record<string, unknown>[] = [];
-  messages.push({ role: "system", content: [baseNote(tools, place), chat.system_prompt?.trim()].filter(Boolean).join("\n\n") });
+  messages.push({ role: "system", content: [baseNote(tools, place, brief), chat.system_prompt?.trim()].filter(Boolean).join("\n\n") });
   let day = "";
   for (const [i, m] of history.entries()) {
     if (m.role === "system" || (m.stats?.error && !m.content)) continue; // a failed answer: only its error is there

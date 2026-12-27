@@ -1445,3 +1445,37 @@ async fn rules_of_other_apps_are_read_alone() {
     let read = ("read rules, read start".into(), json!(null));
     assert_eq!(ask(&["b", "a"], &long, "hi", false).await, read);
 }
+
+/// A model in the folder of another app: Hey lists it, gives the engine its path, and never deletes it.
+#[tokio::test]
+async fn model_of_another_app_is_listed_and_never_deleted() {
+    let out = std::env::temp_dir().join(format!("hey-gw-out-{}", std::process::id()));
+    let file = out.join("pub").join("repo").join("other-Q4.gguf");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        hey_core::gguf::testutil::model("qwen3moe", 8, "tools"),
+    )
+    .unwrap();
+    let h = start(|s| s.more_models_dir = Some(out.to_string_lossy().into())).await;
+    let (_, v) = h.get("/v1/models").await;
+    let list = v["data"].as_array().unwrap();
+    let m = list.iter().find(|m| m["id"] == "other-Q4").unwrap();
+    assert_eq!(m["from"], "Other folder");
+    assert!(list.iter().find(|m| m["id"] == "moe-a").unwrap()["from"].is_null());
+    let preset = h.engine.preset_text();
+    assert!(
+        preset.contains(&format!("model = {}\n", file.display())),
+        "{preset}"
+    );
+    let (st, _, v) = h
+        .post(
+            "/hey/models/delete",
+            json!({"id": "other-Q4", "permanent": true}),
+        )
+        .await;
+    assert_eq!(st, 409);
+    assert_err(&v, "delete_refused");
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(out);
+}

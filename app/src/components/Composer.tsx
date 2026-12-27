@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUp, Brain, Check, ChevronDown, CircleHelp, ClipboardList, FileText, FolderOpen, Globe, ImagePlus, Key, Languages, Lightbulb, Loader2, Mic, MoreHorizontal, Paperclip, PenLine, SlidersHorizontal, Sparkles, SpellCheck, Square, TriangleAlert, Wrench, X } from "lucide-react";
+import { ArrowUp, Brain, Check, ChevronDown, CircleHelp, ClipboardList, FileText, FolderOpen, Globe, ImagePlus, Key, Languages, Lightbulb, Loader2, Mic, MoreHorizontal, Paperclip, PenLine, Scissors, SlidersHorizontal, Sparkles, SpellCheck, Square, TriangleAlert, Wrench, X } from "lucide-react";
 import { attachFile, formulasReady, onEvent, stopAttach, tools, voice, type Attachment, type VoiceInfo } from "../lib/api";
 import { clock, insertAt } from "../lib/voice";
 import { DropdownMenu } from "radix-ui";
@@ -91,6 +91,9 @@ type Props = {
   onTools: (on: boolean) => void;
   webOn: boolean;
   onWeb: (on: boolean) => void;
+  /** Short answers, for this chat only. */
+  briefOn: boolean;
+  onBrief: (on: boolean) => void;
   busy: boolean;
   models: ModelInfo[];
   model: ModelInfo | undefined;
@@ -128,7 +131,7 @@ const tell = () => heard.forEach((f) => f());
 /** The selected text that is in the box already: it must not come back after a visit to Settings. */
 let taken: object | null = null;
 
-export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy, models, model, think, ctxUsed, onSend, onDraft, picked, onStop, onModel, onThink, onSettings, onSetup, inputRef }: Props) {
+export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, briefOn, onBrief, busy, models, model, think, ctxUsed, onSend, onDraft, picked, onStop, onModel, onThink, onSettings, onSetup, inputRef }: Props) {
   const [text, setText] = useState(() => drafts.get(chatId)?.text ?? "");
   const [files, setFiles] = useState<Attachment[]>(() => drafts.get(chatId)?.files ?? []);
   const [note, setNote] = useState<string | null>(null);
@@ -427,6 +430,14 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy
         {!compact && toolsOn && canTool && (
           <IconButton label="Open the tools work folder" onClick={() => tools.openFolder().catch(() => {})}><FolderOpen size={16} /></IconButton>
         )}
+        {(!compact || briefOn) && <IconButton
+          label={briefOn ? "Short answers on: the model answers in a few sentences. For this chat only." : "Short answers off"}
+          active={briefOn}
+          aria-pressed={briefOn}
+          onClick={() => onBrief(!briefOn)}
+        >
+          <Scissors size={16} />
+        </IconButton>}
         {!compact && <IconButton label="Chat settings (Ctrl+,)" onClick={onSettings}><SlidersHorizontal size={16} /></IconButton>}
         {compact && (
           <DropdownMenu.Root>
@@ -437,6 +448,7 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy
               <DropdownMenu.Content side="top" align="end" sideOffset={6} className={cn(menuCls, "w-60")}>
                 {check(Globe, "Web search", (webOn || toolsOn) && canTool, onWeb, !canTool || toolsOn)}
                 {check(Wrench, "Tools (use this PC)", toolsOn && canTool, onTools, !canTool)}
+                {check(Scissors, "Short answers", briefOn, onBrief)}
                 {toolsOn && canTool && <DropdownMenu.Item className={itemCls} onSelect={() => tools.openFolder().catch(() => {})}><FolderOpen size={15} className="text-muted" /> Open the tools folder</DropdownMenu.Item>}
                 <DropdownMenu.Separator className="my-1 h-px bg-line" />
                 <DropdownMenu.Item className={itemCls} disabled={busy} onSelect={() => imageInput.current?.click()}><ImagePlus size={15} className="text-muted" /> Attach images</DropdownMenu.Item>

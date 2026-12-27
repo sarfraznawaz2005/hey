@@ -17,6 +17,8 @@ First start:
   engine\            llama.cpp for chats, and the programs for pictures, voice and text in images
   LICENSES\          the licenses of all parts
   models\            put your .gguf MoE models here
+                     (Hey also finds the models of LM Studio, Ollama and the Hugging
+                     Face folder; Settings > Models. It only reads those files.)
 
 Ways to use Hey:
   Desktop         start Hey.exe

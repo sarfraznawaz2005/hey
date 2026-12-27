@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Download as DownloadIcon, ExternalLink, Loader2, TriangleAlert } from "lucide-react";
 import { models as api, win } from "../lib/api";
-import { groupFiles, saneTotal } from "../lib/hf";
+import { bestFile, groupFiles, quantHint, saneTotal } from "../lib/hf";
 import type { DownloadSource, HfFile, HfInfo, Peek } from "../lib/types";
 import { count, fit, newerForm, tooBig, unknownType } from "./ModelsPage";
 import { Button, gb, Modal, Tag, WorksTag } from "./ui";
@@ -31,6 +31,7 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
   }, [got, repo]);
   const groups = groupFiles(got?.files ?? []);
   const total = saneTotal(i?.params ?? null, groups);
+  const best = ram ? bestFile(groups, (size) => fit(size, ram).level === "good") : null;
   const sizes = groups.filter((g) => !g.reader).map((g) => g.size); // small to big, a split model counts all its parts
   const facts: [string, string | null | undefined][] = i ? [
     ["Made by", repo.split("/")[0]],
@@ -65,7 +66,7 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
           {(head?.known === false || head?.unsure) && <p role="alert" className="mt-3 flex items-start gap-1.5 text-sm text-warn"><TriangleAlert size={14} className="mt-0.5 shrink-0" /> {head.unsure ? newerForm(head.arch) : unknownType(head.arch)}</p>}
           {i.gated && <p className="mt-3 flex items-start gap-1.5 text-xs text-warn"><TriangleAlert size={13} className="mt-0.5 shrink-0" /> You must accept the terms of this model on Hugging Face first, and add your token in Settings &gt; Downloads.</p>}
           <h3 className="mt-4 mb-1 text-sm font-semibold">Files</h3>
-          <p className="mb-2 text-xs text-muted">All are the same model. A bigger file gives better answers, but it is slower and needs more RAM. Q4_K_M is a good choice.</p>
+          <p className="mb-2 text-xs text-muted">All are the same model. A bigger file gives better answers, but it is slower and needs more RAM. A file marked Good balance (Q4) is a good choice.</p>
           {groups.length === 0 && <p className="text-sm text-muted">This repo has no .gguf files.</p>}
           <ul className="divide-y divide-line rounded-lg border border-line">
             {groups.map((g) => {
@@ -73,7 +74,7 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
               return (
                 <li key={g.files[0]} className="flex items-center gap-2 px-3 py-1.5 text-sm">
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate" title={g.files[0]}>{g.name}</span>
+                    <span className="block truncate" title={g.files[0]}>{g.name}{!g.reader && quantHint(g.name) && <span className="ml-2 text-xs text-muted">{quantHint(g.name)}</span>}{g === best && <span className="ml-2 rounded bg-accent-soft px-1.5 py-0.5 text-[11px] leading-none text-accent">Best for this PC</span>}</span>
                     <span className={f?.level === "big" ? "text-xs text-danger" : f?.level === "tight" ? "text-xs text-warn" : "text-xs text-muted"}>
                       {gb(g.size)}{g.files.length > 1 && ` in ${g.files.length} parts`}{g.reader ? " · extra file for pictures" : f ? ` · ${{ good: "Runs well on this PC", tight: "Runs, but close other apps first", big: "Too big for this PC" }[f.level]}` : ""}
                     </span>

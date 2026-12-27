@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const MAX_STEPS: usize = 20;
 /// Every tool result is cut to this size, so one big file cannot fill the context.
 const CAP: usize = 20 * 1024;
 

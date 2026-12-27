@@ -181,6 +181,11 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
               <Button onClick={async () => { const f = await prefs.pickFolder(); if (f) set("models_dir", f); }}>Change…</Button>
               {t("models_dir") && <Button onClick={() => set("models_dir", null)}>Default</Button>}
             </Row>
+            <Row label="Models of other apps" hint="Also lists the models that LM Studio, Ollama and the Hugging Face folder have on this PC, so you do not download them again. Hey only reads these files."><Switch label="Models of other apps" on={b("other_apps_models")} onChange={(on) => set("other_apps_models", on)} /></Row>
+            <Row label="One more models folder" hint={t("more_models_dir") || "For example a moved LM Studio folder. Hey only reads it."}>
+              <Button onClick={async () => { const f = await prefs.pickFolder(); if (f) set("more_models_dir", f); }}>Choose…</Button>
+              {t("more_models_dir") && <Button onClick={() => set("more_models_dir", null)}>None</Button>}
+            </Row>
             <Row label="Default model for the CLI">{modelSelect("cli_default_model", "Default model for the CLI")}</Row>
             <Row label="Default model for the API" hint="Used when a request names no model.">{modelSelect("api_default_model", "Default model for the API")}</Row>
             <Row label="Thinking in new chats" hint="For models that can think; others ignore it. Longer is better for hard questions, but slower. You can change it in each chat with Think. A model that always thinks uses Medium when this is Off.">
@@ -213,6 +218,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
         {page === "Tools" && (
           <>
             <Row label="Web search without tools" hint="web_search and web_fetch work without -x and with the wrench off (CLI and app)."><Switch label="Web search without tools" on={b("web_tools")} onChange={(on) => set("web_tools", on)} /></Row>
+            <Row label="Tool steps in one answer" hint="5 to 100. Hey stops an answer after this many tool steps, so a model cannot loop without end."><Field label="Tool steps in one answer" width="w-24" value={t("tool_steps")} onSave={(v) => set("tool_steps", v)} /></Row>
             <Row label="Exa API key" hint={p.exa_api_key ? "Set. web_search tries Exa first." : "Optional. Without keys, web_search uses DuckDuckGo."}><Field label="Exa API key" secret placeholder={p.exa_api_key ? "••••••" : "none"} value="" onSave={(v) => v && set("exa_api_key", v)} />{b("exa_api_key") && <Button onClick={() => setRemoving({ name: "Exa API key", text: "Web search then works without Exa.", run: () => set("exa_api_key", null) })}>Remove</Button>}</Row>
             <Row label="Tavily API key" hint={p.tavily_api_key ? "Set. Used when Exa has no key or fails." : "Optional."}><Field label="Tavily API key" secret placeholder={p.tavily_api_key ? "••••••" : "none"} value="" onSave={(v) => v && set("tavily_api_key", v)} />{b("tavily_api_key") && <Button onClick={() => setRemoving({ name: "Tavily API key", text: "Web search then works without Tavily.", run: () => set("tavily_api_key", null) })}>Remove</Button>}</Row>
             <h3 className="mt-6 mb-1 text-sm font-semibold">Tool trust</h3>

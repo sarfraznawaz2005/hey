@@ -16,6 +16,9 @@ pub struct Model {
     pub meta: Option<ModelMeta>,
     /// Header read error, if any. The model is still listed.
     pub error: Option<String>,
+    /// The app whose folder has this file ("LM Studio"). None: Hey's own models folder.
+    /// Hey only reads such a file: it never deletes or changes it.
+    pub from: Option<String>,
 }
 
 /// Short names for the suggested models, by id (`app/src/lib/catalog.ts` has the same names; a test checks it).
@@ -170,6 +173,7 @@ fn make(id: String, path: PathBuf, size_bytes: u64, mmproj: Option<PathBuf>) -> 
         mmproj,
         meta,
         error,
+        from: None,
     }
 }
 
@@ -205,6 +209,186 @@ pub fn scan(dir: &Path) -> Vec<Model> {
                 .to_string_lossy()
                 .into_owned();
             out.push(make(id, p.clone(), file_size(&p), None));
+        }
+    }
+    out
+}
+
+/// Hey's own models, then the models other apps already have on this PC, so nothing is downloaded twice.
+pub fn scan_all(s: &Settings) -> Vec<Model> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut found = Vec::new();
+    // No home folder: nothing is searched (a relative path would search the current folder).
+    if let Some(home) = env("USERPROFILE").filter(|_| s.other_apps_models) {
+        for d in [".lmstudio/models", ".cache/lm-studio/models"] {
+            found.extend(outside(&home.join(d), "LM Studio", OUTSIDE_DEPTH));
+        }
+        let hub = env("HF_HUB_CACHE")
+            .or_else(|| env("HF_HOME").map(|h| h.join("hub")))
+            .unwrap_or_else(|| home.join(".cache/huggingface/hub"));
+        found.extend(outside(&hub, "Hugging Face", OUTSIDE_DEPTH));
+        let root = env("OLLAMA_MODELS").unwrap_or_else(|| home.join(".ollama/models"));
+        found.extend(ollama(&root));
+    }
+    if let Some(d) = &s.more_models_dir {
+        found.extend(outside(Path::new(d), "Other folder", OUTSIDE_DEPTH));
+    }
+    merge(scan(&s.models_dir()), found)
+}
+
+/// The same file by another way (a junction, a second snapshot) or a taken name: the first one stays.
+/// shortcut: two different files with one name show once, give them a suffix when a user reports it.
+fn merge(mut out: Vec<Model>, found: Vec<Model>) -> Vec<Model> {
+    let mut seen: std::collections::HashSet<PathBuf> = out
+        .iter()
+        .filter_map(|m| m.path.canonicalize().ok())
+        .collect();
+    for m in found {
+        let Ok(real) = m.path.canonicalize() else {
+            continue;
+        };
+        if seen.insert(real) && !out.iter().any(|o| o.id.eq_ignore_ascii_case(&m.id)) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// LM Studio: publisher/model/file. Hugging Face: models--x/snapshots/hash/(folder/)file.
+const OUTSIDE_DEPTH: u32 = 4;
+
+/// The engine gets an outside file as a line in its settings file, where `;` and `#` end a value.
+fn fits_preset(id: &str, path: &Path) -> bool {
+    !id.is_empty() && !id.contains(']') && !path.to_string_lossy().contains([';', '#', '\n', '\r'])
+}
+
+/// A chat model of another app. None: Hey cannot read the file, or the file holds no chat format
+/// (an embedding or picture model, or an Ollama model whose format is only in Ollama's own list),
+/// or it has no weights (the word-list files in a llama.cpp source folder).
+fn outside_model(
+    id: String,
+    path: PathBuf,
+    mmproj: Option<PathBuf>,
+    size: u64,
+    from: &str,
+) -> Option<Model> {
+    if !fits_preset(&id, &path) || mmproj.as_ref().is_some_and(|m| !fits_preset("m", m)) {
+        return None;
+    }
+    let meta = Gguf::read(&path).ok().filter(Gguf::has_template)?.meta();
+    if meta.total_params == 0 {
+        return None;
+    }
+    Some(Model {
+        id,
+        size_bytes: size + mmproj.as_ref().map_or(0, |m| file_size(m)),
+        path,
+        mmproj,
+        meta: Some(meta),
+        error: None,
+        from: Some(from.into()),
+    })
+}
+
+/// A folder of another app. Such a folder often has many models, so here each file is a model
+/// (in Hey's own folder a folder is one model). Files Hey cannot read are left out.
+fn outside(dir: &Path, from: &str, depth: u32) -> Vec<Model> {
+    let entries = sorted_entries(dir);
+    let stem = |p: &Path| {
+        p.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let files: Vec<&PathBuf> = entries
+        .iter()
+        .filter(|p| p.is_file() && is_gguf(p))
+        .collect();
+    let mmproj = files.iter().find(|f| is_mmproj(f)).map(|f| (*f).clone());
+    let mut out = Vec::new();
+    for p in files.iter().filter(|f| !is_mmproj(f)) {
+        let name = stem(p);
+        let (id, size) = match shard_index(&name) {
+            Some(1) => {
+                let base = name.rsplitn(4, '-').last().unwrap_or_default().to_string();
+                let shards = files.iter().filter(|f| {
+                    let s = stem(f);
+                    shard_index(&s).is_some() && s.rsplitn(4, '-').last() == Some(base.as_str())
+                });
+                let size = shards.map(|f| file_size(f)).sum();
+                (base, size)
+            }
+            Some(_) => continue,
+            None => (name, file_size(p)),
+        };
+        out.extend(outside_model(id, (*p).clone(), mmproj.clone(), size, from));
+    }
+    if depth > 0 {
+        for d in entries.iter().filter(|p| p.is_dir()) {
+            out.extend(outside(d, from, depth - 1));
+        }
+    }
+    out
+}
+
+/// Ollama keeps its files under coded names. Small list files (manifests) say which file is which model:
+/// `manifests/<host>/<group>/<name>/<tag>`. A model whose chat format is not in the file is left out.
+fn ollama(root: &Path) -> Vec<Model> {
+    let name_of = |p: &Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut out = Vec::new();
+    let tags = ["manifests", "manifests-v2"]
+        .iter()
+        .flat_map(|t| sorted_entries(&root.join(t)))
+        .flat_map(|host| sorted_entries(&host))
+        .flat_map(|group| sorted_entries(&group))
+        .flat_map(|name| sorted_entries(&name));
+    for tag in tags {
+        let (Some(name), Some(group)) = (tag.parent(), tag.parent().and_then(Path::parent)) else {
+            continue;
+        };
+        if file_size(&tag) > 1024 * 1024 {
+            continue;
+        }
+        let Some(v) = std::fs::read_to_string(&tag)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        else {
+            continue;
+        };
+        // The file name comes from the list file, so only a plain sha256 name is taken.
+        let blob = |kind: &str| {
+            let kind = format!("application/vnd.ollama.image.{kind}");
+            let layer = v["layers"]
+                .as_array()?
+                .iter()
+                .find(|l| l["mediaType"] == kind.as_str())?;
+            let hex = layer["digest"].as_str()?.strip_prefix("sha256:")?;
+            (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| root.join("blobs").join(format!("sha256-{hex}")))
+        };
+        let Some(path) = blob("model") else {
+            continue;
+        };
+        let mmproj = blob("projector");
+        let mut id = format!("{}-{}", name_of(name), name_of(&tag));
+        if name_of(group) != "library" {
+            id = format!("{}-{id}", name_of(group));
+        }
+        if id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            let size = file_size(&path);
+            out.extend(outside_model(id, path, mmproj, size, "Ollama"));
         }
     }
     out
@@ -336,6 +520,94 @@ mod tests {
             .display_name = Some("Granite Tiny".into());
         assert_eq!(resolve(&ms, &s, "granite tiny").unwrap().id, "granite-tiny");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Fixture trees in the documented layouts of the other apps; no real install is needed.
+    #[test]
+    fn finds_models_of_other_apps() {
+        let d = std::env::temp_dir().join(format!("hey-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |rel: &str, bytes: &[u8]| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        let good = model("x", 8, "{{ messages }}");
+        // LM Studio: two quants and a projector in one folder, a split model, a broken file, a bad name.
+        put("lm/pub/repo/a-Q4.gguf", &good);
+        put("lm/pub/repo/a-Q8.gguf", &good);
+        put("lm/pub/repo/mmproj-a.gguf", b"xx");
+        put("lm/pub/big/Big-00001-of-00002.gguf", &good);
+        put("lm/pub/big/Big-00002-of-00002.gguf", b"yyy");
+        put("lm/pub/bad/broken.gguf", b"GGUF\x03");
+        put("lm/pub/c#/hash.gguf", &good);
+        put("lm/pub/embed/no-chat-format.gguf", &model("x", 0, ""));
+        put("lm/1/2/3/4/5/too-deep.gguf", &good);
+        let ms = outside(&d.join("lm"), "LM Studio", OUTSIDE_DEPTH);
+        let ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["Big", "a-Q4", "a-Q8"]);
+        assert_eq!(ms[0].size_bytes, good.len() as u64 + 3);
+        assert_eq!(ms[1].size_bytes, good.len() as u64 + 2);
+        assert!(ms[1].mmproj.as_ref().unwrap().ends_with("mmproj-a.gguf"));
+        assert!(ms.iter().all(|m| m.from.as_deref() == Some("LM Studio")));
+
+        // Ollama: the list file names the blob; a bad digest and a file with no chat format are left out.
+        let hex = |c: char| c.to_string().repeat(64);
+        let manifest = |model: &str, extra: &str| {
+            format!(
+                r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"{model}"}}{extra}]}}"#
+            )
+        };
+        put(&format!("ol/blobs/sha256-{}", hex('a')), &good);
+        put(&format!("ol/blobs/sha256-{}", hex('b')), b"pp");
+        put(&format!("ol/blobs/sha256-{}", hex('c')), &model("x", 8, ""));
+        let proj = format!(
+            r#",{{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:{}"}}"#,
+            hex('b')
+        );
+        put(
+            "ol/manifests/registry.ollama.ai/library/llama3.2/3b",
+            manifest(&format!("sha256:{}", hex('a')), &proj).as_bytes(),
+        );
+        put(
+            "ol/manifests/registry.ollama.ai/someone/tiny/latest",
+            manifest(&format!("sha256:{}", hex('a')), "").as_bytes(),
+        );
+        put(
+            "ol/manifests/registry.ollama.ai/library/evil/1",
+            manifest("sha256:../../../x", "").as_bytes(),
+        );
+        put(
+            "ol/manifests/registry.ollama.ai/library/plain/1",
+            manifest(&format!("sha256:{}", hex('c')), "").as_bytes(),
+        );
+        put(
+            "ol/manifests/registry.ollama.ai/library/junk/1",
+            b"not json",
+        );
+        let os = ollama(&d.join("ol"));
+        let ids: Vec<&str> = os.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["llama3.2-3b", "someone-tiny-latest"]);
+        assert_eq!(os[0].size_bytes, good.len() as u64 + 2);
+        assert!(os[0].mmproj.is_some() && os[1].mmproj.is_none());
+
+        // Hey's own model wins a name; the same file found twice shows once.
+        put("own/a-Q4.gguf", &good);
+        let all = merge(scan(&d.join("own")), [ms.clone(), ms, os].concat());
+        let got: Vec<(&str, Option<&str>)> = all
+            .iter()
+            .map(|m| (m.id.as_str(), m.from.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a-Q4", None),
+                ("Big", Some("LM Studio")),
+                ("a-Q8", Some("LM Studio")),
+                ("llama3.2-3b", Some("Ollama")),
+            ]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

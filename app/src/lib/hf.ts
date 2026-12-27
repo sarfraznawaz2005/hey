@@ -17,6 +17,28 @@ export function groupFiles(files: HfFile[]): HfGroup[] {
   return [...groups.values()].sort((a, b) => Number(a.reader) - Number(b.reader) || a.size - b.size);
 }
 
+/** A file name says how much the model was made smaller ("Q4_K_M" = about 4 bits per number). Fewer bits: smaller and
+ * faster, but worse answers. Null: the name does not say it. */
+export function quantHint(name: string): string | null {
+  const bits = quantBits(name);
+  if (bits === null) return null;
+  return bits <= 2 ? "Smallest, weak answers" : bits === 3 ? "Small, lower quality" : bits === 4 ? "Good balance" : bits <= 6 ? "Better quality, bigger" : bits === 8 ? "Near full quality, big" : "Full quality, very big";
+}
+
+const quantBits = (name: string) => {
+  const m = /(?:^|[-._])(?:I?Q(\d)|(B?F16|F32))(?=[-._]|$)/i.exec(name);
+  return m ? (m[2] ? 16 : Number(m[1])) : null;
+};
+
+/** The one file to suggest: of the files that run well on this PC, the Q4 one; with no Q4, the next better one (Q5, Q6),
+ * then Q3, then Q8 and up. Of two with the same bits, the bigger (Q4_K_M before IQ4_XS). Null: no file runs well. */
+export function bestFile(groups: HfGroup[], runsWell: (size: number) => boolean): HfGroup | null {
+  const order = [4, 5, 6, 3, 8, 16, 2, 1];
+  const ok = groups.filter((g) => !g.reader && quantBits(g.name) !== null && runsWell(g.size));
+  const rank = (g: HfGroup) => order.indexOf(quantBits(g.name)!) + (order.includes(quantBits(g.name)!) ? 0 : 99);
+  return [...ok].sort((a, b) => rank(a) - rank(b) || b.size - a.size)[0] ?? null;
+}
+
 /** Hugging Face reads the number from one file of the repo, sometimes a small helper file. Then it cannot fit the biggest model file. */
 export const saneTotal = (total: number | null, groups: HfGroup[]) => {
   const big = Math.max(0, ...groups.filter((g) => !g.reader).map((g) => g.size));

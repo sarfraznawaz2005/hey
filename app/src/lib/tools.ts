@@ -110,7 +110,6 @@ export const DEEPER = { role: "user" as const, content: "Look deeper now: open t
 /** The start of a search result that has results (`list` in web.rs). */
 export const FOUND = "Web results for ";
 
-export const MAX_STEPS = 20;
 
 /** Same rule and words as `is_failure` and `AGAIN` in the CLI's tools.rs. */
 export const isFailure = (text: string) => /^(Error|exit code (?!0\b))/.test(text);

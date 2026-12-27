@@ -251,6 +251,7 @@ pub fn model_json(e: &Engine, m: &Model, s: &Settings, state: &str) -> Value {
         },
         "load_estimate_s": e.load_estimate(m),
         "error": m.error,
+        "from": m.from,
         "file": m.path.strip_prefix(s.models_dir()).unwrap_or(&m.path).to_string_lossy().replace('\\', "/"),
         "last_used": runs.as_ref().map(|r| r.last_used),
         "median_tps": runs.as_ref().and_then(|r| r.median_tps()),

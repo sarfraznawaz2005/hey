@@ -247,6 +247,12 @@ impl Gguf {
         self.get(k).and_then(|v| v.as_u64())
     }
 
+    /// False: the file does not say how a chat is written, so another app must add that.
+    pub fn has_template(&self) -> bool {
+        self.str("tokenizer.chat_template")
+            .is_some_and(|t| !t.is_empty())
+    }
+
     pub fn meta(&self) -> ModelMeta {
         let arch = self.str("general.architecture").unwrap_or_default();
         let a = |k: &str| format!("{arch}.{k}");

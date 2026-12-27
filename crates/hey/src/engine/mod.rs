@@ -134,7 +134,7 @@ pub fn unix_now() -> u64 {
 
 impl Engine {
     pub fn new(settings: Settings, upstream: String, key: String, port: u16) -> Engine {
-        let models = models::scan(&settings.models_dir());
+        let models = models::scan_all(&settings);
         let load_times = std::fs::read_to_string(paths::runtime_dir().join("load_times.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -291,6 +291,13 @@ impl Engine {
         );
         for m in self.models() {
             out += &format!("\n[{}]\nc = {}\n", m.id, self.ctx_for(&m));
+            // A file of another app is not in --models-dir, so the router gets its path here.
+            if m.from.is_some() {
+                out += &format!("model = {}\n", m.path.display());
+                if let Some(p) = &m.mmproj {
+                    out += &format!("mmproj = {}\n", p.display());
+                }
+            }
             if m.meta.as_ref().is_some_and(|x| x.no_tool_format) {
                 out += &format!("chat-template-file = {}\n", granite3().display());
             }
@@ -546,7 +553,7 @@ impl Engine {
 
     /// A new model file: scan the folder again and tell llama-server (PLAN 7.6).
     pub async fn rescan(&self) {
-        *self.models.write().unwrap() = models::scan(&self.settings().models_dir());
+        *self.models.write().unwrap() = models::scan_all(&self.settings());
         if let Err(err) = self.reload_preset().await {
             log(&format!("Rescan: {}", err.message));
         }

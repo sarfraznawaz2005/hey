@@ -1,7 +1,7 @@
 //! `hey <prompt>`: one question, streamed answer (PLAN 4.2 output rules).
 use super::args::Opts;
 use super::client::{self, Client};
-use super::tools::{Answer, Ask, Asker, MAX_STEPS, Tools};
+use super::tools::{Answer, Ask, Asker, Tools};
 use futures_util::StreamExt;
 use hey_core::db::{Chat, Db, Message};
 use hey_core::settings::Settings;
@@ -1045,9 +1045,10 @@ impl Session {
                 eprintln!("{e}");
                 break (ERROR, None);
             }
-            if steps >= MAX_STEPS {
+            if steps >= self.s.tool_steps as usize {
                 eprintln!(
-                    "Stopped after {MAX_STEPS} tool steps without a final answer. Ask again with a smaller task, or continue with: hey -C -x continue"
+                    "Stopped after {} tool steps without a final answer. Ask again with a smaller task, or continue with: hey -C -x continue. More steps: hey config set tool_steps 50",
+                    self.s.tool_steps
                 );
                 break (ERROR, None);
             }

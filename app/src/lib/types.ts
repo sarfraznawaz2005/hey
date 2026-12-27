@@ -69,6 +69,8 @@ export type Message = {
 export type ModelInfo = {
   id: string;
   display_name: string;
+  /** The app whose folder has the file ("LM Studio"). Hey only reads it: no Delete, and `file` is the full path. */
+  from?: string | null;
   moe: boolean;
   loaded: boolean;
   status: string;

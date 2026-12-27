@@ -84,6 +84,13 @@ export function guessTags(m: ModelInfo): string[] {
   return tags;
 }
 
+/** Ready searches below the search field: three lists, then famous model families. "" = popular now. */
+const SHORTCUTS: [string, string][] = [
+  ["Popular now", ""], ["Uncensored", "uncensored"], ["Finetunes", "distill"],
+  ["Qwen", "qwen"], ["Gemma", "gemma"], ["LFM", "lfm"], ["Nemotron", "nemotron"], ["Granite", "granite"], ["Ling", "ling"],
+  ["DeepSeek", "deepseek"], ["GLM", "glm"], ["Mistral", "mistral"], ["Llama", "llama"], ["gpt-oss", "gpt-oss"],
+];
+
 export const isUncensored = (m: ModelInfo) => /abliterated|uncensored/i.test(m.id) || CATALOG.some((c) => c.uncensored && catalogPath(c) === m.file);
 
 function eta(d: Download): string {
@@ -196,13 +203,16 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
     }
   };
 
-  const search = async () => {
-    if (!q.trim()) return;
+  // `term`: a shortcut button. "" = the models that are popular now.
+  const search = async (term?: string) => {
+    const want = term ?? q;
+    if (term === undefined && !q.trim()) return;
+    if (term !== undefined) setQ(term);
     setSearching(true);
-    asked.current = q;
+    asked.current = want;
     try {
-      const r = await api.hfSearch(q);
-      if (asked.current === q) setFound(r); // not when the field was emptied meanwhile
+      const r = await api.hfSearch(want);
+      if (asked.current === want) setFound(r); // not when the field was emptied meanwhile
     } catch (e) {
       fail(e);
     }
@@ -311,6 +321,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                     )}
                     <p className="truncate text-xs text-muted">{m.file} · {gb(m.size_bytes)}</p>
                   </div>
+                  {m.from && <span title={`Hey uses this file where it is. To delete it, use ${m.from === "Other folder" ? "Explorer" : m.from}.`}><Chip>{m.from}</Chip></span>}
                   {m.status === "loaded" && <Chip accent>Loaded</Chip>}
                   {m.status === "loading" && <Chip>Loading…</Chip>}
                 </div>
@@ -376,12 +387,14 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                         <DropdownMenu.Item className={itemCls} onSelect={() => act(m.id, () => api.setDefault(m.id, "api"), `The API now uses ${m.display_name} by default.`)}>
                           <Check size={14} /> Set as API default
                         </DropdownMenu.Item>
-                        <DropdownMenu.Item className={itemCls} onSelect={() => api.showInFolder(m.file).catch(fail)}>
-                          <FolderOpen size={14} /> Show in folder
-                        </DropdownMenu.Item>
-                        <DropdownMenu.Item className={cn(itemCls, "text-danger")} onSelect={() => setToDelete(m)}>
-                          <Trash2 size={14} /> Delete
-                        </DropdownMenu.Item>
+                        {!m.from && <>
+                          <DropdownMenu.Item className={itemCls} onSelect={() => api.showInFolder(m.file).catch(fail)}>
+                            <FolderOpen size={14} /> Show in folder
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item className={cn(itemCls, "text-danger")} onSelect={() => setToDelete(m)}>
+                            <Trash2 size={14} /> Delete
+                          </DropdownMenu.Item>
+                        </>}
                       </DropdownMenu.Content>
                     </DropdownMenu.Portal>
                   </DropdownMenu.Root>
@@ -445,6 +458,11 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
             </div>
             <Button type="submit" disabled={searching || !q.trim()}>{searching && <Loader2 size={14} className="animate-spin" />} Search</Button>
           </form>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Ready searches">
+            {SHORTCUTS.map(([label, term]) => (
+              <Button key={label} className="h-7 px-2 text-xs" disabled={searching} onClick={() => search(term)}>{label}</Button>
+            ))}
+          </div>
           <p className="mt-1 text-xs text-muted">Pick MoE models (names often have "A3B" or "MoE"). Hey checks each file before the download.</p>
           {found && found.length === 0 && <p className="mt-3 text-sm text-muted">No GGUF repos found.</p>}
           {found && found.length > 0 && (

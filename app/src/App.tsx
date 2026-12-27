@@ -14,7 +14,7 @@ import { fieldCls, Button, Confirm, gb, IconButton, itemCls, menuCls } from "./c
 import { ApiError, chatStream, connect, db, engineStatus, images, listModels, models as modelApi, onEvent, prefs, saveFile, tools, win, type ImageJob, type ImageModel, type ToolAsk } from "./lib/api";
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
-import { addCallDelta, AGAIN, callMessage, isFailure, MAX_STEPS, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
+import { addCallDelta, AGAIN, callMessage, isFailure, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
 import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, type ThinkLevel, thoughtSoFar, timeLeft, titleFrom, withDefaultThink } from "./lib/chat";
 import { slowDense } from "./lib/hf";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
@@ -107,6 +107,7 @@ export default function App() {
   /** Saved instructions by name. */
   /** Where the user is (a setting): the model gets it in every chat. */
   const [place, setPlace] = useState("");
+  const [brief, setBrief] = useState(false); // the Short answers button: for this chat only, never saved
   const [roles, setRoles] = useState<Record<string, string>>({});
   const [newThink, setNewThink] = useState<ThinkLevel>("off");
   const [moved, setMoved] = useState(false);
@@ -128,7 +129,8 @@ export default function App() {
   const askRef = useRef<ToolAsk | null>(null);
   const showAsk = (a: ToolAsk | null) => { askRef.current = a; setAsk(a); };
   const loadTools = () => tools.info().then((i) => { toolInfo.current = i; setToolsOn(i.on); setWebOn(i.web); }).catch(() => {});
-  const loadPrefs = () => prefs.get().then((p) => { setAskDelete(p.confirm_delete !== false); setPlace(String(p.location ?? "")); setRoles((p.roles ?? {}) as Record<string, string>); setAhead(p.read_ahead === true); setNewThink((p.new_chat_thinking ?? "off") as ThinkLevel); setImagesDir(p.paths?.images ?? ""); setMoved(p.system.stale.length > 0); return p; }).catch(() => null);
+  const maxSteps = useRef(20); // Settings > General: tool steps in one answer
+  const loadPrefs = () => prefs.get().then((p) => { maxSteps.current = Number(p.tool_steps) || 20; setAskDelete(p.confirm_delete !== false); setPlace(String(p.location ?? "")); setRoles((p.roles ?? {}) as Record<string, string>); setAhead(p.read_ahead === true); setNewThink((p.new_chat_thinking ?? "off") as ThinkLevel); setImagesDir(p.paths?.images ?? ""); setMoved(p.system.stale.length > 0); return p; }).catch(() => null);
   useEffect(() => {
     loadTools();
     loadPrefs().then(async (p) => {
@@ -275,6 +277,7 @@ export default function App() {
   };
 
   const openChat = async (id: number) => {
+    setBrief(false);
     // The open chat, also while it answers: only go back to it.
     if (id === curRef.current.chat.id) { setView("chat"); return toBottom(); }
     if (busy) return show(BUSY);
@@ -289,6 +292,7 @@ export default function App() {
   };
 
   const newChat = () => {
+    setBrief(false);
     if (busy) return;
     setView("chat");
     setCurrent({ chat: draft(defaultModel(models)), msgs: [] });
@@ -331,7 +335,7 @@ export default function App() {
     const draw = !more && imageModels.length > 0 && !!model?.capabilities.tools;
     const schemas = [...(info?.schemas ?? []), ...(draw ? [IMAGE_TOOL] : [])];
     const note = [info?.note, draw ? IMAGE_NOTE : null].filter(Boolean).join("\n\n");
-    const body = buildBody(chat, history, model, loadAnyway, new Date(), !!info, schemas.length > 0, place);
+    const body = buildBody(chat, history, model, loadAnyway, new Date(), !!info, schemas.length > 0, place, brief);
     const sent = body.messages as Record<string, unknown>[];
     if (schemas.length) {
       if (sent[0]?.role === "system") sent[0] = { ...sent[0], content: `${sent[0].content}\n\n${note}` };
@@ -481,7 +485,7 @@ export default function App() {
         thoughtFrom = reasoning.length;
         for (const [i, c] of calls.entries()) {
           ctrl.signal.throwIfAborted();
-          if (steps.length >= MAX_STEPS) throw new Error(`Stopped after ${MAX_STEPS} tool steps. Ask again with a smaller task.`);
+          if (steps.length >= maxSteps.current) throw new Error(`Stopped after ${maxSteps.current} tool steps. Ask again with a smaller task, or allow more in Settings > General.`);
           if (c.name === "generate_image") {
             const a = imageArgs(c.args);
             let text = typeof a === "string" ? a : "";
@@ -968,6 +972,8 @@ export default function App() {
               onTools={setTools}
               webOn={webOn}
               onWeb={setWeb}
+              briefOn={brief}
+              onBrief={setBrief}
               busy={busy}
               models={models}
               model={model}

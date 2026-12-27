@@ -4,7 +4,7 @@ import { SseParser } from "./sse";
 import { STEPS, counted, verdict } from "./modeltest";
 import { checkParam, paramFields } from "./params";
 import { buildBody, dayGroup, slowRead, splitAttachments, timeLeft, statsFrom, statsLine, titleFrom } from "./chat";
-import { groupFiles, saneTotal, slowDense } from "./hf";
+import { bestFile, groupFiles, quantHint, saneTotal, slowDense } from "./hf";
 
 describe("safety net for 'I cannot search'", () => {
   it("sees it in many words, and leaves normal answers alone", () => {
@@ -129,6 +129,9 @@ describe("request body", () => {
     const b = buildBody(chat, h, model("toggle"), false, new Date(2026, 11, 22, 23, 59));
     const place = buildBody(chat, h, model("none"), false, new Date(), false, false, " Karachi, Pakistan ").messages as { content: string }[];
     expect(place[0].content).toContain("support. The user is in Karachi, Pakistan. For news, weather and prices");
+    const brief = buildBody(chat, h, model("none"), false, new Date(), false, false, "", true).messages as { content: string }[];
+    expect(brief[0].content).toContain("support. Keep every answer short:");
+    expect(place[0].content).not.toContain("Keep every answer short");
     const base = "You are Hey, an assistant running offline on the user's Windows PC. Your name is Hey: when the user asks who or what you are, say that you are Hey. You have no internet access in this chat, so say so when asked for live information. Your answer is shown with Markdown and math (LaTeX) support.";
     expect(b.messages).toEqual([{ role: "system", content: `${base}\n\nBe short` }, { role: "user", content: "What is the date today?" }, { role: "assistant", content: expect.stringMatching(/^Today is .*\d\.$/) }, { role: "user", content: "hi" }, { role: "assistant", content: "hello" }, { role: "user", content: "What is the date today?" }, { role: "assistant", content: "Today is Tuesday, 2026-12-22." }, { role: "user", content: "why?" }]);
     // Old thoughts go along: the tool step has its own, the answer the rest.
@@ -356,4 +359,29 @@ it("slow = not MoE, over 3 GB, and not measured at 10 tokens per second or more"
   expect(slowDense({ ...big, tps: 10 })).toBe(false);
   expect(slowDense({ moe: false, size: 1.3e9, tps: 1.8 })).toBe(false); // one slow answer right after the load
   expect(slowDense({ moe: true, size: 20e9, tps: 2 })).toBe(false);
+});
+
+describe("quantHint", () => {
+  it("reads the bits from a file name", () => {
+    expect(quantHint("Ling-3.0-tiny-IQ4_XS.gguf")).toBe("Good balance");
+    expect(quantHint("granite-4.0-h-tiny-Q4_K_M.gguf")).toBe("Good balance");
+    expect(quantHint("Qwen3.8-35B-A3B-IQ2_M.gguf")).toBe("Smallest, weak answers");
+    expect(quantHint("model.Q8_0.gguf")).toBe("Near full quality, big");
+    expect(quantHint("model-Q6_K")).toBe("Better quality, bigger");
+    expect(quantHint("Q-BF16")).toBe("Full quality, very big");
+    expect(quantHint("Qwen3-30B-A3B.gguf")).toBeNull();
+    expect(quantHint("mmproj-model.gguf")).toBeNull();
+  });
+});
+
+describe("bestFile", () => {
+  const g = (name: string, size: number) => ({ name, files: [name], size, reader: name.startsWith("mmproj") });
+  const all = [g("m-IQ2_M.gguf", 2), g("m-IQ4_XS.gguf", 4), g("m-Q4_K_M.gguf", 5), g("m-Q6_K.gguf", 7), g("m-Q8_0.gguf", 9), g("mmproj-m-Q4_0.gguf", 1)];
+  it("takes the biggest Q4 file that runs well, else the next best", () => {
+    expect(bestFile(all, () => true)?.name).toBe("m-Q4_K_M.gguf");
+    expect(bestFile(all, (s) => s <= 4)?.name).toBe("m-IQ4_XS.gguf");
+    expect(bestFile(all, (s) => s <= 3)?.name).toBe("m-IQ2_M.gguf");
+    expect(bestFile(all.slice(3), () => true)?.name).toBe("m-Q6_K.gguf");
+    expect(bestFile(all, () => false)).toBeNull();
+  });
 });

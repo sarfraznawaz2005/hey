@@ -470,11 +470,17 @@ pub async fn hf_search(
     llama_dir: &Path,
 ) -> Result<Vec<HfRepo>, String> {
     let q = q.trim();
-    if q.is_empty() || q.len() > 100 {
+    if q.len() > 100 {
         return Err("Type 1 to 100 characters to search.".into());
     }
+    // No words: the models that are popular now (the "Popular" button).
+    let sort = if q.is_empty() {
+        "trendingScore"
+    } else {
+        "downloads"
+    };
     let url = format!(
-        "{}/api/models?search={}&filter=gguf&sort=downloads&limit=30&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=createdAt",
+        "{}/api/models?search={}&filter=gguf&sort={sort}&limit=30&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=createdAt",
         hf_base(),
         enc(q)
     );
