@@ -229,7 +229,8 @@ export const models = {
   /** A 1-token answer loads the model (the same way the tray menu does). */
   load: (id: string) => post("/v1/chat/completions", { model: id, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false }),
   /** Reads this request in the background (and loads the model), so the real one starts sooner (PLAN 35). */
-  readAhead: (body: object) => post("/v1/chat/completions", { ...body, hey_read_ahead: true, stream: false }),
+  /** Asks for the engine first: after the idle time it stops by itself, and only this starts it again (PLAN 84). */
+  readAhead: (body: object) => connect().then(() => post("/v1/chat/completions", { ...body, hey_read_ahead: true, stream: false })),
   unload: () => post("/hey/unload", {}),
   /** What models have read and Hey keeps on disk, in bytes. */
   readTexts: async () => (await get<{ bytes: number }>("/hey/read-texts")).bytes + (await invoke<number>("window_cache", { clear: false })),

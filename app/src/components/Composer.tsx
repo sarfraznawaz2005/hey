@@ -264,14 +264,21 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, busy
   const [lang, setLang] = useState(() => localStorage.getItem("hey.translateTo") ?? homeLanguage());
   const act = (what: string) => { setText(""); setFiles([]); onSend(`${files[0].content}\n\n${what || `Translate this text to ${lang}. Answer only with the translation.`}`); };
   const menu = files.length === 1 && files[0].name === PICKED && !text;
-  const content = () => [...files.map((f) => f.content), text.trim()].filter(Boolean).join("\n\n");
+  /** Files without a question: the model then answers a question nobody asked (the hidden date question), so Hey asks for it (PLAN 83). */
+  const ask = () => {
+    if (text.trim() || !files.length) return text.trim();
+    const pics = files.every((f) => f.kind === "image");
+    const what = files[0].name === PICKED ? "this text" : files.length > 1 ? (pics ? "these pictures" : "these files") : pics ? "this picture" : "this file";
+    return `Explain ${what} in simple words: what it is, and what its main points mean.`;
+  };
+  const content = (sending = false) => [...files.map((f) => f.content), sending ? ask() : text.trim()].filter(Boolean).join("\n\n");
   useEffect(() => {
     const c = content();
     onDraft(c.length > 300 && !/^\/image\b/i.test(c) ? c : "");
   }, [text, files]); // eslint-disable-line react-hooks/exhaustive-deps
   const send = (anyway = false) => {
     if ((!text.trim() && !files.length) || busy || reading) return;
-    const c = content();
+    const c = content(true);
     // About 4 characters per token; images count as 1k each (PLAN 8.3: warn before sending).
     const need = Math.ceil(files.reduce((n, f) => n + (f.kind === "image" ? 4000 : f.content.length), text.length) / 4);
     if (!anyway && most > 0 && files.length && ctxUsed + need > most) {

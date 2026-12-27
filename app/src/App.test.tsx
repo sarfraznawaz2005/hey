@@ -847,6 +847,24 @@ describe("attachments", () => {
     expect(screen.queryByRole("button", { name: "Remove data.csv" })).toBeNull();
   });
 
+  it("files without a question: Hey asks to explain them, and the bubble shows it", async () => {
+    render(<App />);
+    await sendText("");
+    const last = () => (store.bodies.at(-1) as { messages: { content: string }[] }).messages.at(-1)!.content;
+    pick([new File(["a,b"], "data.csv")]);
+    await screen.findByRole("button", { name: "Remove data.csv" });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
+    await screen.findByText("Answer number 1");
+    expect(last()).toBe("File data.csv:\n```\na,b\n```\n\nExplain this file in simple words: what it is, and what its main points mean.");
+    expect(screen.getByTestId("msg-user").textContent).toContain("Explain this file in simple words");
+    await waitFor(() => expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).disabled).toBe(false));
+    pick([new File(["x"], "a.txt"), new File(["y"], "b.txt")]);
+    await screen.findByRole("button", { name: "Remove b.txt" });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
+    await screen.findByText("Answer number 2");
+    expect(last()).toMatch(/Explain these files in simple words/);
+  });
+
   it("a model that cannot see gets the text in the image; Send waits for it; the text can be opened", async () => {
     let done!: () => void;
     const wait = new Promise<void>((r) => { done = r; });
