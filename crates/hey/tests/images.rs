@@ -187,3 +187,61 @@ async fn the_image_model_stops_when_idle() {
     }
     panic!("the image model did not stop after the idle time");
 }
+
+#[tokio::test]
+async fn a_picture_that_fails_on_the_card_is_made_again_on_the_processor() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let h = start(|_| {}).await;
+    h.engine.images.fake_card.store(true, SeqCst);
+    h.sd.fail_first.store(true, SeqCst);
+    let (st, _, v) = h.post("/hey/images", json!({"prompt": "a cat"})).await;
+    assert_eq!(st, 202, "{v}");
+    // A dead sd-server is forgotten at once (status and idle checks do that); the retry must still come.
+    h.engine.images.stop().await;
+    // The client keeps the first job id; the second sd-server job gives the picture.
+    let j = wait_done(&h, v["id"].as_str().unwrap()).await;
+    assert_eq!(j["status"], "completed", "{j}");
+    assert_eq!(j["files"].as_array().unwrap().len(), 1);
+    assert_eq!(h.sd.bodies.lock().unwrap().len(), 2);
+
+    // The card stays off after that: the next failure is a failure, with no third try.
+    h.sd.jobs.lock().unwrap().clear();
+    h.sd.bodies.lock().unwrap().clear();
+    let (_, _, v) = h.post("/hey/images", json!({"prompt": "a dog"})).await;
+    let j = wait_done(&h, v["id"].as_str().unwrap()).await;
+    assert_eq!(j["status"], "failed", "{j}");
+    assert_eq!(h.sd.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_image_model_leaves_the_card_before_a_chat_model_loads() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let h = start(|_| {}).await;
+    let chat = || {
+        h.post(
+            "/v1/chat/completions",
+            json!({"model": "moe-b", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+    };
+    let picture = || async {
+        let (_, _, v) = h.post("/hey/images", json!({"prompt": "a cat"})).await;
+        wait_done(&h, v["id"].as_str().unwrap()).await;
+    };
+    // On the processor it stays loaded.
+    picture().await;
+    assert_eq!(chat().await.0, 200);
+    assert!(h.engine.images.loaded().await.is_some());
+    // On the card it goes, so the chat model gets the whole card.
+    h.engine.images.stop().await;
+    h.engine.images.fake_card.store(true, SeqCst);
+    picture().await;
+    assert!(h.engine.images.on_card().await);
+    let (st, _, v) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "moe-a", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert!(h.engine.images.loaded().await.is_none());
+}

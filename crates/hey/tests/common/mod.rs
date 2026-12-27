@@ -269,6 +269,8 @@ pub struct FakeSd {
     pub jobs: Mutex<HashMap<String, (u32, bool)>>,
     pub bodies: Mutex<Vec<Value>>,
     pub slow: std::sync::atomic::AtomicBool,
+    /// The first job fails, like a picture on a faulty graphics card.
+    pub fail_first: std::sync::atomic::AtomicBool,
 }
 
 fn fixture(name: &str) -> Value {
@@ -307,7 +309,9 @@ async fn sd_job(
     };
     *n += 1;
     let slow = f.slow.load(std::sync::atomic::Ordering::SeqCst);
-    let mut v = if *cancelled {
+    let mut v = if id == "job_0" && f.fail_first.load(std::sync::atomic::Ordering::SeqCst) {
+        json!({"id": id, "status": "failed", "error": {"message": "device lost"}})
+    } else if *cancelled {
         fixture("job_cancelled")
     } else if *n >= 2 && !slow {
         let mut c = fixture("job_completed");

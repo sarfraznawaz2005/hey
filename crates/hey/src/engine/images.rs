@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -207,6 +208,8 @@ struct Running {
     _job: Option<Job>,
     url: String,
     model: String,
+    /// It was started for the graphics card.
+    card: bool,
 }
 
 pub struct Images {
@@ -214,6 +217,11 @@ pub struct Images {
     key: String,
     pub jobs: Mutex<HashMap<String, JobView>>,
     fake: Option<String>,
+    /// A picture failed on the graphics card: the processor makes the pictures until Hey starts again.
+    no_card: AtomicBool,
+    /// Tests: the fake sd-server counts as running on a card.
+    #[doc(hidden)]
+    pub fake_card: AtomicBool,
 }
 
 impl Default for Images {
@@ -223,6 +231,8 @@ impl Default for Images {
             key: random_key(),
             jobs: Mutex::new(HashMap::new()),
             fake: None,
+            no_card: AtomicBool::new(false),
+            fake_card: AtomicBool::new(false),
         }
     }
 }
@@ -237,6 +247,43 @@ impl Images {
             ..Images::default()
         }
     }
+}
+
+/// The first dedicated card in `sd-server -v --list-devices`, as a `--backend` name ("vulkan1").
+/// Built-in graphics (`uma: 1`) never: the chat engine has the same rule (supervisor.rs).
+fn card_device(out: &str) -> Option<String> {
+    // "ggml_vulkan: 1 = Quadro M1200 (NVIDIA) | uma: 0 | rebar: 0 | ..."
+    out.lines()
+        .filter(|l| l.contains("| uma: 0 |"))
+        .find_map(|l| {
+            l.split_once("ggml_vulkan: ")?
+                .1
+                .split_once(" = ")?
+                .0
+                .parse::<u32>()
+                .ok()
+        })
+        .map(|n| format!("vulkan{n}"))
+}
+
+/// Runs in its own process with a time limit, so a bad graphics driver cannot stop a picture.
+/// None also for a processor-only build of sd-server (an older engine download).
+async fn find_card(exe: &Path) -> Option<String> {
+    let run = Command::new(exe)
+        .args(["-v", "--list-devices"])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .kill_on_drop(true)
+        .output();
+    let o = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .ok()?
+        .ok()?;
+    card_device(&format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    ))
 }
 
 /// "a red fox in snow" -> "a-red-fox-in-snow" (at most 6 words), for file names.
@@ -287,6 +334,11 @@ impl Images {
             return None;
         }
         self.run.lock().await.as_ref().map(|x| x.model.clone())
+    }
+
+    /// sd-server is running on the graphics card.
+    pub async fn on_card(&self) -> bool {
+        self.running().await && self.run.lock().await.as_ref().is_some_and(|x| x.card)
     }
 
     pub fn busy(&self) -> bool {
@@ -341,14 +393,24 @@ impl Images {
         Err("the test picture took more than 5 minutes".into())
     }
 
+    /// Pictures follow the chat engine's card choice ("Use the graphics card" and its automatic rule).
+    fn want_card(&self, e: &Engine) -> bool {
+        let on = match self.fake {
+            Some(_) => self.fake_card.load(Ordering::SeqCst),
+            None => e.gpu.lock().unwrap().is_some(),
+        };
+        on && !self.no_card.load(Ordering::SeqCst)
+    }
+
     async fn url(&self, e: &Arc<Engine>, model: &str) -> Result<String, ApiError> {
         let mut r = self.run.lock().await;
+        let card = self.want_card(e);
         if let Some(x) = r.as_mut() {
             let alive = x
                 .child
                 .as_mut()
                 .is_none_or(|c| matches!(c.try_wait(), Ok(None)));
-            if alive && x.model == model {
+            if alive && x.model == model && x.card == card {
                 return Ok(x.url.clone());
             }
             if let Some(c) = x.child.as_mut() {
@@ -362,19 +424,31 @@ impl Images {
                 _job: None,
                 url: url.clone(),
                 model: model.to_string(),
+                card,
             });
             return Ok(url.clone());
         }
-        let x = self
-            .spawn(e, model)
-            .await
-            .map_err(|m| ApiError::new(502, "engine_error", m))?;
+        let x = match self.spawn(e, model, card).await {
+            Err(m) if card => {
+                self.card_failed(&m);
+                self.spawn(e, model, false).await
+            }
+            x => x,
+        }
+        .map_err(|m| ApiError::new(502, "engine_error", m))?;
         let url = x.url.clone();
         *r = Some(x);
         Ok(url)
     }
 
-    async fn spawn(&self, e: &Arc<Engine>, model: &str) -> Result<Running, String> {
+    fn card_failed(&self, why: &str) {
+        self.no_card.store(true, Ordering::SeqCst);
+        log(&format!(
+            "Pictures: the graphics card failed ({why}). The processor makes the pictures until Hey starts again."
+        ));
+    }
+
+    async fn spawn(&self, e: &Arc<Engine>, model: &str, card: bool) -> Result<Running, String> {
         let s = e.settings();
         let exe = e.engine_dir("sd").join("sd-server.exe");
         if !exe.is_file() {
@@ -392,7 +466,19 @@ impl Images {
         let dir = s.image_models_dir();
         // All logical CPUs: 8 threads made a picture 88 s -> 72 s here, unlike llama-server (TASK-063).
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let device = if card { find_card(&exe).await } else { None };
+        if card && device.is_none() {
+            self.no_card.store(true, Ordering::SeqCst); // do not look again for each picture
+            log(
+                "Pictures: this sd-server build found no graphics card; the processor does the work.",
+            );
+        }
         let mut cmd = Command::new(&exe);
+        if device.is_none() {
+            // Without both, the card build picks a card by itself (measured, TASK-212).
+            cmd.env("GGML_VK_VISIBLE_DEVICES", "");
+        }
+        cmd.args(["--backend", device.as_deref().unwrap_or("cpu")]);
         cmd.args([
             "--listen-ip",
             "127.0.0.1",
@@ -456,13 +542,15 @@ impl Images {
         let _ = std::fs::remove_file(&key_file);
         result?;
         log(&format!(
-            "Image model {model} ready (sd-server on port {port})"
+            "Image model {model} ready (sd-server on port {port}, {})",
+            device.as_deref().unwrap_or("processor")
         ));
         Ok(Running {
             child: Some(child),
             _job: job,
             url,
             model: model.to_string(),
+            card: device.is_some(),
         })
     }
 
@@ -497,7 +585,37 @@ impl Images {
                 ));
             }
         }
+        let (url, id, card) = self.post_job(e, &ask).await?;
+        self.jobs.lock().unwrap().insert(
+            id.clone(),
+            JobView {
+                id: id.clone(),
+                status: "queued".into(),
+                ask,
+                progress: Value::Null,
+                files: vec![],
+                error: None,
+                created: unix_now(),
+                seconds: None,
+            },
+        );
+        tokio::spawn(follow(self.clone(), e.clone(), url, id.clone(), card));
+        Ok(id)
+    }
+
+    /// Starts sd-server when needed and gives it the job: (server address, sd-server's job id, on the card).
+    async fn post_job(
+        &self,
+        e: &Arc<Engine>,
+        ask: &Ask,
+    ) -> Result<(String, String, bool), ApiError> {
         let url = self.url(e, &ask.model).await?;
+        let card = self
+            .run
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|x| x.card && x.url == url);
         let r = e
             .http
             .post(format!("{url}/sdcpp/v1/img_gen"))
@@ -521,22 +639,7 @@ impl Images {
                 format!("sd-server refused the picture ({status}): {msg}"),
             ));
         }
-        let id = v["id"].as_str().unwrap_or_default().to_string();
-        self.jobs.lock().unwrap().insert(
-            id.clone(),
-            JobView {
-                id: id.clone(),
-                status: "queued".into(),
-                ask,
-                progress: Value::Null,
-                files: vec![],
-                error: None,
-                created: unix_now(),
-                seconds: None,
-            },
-        );
-        tokio::spawn(follow(self.clone(), e.clone(), url, id.clone()));
-        Ok(id)
+        Ok((url, v["id"].as_str().unwrap_or_default().to_string(), card))
     }
 
     pub fn view(&self, id: &str) -> Option<JobView> {
@@ -602,15 +705,19 @@ impl Images {
 }
 
 /// Follows one sd-server job until it ends: keeps the progress, saves the PNGs, holds the gate.
-async fn follow(im: Arc<Images>, e: Arc<Engine>, url: String, id: String) {
+/// `id` stays the job's name for the client; `sid` is sd-server's id, new after a retry on the processor.
+/// `card`: the job went to an sd-server on the graphics card. Known from the start, because a dead
+/// sd-server is forgotten by `running()` before this task sees the failure.
+async fn follow(im: Arc<Images>, e: Arc<Engine>, mut url: String, id: String, mut card: bool) {
     let _ticket = e.gate.enter(GATE, Duration::from_secs(1), |_| {}).await;
     let started = std::time::Instant::now();
     let mut misses = 0;
+    let mut sid = id.clone();
     loop {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let got = e
             .http
-            .get(format!("{url}/sdcpp/v1/jobs/{id}"))
+            .get(format!("{url}/sdcpp/v1/jobs/{sid}"))
             .bearer_auth(&im.key)
             .timeout(Duration::from_secs(10))
             .send()
@@ -629,6 +736,24 @@ async fn follow(im: Arc<Images>, e: Arc<Engine>, url: String, id: String) {
             return; // cancelled by stopping sd-server
         }
         let status = v["status"].as_str().unwrap_or("failed").to_string();
+        // A failed picture on the graphics card (driver fault, card memory full): once more on the processor.
+        // shortcut: any failure on the card counts as a card fault, upgrade when sd-server names the cause.
+        if status == "failed" && card {
+            im.card_failed(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("sd-server stopped answering"),
+            );
+            // Only this job's server: another job's retry may already run on a new one.
+            if im.run.lock().await.as_ref().is_some_and(|x| x.url == url) {
+                im.stop().await;
+            }
+            let ask = im.view(&id).map(|j| j.ask).unwrap();
+            if let Ok((u, s, c)) = im.post_job(&e, &ask).await {
+                (url, sid, card, misses) = (u, s, c, 0);
+                continue;
+            }
+        }
         let mut files = vec![];
         let mut error = (status == "failed" || status == "cancelled").then(|| {
             v["error"]["message"]
@@ -832,6 +957,24 @@ mod tests {
 
     fn have() -> Vec<(String, u64)> {
         vec![("sd_turbo.gguf".into(), 2_000_000_000)]
+    }
+
+    #[test]
+    fn only_a_dedicated_card_is_picked_for_pictures() {
+        // Lines of `sd-server -v --list-devices` (Lenovo P51, 2026-12-28).
+        let intel = "ggml_vulkan: 0 = Intel(R) HD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1\n";
+        let quadro = "ggml_vulkan: 1 = Quadro M1200 (NVIDIA) | uma: 0 | rebar: 0 | fp16: 0\r\n";
+        let list = "Vulkan0\tIntel(R) HD Graphics 630\nVulkan1\tQuadro M1200\nCPU\tIntel(R) Core(TM) i7-7700HQ\n";
+        assert_eq!(
+            card_device(&format!("{intel}{quadro}{list}")).as_deref(),
+            Some("vulkan1")
+        );
+        assert_eq!(card_device(&format!("{intel}{list}")), None);
+        // The processor-only build.
+        assert_eq!(
+            card_device("CPU\tIntel(R) Core(TM) i7-7700HQ CPU @ 2.80GHz\n"),
+            None
+        );
     }
 
     #[test]

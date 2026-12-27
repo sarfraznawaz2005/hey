@@ -451,6 +451,13 @@ impl Engine {
             return Ok(());
         }
         if now != "loading" {
+            // The image model leaves the graphics card first: llama.cpp gives a chat model only the card
+            // memory that is free, and Ling wrote 40 % slower next to SD-Turbo on a 4 GB card (TASK-212).
+            // It loads again with the next picture (about 3 s).
+            if !self.images.busy() && self.images.on_card().await {
+                self.images.stop().await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
             let r = self.up_post("/models/load", json!({"model": m.id})).await?;
             if r.get("success") != Some(&Value::Bool(true)) && r.get("error").is_some() {
                 return Err(self.engine_err(&format!(

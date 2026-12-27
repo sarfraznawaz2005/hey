@@ -1,4 +1,4 @@
-//! Engine updates (PLAN 9): newer llama.cpp and stable-diffusion.cpp CPU builds from their GitHub
+//! Engine updates (PLAN 9): newer llama.cpp and stable-diffusion.cpp Vulkan builds from their GitHub
 //! releases. A build must have GitHub's SHA-256, and it must answer with the smallest installed
 //! model before Hey switches to it. The bundled build always stays, and the user can choose it again.
 use super::downloads::{self, Fail, Part};
@@ -47,7 +47,7 @@ const KINDS: [Kind; 2] = [
         exe: "sd-server.exe",
         pin: builds::SD_PIN,
         prefix: "master-",
-        asset: "-bin-win-cpu-x64.zip",
+        asset: "-bin-win-vulkan-x64.zip",
     },
 ];
 const GATE: &str = "engine update";

@@ -9,15 +9,15 @@ function Need-Tool($name, $hint) {
     }
 }
 
-# The pinned engines (Windows x64, tested on this PC; llama = Vulkan build: the CPU files plus ggml-vulkan.dll). SHA-256 = the digest on the GitHub release.
+# The pinned engines (Windows x64, tested on this PC; llama and sd = Vulkan builds: the CPU files plus ggml-vulkan.dll). SHA-256 = the digest on the GitHub release.
 # The llama and sd tags are also in crates\hey-core\src\builds.rs (a test compares them).
 $Engines = @{
     llama   = @{ Exe = 'llama-server.exe'; Env = 'HEY_LLAMA_SRC'; MB = 30
         Repo = 'ggml-org/llama.cpp'; Tag = 'b13526'; File = 'llama-b13526-bin-win-vulkan-x64.zip'
         Sha = 'c33bd0cfc352f926aed876feee6648c48e95ca96c06e4bf4a2d8024ff1ceeb61' }
-    sd      = @{ Exe = 'sd-server.exe'; Local = 'D:\LLMTest\sd-bin'; Env = 'HEY_SD_SRC'; MB = 21
-        Repo = 'leejet/stable-diffusion.cpp'; Tag = 'master-1282-96eeca1'; File = 'sd-master-96eeca1-bin-win-cpu-x64.zip'
-        Sha = '462cd3f7a9a5351e2be197cc6dcd40ded1eb1d97c0b3594a095dc12b1af227aa' }
+    sd      = @{ Exe = 'sd-server.exe'; Local = 'D:\LLMTest\sd-bin-vulkan'; Env = 'HEY_SD_SRC'; MB = 33
+        Repo = 'leejet/stable-diffusion.cpp'; Tag = 'master-1282-96eeca1'; File = 'sd-master-96eeca1-bin-win-vulkan-x64.zip'
+        Sha = 'd485f1439d70c6f2d7a768e2e69206281e591fc448da7da2cca22a8b23ac1550' }
     whisper = @{ Exe = 'whisper-cli.exe'; Local = 'D:\LLMTest\whisper-bin'; Env = 'HEY_WHISPER_SRC'; MB = 9
         Repo = 'ggml-org/whisper.cpp'; Tag = 'b5907'; File = 'whisper-bin-x64.zip'
         Sha = 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b' }

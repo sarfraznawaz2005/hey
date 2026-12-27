@@ -51,7 +51,7 @@ the same way. For maths and physics pictures, get the formula reader first (Sett
 Attach files with -f (text, code, csv, json, pdf, docx; images for vision models):
   cli\hey.exe -f report.pdf "sum this up"
 
-Pictures (get SD-Turbo on the Models page, Image models; about 20-25 s each):
+Pictures (get SD-Turbo on the Models page, Image models; about 20-25 s each, about 6 s with a graphics card):
   cli\hey.exe image -o fox.png a red fox in snow
 In the app, type /image <prompt>, or ask a model with tools for a picture.
 
