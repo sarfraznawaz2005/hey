@@ -571,6 +571,7 @@ impl Session {
                 self.s.tool_trust.clone(),
                 terminal_asker(),
             );
+            t.limit = std::time::Duration::from_secs(60 * self.s.tool_minutes as u64);
             t.web.exa_key = self.s.exa_api_key.clone().filter(|k| !k.is_empty());
             t.web.place = self.s.location.clone();
             t.web.tavily_key = self.s.tavily_api_key.clone().filter(|k| !k.is_empty());
@@ -1048,6 +1049,10 @@ impl Session {
                         }
                     })
                     .await;
+                if !quiet {
+                    let t = super::tools::took(out.took);
+                    eprintln!("{}", st.dim(&format!("  took {t}")));
+                }
                 failed_call = if super::tools::is_failure(&out.text) {
                     key
                 } else {

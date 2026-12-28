@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Every tool result is cut to this size, so one big file cannot fill the context.
 const CAP: usize = 20 * 1024;
@@ -60,7 +60,7 @@ const SPECS: &[Spec] = &[
                 "timeout_s",
                 "integer",
                 false,
-                "Seconds before it is stopped. Default 60, max 600.",
+                "Seconds before it is stopped. Default 60. Hey stops every tool at the time the user set (5 minutes if not changed).",
             ),
         ],
         paths: &[],
@@ -587,6 +587,8 @@ pub struct Tools {
     ask: Asker,
     /// Bad tool arguments so far. The second one stops the loop (one retry, TASK-038).
     pub bad_args: u32,
+    /// From the setting `tool_minutes`; a test sets a short one.
+    pub limit: Duration,
     /// Search keys for web_search. The caller sets them from the settings.
     pub web: super::web::Web,
     /// Only web_search and web_fetch (no -x / wrench off, setting web_tools on).
@@ -600,9 +602,28 @@ pub struct Tools {
     stand_ins: Vec<String>,
 }
 
+/// The longest time one tool call may run, when the setting `tool_minutes` is not changed.
+pub const LIMIT: Duration = Duration::from_secs(300);
+
+/// A time for people: "850 ms", "6.4 s", "2 min 5 s".
+pub fn took(d: Duration) -> String {
+    match d.as_millis() {
+        ms if ms < 1000 => format!("{ms} ms"),
+        ms if ms < 60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        ms => format!("{} min {} s", ms / 60_000, ms % 60_000 / 1000),
+    }
+}
+
 pub struct Outcome {
     pub text: String,
     pub bad_args: bool,
+    /// The time the tool itself ran, without the wait for the user's answer to a question.
+    pub took: Duration,
+}
+
+thread_local! {
+    /// When the running tool call must end; `walk` stops there.
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 impl Tools {
@@ -616,6 +637,7 @@ impl Tools {
             extra_read: vec![],
             ask,
             bad_args: 0,
+            limit: LIMIT,
             web: Default::default(),
             web_only: false,
             no_web: false,
@@ -677,6 +699,7 @@ impl Tools {
                 "Error: bad arguments for {name}: {msg}. Fix the arguments and call the tool again."
             ),
             bad_args: true,
+            took: Duration::ZERO,
         };
         let on = |s: &&Spec| self.offers(s.name);
         let Some(spec) = SPECS.iter().filter(on).find(|s| s.name == name) else {
@@ -721,85 +744,108 @@ impl Tools {
             return Outcome {
                 text: e,
                 bad_args: false,
+                took: Duration::ZERO,
             };
         }
         // The desktop work folder is made on first use (PLAN 22).
         if !matches!(spec.name, "get_system_info" | "web_search" | "web_fetch") {
             let _ = std::fs::create_dir_all(&self.root);
         }
-        let text = match spec.name {
-            "run_shell" => {
-                run_shell(
-                    v["command"].as_str().unwrap_or(""),
-                    v["timeout_s"].as_u64().unwrap_or(60).clamp(1, 600),
-                    &self.root,
-                )
-                .await
-            }
-            "read_file" => read_file(&target, v["offset"].as_u64(), v["limit"].as_u64()),
-            "write_file" => backup(&target).and_then(|b| {
-                std::fs::write(&target, v["content"].as_str().unwrap_or(""))
-                    .map(|_| {
-                        format!(
-                            "Wrote {} ({} bytes).{b}",
-                            target.display(),
-                            v["content"].as_str().unwrap_or("").len()
-                        )
-                    })
-                    .map_err(|e| format!("Error: cannot write {}: {e}.{b}", target.display()))
-            }),
-            "edit_file" => edit_file(
-                &target,
-                v["old_text"].as_str().unwrap_or(""),
-                v["new_text"].as_str().unwrap_or(""),
-            ),
-            "list_dir" => list_dir(&target),
-            "find_files" => find_files(
-                &target,
-                v["pattern"].as_str().unwrap_or("*"),
-                v["sort_by"].as_str().unwrap_or("name"),
-                v["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize,
-            ),
-            "search_text" => search_text(
-                &target,
-                v["text"].as_str().unwrap_or(""),
-                v["pattern"].as_str().unwrap_or("*"),
-            ),
-            "make_dir" => std::fs::create_dir_all(&target)
-                .map(|_| format!("Made folder {}.", target.display()))
-                .map_err(|e| format!("Error: cannot make {}: {e}", target.display())),
-            "move_path" => move_path(&paths[0], &paths[1]),
-            "delete_path" => Ok(paths
-                .iter()
-                .map(|p| delete_path(p, &self.root).unwrap_or_else(|e| e))
-                .collect::<Vec<_>>()
-                .join("\n")),
-            "get_system_info" => Ok(system_info(&self.root)),
-            "web_search" => {
-                self.last_search = v["query"].as_str().unwrap_or("").to_string();
-                let r = self
-                    .web
-                    .search(
-                        v["query"].as_str().unwrap_or(""),
-                        v["max_results"].as_u64().unwrap_or(5) as usize,
+        // No tool runs longer than `limit` (Settings: tool_minutes). Dropping the work stops a command (with
+        // all it started), rg and a web request. A file search does not pause, so `walk` looks at `DEADLINE`.
+        let (limit, at) = (self.limit, Instant::now());
+        let work = async {
+            DEADLINE.set(Some(at + limit)); // for the file searches, which run in this same step
+            match spec.name {
+                "run_shell" => {
+                    run_shell(
+                        v["command"].as_str().unwrap_or(""),
+                        v["timeout_s"]
+                            .as_u64()
+                            .unwrap_or(60)
+                            .clamp(1, limit.as_secs() + 5), // at the limit or above, Hey's own limit answers first
+                        &self.root,
                     )
-                    .await;
-                self.results = (r.iter().flat_map(|t| t.lines()))
-                    .map(str::trim)
-                    .filter(|l| l.starts_with("http") && !l.contains(' '))
-                    .map(String::from)
-                    .collect();
-                self.opened.clear();
-                self.stand_ins.clear();
-                r
-            }
-            "web_fetch" => {
-                // Small models often leave `about` out: the last search says what the user wants.
-                let about = v["about"].as_str().unwrap_or(&self.last_search).to_string();
-                self.open_page(v["url"].as_str().unwrap_or("").trim(), &about)
                     .await
+                }
+                "read_file" => read_file(&target, v["offset"].as_u64(), v["limit"].as_u64()),
+                "write_file" => backup(&target).and_then(|b| {
+                    std::fs::write(&target, v["content"].as_str().unwrap_or(""))
+                        .map(|_| {
+                            format!(
+                                "Wrote {} ({} bytes).{b}",
+                                target.display(),
+                                v["content"].as_str().unwrap_or("").len()
+                            )
+                        })
+                        .map_err(|e| format!("Error: cannot write {}: {e}.{b}", target.display()))
+                }),
+                "edit_file" => edit_file(
+                    &target,
+                    v["old_text"].as_str().unwrap_or(""),
+                    v["new_text"].as_str().unwrap_or(""),
+                ),
+                "list_dir" => list_dir(&target),
+                "find_files" => find_files(
+                    &target,
+                    v["pattern"].as_str().unwrap_or("*"),
+                    v["sort_by"].as_str().unwrap_or("name"),
+                    v["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize,
+                ),
+                "search_text" => {
+                    search_text(
+                        &target,
+                        v["text"].as_str().unwrap_or(""),
+                        v["pattern"].as_str().unwrap_or("*"),
+                    )
+                    .await
+                }
+                "make_dir" => std::fs::create_dir_all(&target)
+                    .map(|_| format!("Made folder {}.", target.display()))
+                    .map_err(|e| format!("Error: cannot make {}: {e}", target.display())),
+                "move_path" => move_path(&paths[0], &paths[1]),
+                "delete_path" => Ok(paths
+                    .iter()
+                    .map(|p| delete_path(p, &self.root).unwrap_or_else(|e| e))
+                    .collect::<Vec<_>>()
+                    .join("\n")),
+                "get_system_info" => Ok(system_info(&self.root)),
+                "web_search" => {
+                    self.last_search = v["query"].as_str().unwrap_or("").to_string();
+                    let r = self
+                        .web
+                        .search(
+                            v["query"].as_str().unwrap_or(""),
+                            v["max_results"].as_u64().unwrap_or(5) as usize,
+                        )
+                        .await;
+                    self.results = (r.iter().flat_map(|t| t.lines()))
+                        .map(str::trim)
+                        .filter(|l| l.starts_with("http") && !l.contains(' '))
+                        .map(String::from)
+                        .collect();
+                    self.opened.clear();
+                    self.stand_ins.clear();
+                    r
+                }
+                "web_fetch" => {
+                    // Small models often leave `about` out: the last search says what the user wants.
+                    let about = v["about"].as_str().unwrap_or(&self.last_search).to_string();
+                    self.open_page(v["url"].as_str().unwrap_or("").trim(), &about)
+                        .await
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
+        };
+        let text = tokio::time::timeout(limit, work).await;
+        DEADLINE.set(None);
+        let spent = at.elapsed();
+        let text = match text {
+            Ok(t) if spent < limit => t,
+            _ => Err(format!(
+                "Error: {name} did not finish in {} and Hey stopped it. Do not run it again like this: ask for less, or tell the user.",
+                took(limit)
+            )),
         };
         let mut text = text.unwrap_or_else(|e| e);
         if let Some(p) = paths
@@ -811,6 +857,7 @@ impl Tools {
         Outcome {
             text: cap(text),
             bad_args: false,
+            took: spent,
         }
     }
 
@@ -1286,7 +1333,7 @@ fn walk(root: &Path, max: usize, mut f: impl FnMut(&Path, &std::fs::Metadata)) -
         };
         for e in rd.flatten() {
             seen += 1;
-            if seen > max {
+            if seen > max || DEADLINE.get().is_some_and(|d| Instant::now() >= d) {
                 return false;
             }
             let Ok(ft) = e.file_type() else { continue };
@@ -1349,24 +1396,25 @@ fn find_files(dir: &Path, pattern: &str, sort_by: &str, limit: usize) -> Result<
     Ok(out.join("\n"))
 }
 
-fn search_text(dir: &Path, text: &str, pattern: &str) -> Result<String, String> {
+async fn search_text(dir: &Path, text: &str, pattern: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err("Error: text is empty.".into());
     }
     if !dir.is_dir() {
         return Err(format!("Error: {} is not a folder.", dir.display()));
     }
-    match on_path("rg.exe").and_then(|rg| search_rg(&rg, dir, text, pattern)) {
-        Some(r) => Ok(r),
-        None => search_builtin(dir, text, pattern),
+    if let Some(rg) = on_path("rg.exe")
+        && let Some(r) = search_rg(&rg, dir, text, pattern).await
+    {
+        return Ok(r);
     }
+    search_builtin(dir, text, pattern)
 }
 
 /// ripgrep, much faster on big folders. Same rules as the built-in search: plain text, any case,
 /// hidden and git-ignored files too, files up to 5 MB, 100 matches. None = rg failed: use the built-in one.
-fn search_rg(rg: &Path, dir: &Path, text: &str, pattern: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(rg)
+async fn search_rg(rg: &Path, dir: &Path, text: &str, pattern: &str) -> Option<String> {
+    let out = tokio::process::Command::new(rg)
         .args([
             "--fixed-strings",
             "--ignore-case",
@@ -1392,7 +1440,9 @@ fn search_rg(rg: &Path, dir: &Path, text: &str, pattern: &str) -> Option<String>
         .arg(dir)
         .stdin(std::process::Stdio::null())
         .creation_flags(0x0800_0000)
+        .kill_on_drop(true) // the time limit of `Tools::call` stops it
         .output()
+        .await
         .ok()?;
     // Exit code 1 = no match, 2 = some files could not be read (matches still count).
     if out.status.code() == Some(1) && out.stdout.is_empty() {
@@ -2367,8 +2417,8 @@ mod tests {
         assert!(asked.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn ripgrep_and_builtin_search_find_the_same_lines() {
+    #[tokio::test]
+    async fn ripgrep_and_builtin_search_find_the_same_lines() {
         let root = tmp("rg");
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
         std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
@@ -2384,9 +2434,13 @@ mod tests {
         };
         let mut a: Vec<&str> = built.lines().collect();
         a.sort();
-        assert_eq!(search_rg(&rg, &root, "apple", "*").unwrap(), a.join("\n"));
+        assert_eq!(
+            search_rg(&rg, &root, "apple", "*").await.unwrap(),
+            a.join("\n")
+        );
         assert_eq!(
             search_rg(&rg, &root, "apple", "*.TXT")
+                .await
                 .unwrap()
                 .lines()
                 .count(),
@@ -2394,6 +2448,7 @@ mod tests {
         );
         assert!(
             search_rg(&rg, &root, "pear", "*")
+                .await
                 .unwrap()
                 .starts_with("No lines")
         );
@@ -2536,6 +2591,40 @@ mod tests {
         .await
         .text;
         assert!(r.contains("did not finish in 1 s"), "{r}");
+        // The limit for every tool is below the time the model asked for: Hey stops the tool and says so.
+        t.limit = Duration::from_millis(1500);
+        let at = std::time::Instant::now();
+        let r = call(
+            &mut t,
+            "run_shell",
+            json!({"command": "Start-Sleep 30", "timeout_s": 9999}),
+        )
+        .await
+        .text;
+        assert!(
+            r.contains("run_shell did not finish in 1.5 s and Hey stopped it"),
+            "{r}"
+        );
+        assert!(at.elapsed() < Duration::from_secs(10));
+        // A file search ends at the limit too, and the model is told.
+        t.limit = Duration::ZERO;
+        let r = call(&mut t, "find_files", json!({"path": ".", "pattern": "*"})).await;
+        assert!(
+            r.text
+                .contains("find_files did not finish in 0 ms and Hey stopped it"),
+            "{}",
+            r.text
+        );
+        t.limit = LIMIT;
+        let r = call(&mut t, "find_files", json!({"path": ".", "pattern": "*"})).await;
+        assert!(
+            r.text.contains("made.txt") && r.took < Duration::from_secs(5),
+            "{}",
+            r.text
+        );
+        assert_eq!(took(Duration::from_millis(850)), "850 ms");
+        assert_eq!(took(LIMIT), "5 min 0 s");
+        assert_eq!(took(Duration::from_secs(125)), "2 min 5 s");
     }
 
     #[tokio::test]

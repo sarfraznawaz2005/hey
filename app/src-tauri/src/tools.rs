@@ -142,6 +142,8 @@ pub struct ToolResult {
     text: String,
     bad_args: bool,
     summary: String,
+    /// The time the tool ran, without the wait for the user's answer.
+    ms: u64,
 }
 
 #[tauri::command]
@@ -177,6 +179,8 @@ pub async fn tool_call(
     let stopped = chat.stop.notified();
     let mut t = chat.tools.lock().await;
     t.web_only = web_only; // the wrench may change between calls
+    let minutes = Settings::load().map_or(5, |s| s.tool_minutes); // read each time: no restart needed
+    t.limit = std::time::Duration::from_secs(60 * minutes as u64);
     let mut summary = String::new();
     let mut on_start = |s: &str| summary = s.to_string();
     // Dropping the call ends its work: a command and everything it started, or a web request.
@@ -187,6 +191,7 @@ pub async fn tool_call(
     Ok(ToolResult {
         text: o.text,
         bad_args: o.bad_args,
+        ms: o.took.as_millis() as u64,
         summary,
     })
 }

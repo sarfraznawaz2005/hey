@@ -157,3 +157,8 @@ export function timeLeft(ms: number): string {
   const min = Math.max(1, Math.round(ms / 60_000));
   return `About ${min} minute${min === 1 ? "" : "s"} left.`;
 }
+
+/** A time for people: "850 ms", "6.4 s", "2 min 5 s". */
+export const took = (ms: number) => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60_000)} min ${Math.floor(ms % 60_000 / 1000)} s`;
+/** A tool step with its time at the end ("web_search rain · 1.2 s"), as [step, time]. Old chats have no time. */
+export const stepTime = (step: string): [string, string] => { const m = / · (\d[\d.]* (?:ms|s|min \d+ s))$/.exec(step); return m ? [step.slice(0, m.index), m[1]] : [step, ""]; };

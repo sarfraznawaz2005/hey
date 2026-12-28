@@ -35,6 +35,7 @@ export type Stats = {
   note?: string;
   /** Tool steps in this answer (CLI and desktop) and their one-line summaries (desktop). */
   tool_steps?: number;
+  tool_minutes?: number;
   tools?: string[];
   /** Thoughts, texts and tool steps in the order they came (PLAN 79). The last text is the message's `content`. */
   flow?: Done[];

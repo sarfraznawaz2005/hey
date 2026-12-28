@@ -4,7 +4,7 @@ import { Markdown, CopyButton } from "./Markdown";
 import { Button, IconButton, Modal, Tip } from "./ui";
 import { images, savePicture, type ImageJob } from "../lib/api";
 import { progressOf, splitImages, type Picture } from "../lib/images";
-import { flowOf, splitAttachments, STATS_HELP, thoughtSoFar, statsLine, QUICK_READ } from "../lib/chat";
+import { flowOf, splitAttachments, STATS_HELP, thoughtSoFar, statsLine, QUICK_READ, stepTime } from "../lib/chat";
 import { plainText } from "../lib/exporters";
 import type { Message } from "../lib/types";
 import { cn } from "../lib/cn";
@@ -224,8 +224,9 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
         return (
           <ul key={i} className="mb-2 space-y-0.5 text-xs text-muted" aria-label="Tool steps">
             {g.tools.map((t, j) => {
-              const [name] = /^[\w-]+/.exec(t) ?? [""]; // each step starts with the name of its tool
-              return <li key={j} className="truncate font-mono">· <span className="font-medium text-accent">{name}</span>{t.slice(name.length)}</li>;
+              const [step, time] = stepTime(t);
+              const [name] = /^[\w-]+/.exec(step) ?? [""]; // each step starts with the name of its tool
+              return <li key={j} className="flex gap-2 font-mono"><span className="min-w-0 truncate">· <span className="font-medium text-accent">{name}</span>{step.slice(name.length)}</span>{time && <span className="shrink-0 text-muted">{time}</span>}</li>;
             })}
           </ul>
         );

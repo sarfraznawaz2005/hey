@@ -61,6 +61,8 @@ pub struct Settings {
     pub web_tools: bool,
     /// CLI and desktop: one answer stops after this many tool steps, so a model cannot loop without end.
     pub tool_steps: u32,
+    /// CLI and desktop: no tool call runs longer than this many minutes; Hey stops it and tells the model.
+    pub tool_minutes: u32,
     /// web_search: Exa first, then Tavily, else DuckDuckGo (PLAN 22). Stored as plain text in this file.
     pub exa_api_key: Option<String>,
     pub tavily_api_key: Option<String>,
@@ -184,6 +186,7 @@ impl Default for Settings {
             app_tools: false,
             web_tools: true,
             tool_steps: 20,
+            tool_minutes: 5,
             exa_api_key: None,
             tavily_api_key: None,
             lan_access: false,
@@ -568,6 +571,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("app_tools", "true/false"),
     ("web_tools", "true/false"),
     ("tool_steps", "5-100 (tool steps in one answer)"),
+    ("tool_minutes", "1-60 (longest time for one tool, minutes)"),
     ("exa_api_key", "text, or none"),
     ("tavily_api_key", "text, or none"),
     ("lan_access", "true/false (other PCs need the api_key)"),
@@ -691,6 +695,11 @@ fn find_key(key: &str) -> Result<Kind, String> {
         "tool_steps" => Kind::Int {
             min: 5,
             max: 100,
+            zero_word: None,
+        },
+        "tool_minutes" => Kind::Int {
+            min: 1,
+            max: 60,
             zero_word: None,
         },
         "cli_default_model" | "api_default_model" | "api_key" | "exa_api_key"
@@ -923,6 +932,12 @@ mod tests {
         s.set_key("tool_steps", "50").unwrap();
         assert_eq!(s.tool_steps, 50);
         assert!(s.set_key("tool_steps", "1000").is_err());
+        assert_eq!(s.tool_minutes, 5);
+        s.set_key("tool_minutes", "10").unwrap();
+        assert_eq!(s.tool_minutes, 10);
+        assert!(
+            s.set_key("tool_minutes", "0").is_err() && s.set_key("tool_minutes", "61").is_err()
+        );
         s.set_key("voice_model", "ggml-tiny.en.bin").unwrap();
         s.set_key("voice_device", "Microphone (Realtek)").unwrap();
         assert_eq!(

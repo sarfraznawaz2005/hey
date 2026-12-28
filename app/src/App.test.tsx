@@ -122,16 +122,16 @@ vi.mock("./lib/api", async () => {
     setWeb: async (on: boolean) => { store.webOn = on; store.calls.push(`web ${on}`); },
     call: async (chatId: number, name: string, args: string, webOnly: boolean) => {
       store.calls.push(`tool ${name} ${args}${webOnly ? " web-only" : ""}`);
-      if (store.mode === "fail") return { text: "Error: no", bad_args: false, summary: `${name} .` };
-      if (store.pages) return { text: name === "web_search" ? "Web results for 'x':\n1. A page" : "Page text", bad_args: false, summary: `${name} .` };
-      if (name !== "run_shell") return { text: "a.txt", bad_args: false, summary: `${name} .` };
+      if (store.mode === "fail") return { text: "Error: no", bad_args: false, ms: 7, summary: `${name} .` };
+      if (store.pages) return { text: name === "web_search" ? "Web results for 'x':\n1. A page" : "Page text", bad_args: false, ms: 7, summary: `${name} .` };
+      if (name !== "run_shell") return { text: "a.txt", bad_args: false, ms: 7, summary: `${name} .` };
       // Like Rust: the question goes to the window and the call waits for the answer.
       const a = await new Promise<string>((r) => {
         store.answer = r;
         store.events["hey://tool-ask"]({ id: 7, chat_id: chatId, text: "PowerShell command:\n  dir", question: "Run?", always: "always this session" });
       });
       if (a === "yes" && store.long) await new Promise((_, no) => { store.halt = () => no("Stopped."); });
-      return { text: a === "yes" ? "exit code 0" : "The user said no.", bad_args: false, summary: "run_shell dir" };
+      return { text: a === "yes" ? "exit code 0" : "The user said no.", bad_args: false, ms: 7, summary: "run_shell dir" };
     },
     answer: async (id: number, a: string) => { store.calls.push(`answer ${id} ${a}`); store.answer?.(a); },
     stop: async (chatId: number) => { store.calls.push(`tool stop ${chatId}`); store.halt(); },
@@ -678,8 +678,8 @@ describe("desktop tools", () => {
     expect(first.messages[0].content).toMatch(/^You are Hey[^\n]*\n\nTOOL NOTE$/);
     expect(first.messages[0].content).not.toContain("no internet");
     expect(second.messages.slice(-2)).toMatchObject([{ role: "assistant", tool_calls: [{ id: "c0" }] }, { role: "tool", tool_call_id: "c0", content: "a.txt" }]);
-    expect(screen.getByRole("list", { name: "Tool steps" }).textContent).toBe("· list_dir .");
-    expect(store.msgs.find((m) => m.role === "assistant")!.stats).toMatchObject({ tool_steps: 1, tools: ["list_dir ."] });
+    expect(screen.getByRole("list", { name: "Tool steps" }).textContent).toMatch(/^· list_dir \.7 ms$/); // each step shows its time
+    expect(store.msgs.find((m) => m.role === "assistant")!.stats).toMatchObject({ tool_steps: 1, tools: [expect.stringMatching(/^list_dir \. · 7 ms$/)] });
   });
 
   it("safety net: the model says it cannot search while web search is on, so Hey searches itself", async () => {
@@ -735,7 +735,7 @@ describe("desktop tools", () => {
     const m = store.msgs.at(-1)!;
     // One answer in the order it came; the quick one is no own version any more.
     expect(m.versions.map((v) => v.content)).toEqual(["Answer number 4"]);
-    expect(m.stats).toMatchObject({ tools: ["web_search .", "web_fetch ."], flow: [{ tool: "web_search ." }, { text: "Answer number 2" }, { tool: "web_fetch ." }] });
+    expect(m.stats).toMatchObject({ tools: [expect.stringMatching(/^web_search \. · 7 ms$/), expect.stringMatching(/^web_fetch \. · 7 ms$/)], flow: [{ tool: expect.stringMatching(/^web_search \. · 7 ms$/) }, { text: "Answer number 2" }, { tool: expect.stringMatching(/^web_fetch \. · 7 ms$/) }] });
     expect(screen.getAllByTestId("msg-assistant").at(-1)!.textContent).toMatch(/web_search.*Answer number 2.*web_fetch.*Answer number 4/s);
     expect(m.stats!.quick).toBeUndefined();
     expect(screen.queryByRole("button", { name: "Look deeper" })).toBeNull();
@@ -763,7 +763,7 @@ describe("desktop tools", () => {
     await sendText("list");
     await screen.findByText("Answer number 2");
     await waitFor(() => expect(store.msgs).toHaveLength(2));
-    const flow = [{ text: "I look first." }, { tool: "list_dir ." }, { tool: "read_file: not offered" }];
+    const flow = [{ text: "I look first." }, { tool: expect.stringMatching(/^list_dir \. · 7 ms$/) }, { tool: "read_file: not offered" }];
     const m = store.msgs.at(-1)!;
     expect(m).toMatchObject({ content: "Answer number 2", stats: { flow } });
     m.stats!.finish = "length";

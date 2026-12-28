@@ -15,7 +15,7 @@ import { ApiError, chatStream, connect, db, engineStatus, images, listModels, mo
 import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
 import { addCallDelta, AGAIN, callMessage, isFailure, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
-import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, type ThinkLevel, thoughtSoFar, timeLeft, titleFrom, withDefaultThink } from "./lib/chat";
+import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, type ThinkLevel, thoughtSoFar, timeLeft, titleFrom, took, withDefaultThink } from "./lib/chat";
 import { slowDense } from "./lib/hf";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
 import type { Chat, Done, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
@@ -514,7 +514,7 @@ export default function App() {
               pics.push({ links: pictureLinks(a.prompt, job.files), meta: pictureMeta(job) });
               text = `Done: ${job.files.length} picture(s) made and shown to the user (seed ${job.ask.seed}, ${job.seconds} s). Reply with one short sentence. Do not add links or images.`;
             }
-            step(`generate_image: ${typeof a === "string" ? "bad arguments" : a.prompt}`);
+            step(`generate_image: ${typeof a === "string" ? "bad arguments" : `${a.prompt} · ${took((pics.at(-1)!.meta.seconds ?? 0) * 1000)}`}`);
             if (typeof a !== "string") flow.push({ text: pics.at(-1)!.links });
             sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: text });
             if (typeof a === "string" && ++badArgs >= 2) throw new Error(`The model sent bad tool arguments again, so Hey stopped. Last error: ${text}`);
@@ -538,7 +538,7 @@ export default function App() {
           const r = await tools.call(chat.id, c.name, c.args, webOnly);
           if (ctrl.signal.aborted) throw new DOMException("stopped", "AbortError");
           failedCall = isFailure(r.text) ? c.name + c.args : "";
-          step(r.summary || c.name); // the summary starts with the tool name
+          step(`${r.summary || c.name} · ${took(r.ms)}`); // the summary starts with the tool name
           sent.push({ role: "tool", tool_call_id: c.id || `call_${i}`, content: r.text });
           if (r.bad_args && ++badArgs >= 2) throw new Error(`The model sent bad tool arguments again, so Hey stopped. Last error: ${r.text}`);
         }

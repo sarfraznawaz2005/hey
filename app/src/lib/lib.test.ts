@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { SseParser } from "./sse";
 import { STEPS, counted, verdict } from "./modeltest";
 import { checkParam, paramFields } from "./params";
-import { buildBody, dayGroup, slowRead, splitAttachments, timeLeft, statsFrom, statsLine, titleFrom } from "./chat";
+import { buildBody, dayGroup, slowRead, splitAttachments, timeLeft, statsFrom, statsLine, titleFrom, took, stepTime } from "./chat";
 import { bestFile, groupFiles, quantHint, saneTotal, slowDense } from "./hf";
 
 describe("safety net for 'I cannot search'", () => {
@@ -386,5 +386,14 @@ describe("bestFile", () => {
     expect(bestFile(all, (s) => s <= 3)?.name).toBe("m-IQ2_M.gguf");
     expect(bestFile(all.slice(3), () => true)?.name).toBe("m-Q6_K.gguf");
     expect(bestFile(all, () => false)).toBeNull();
+  });
+});
+
+describe("tool step times", () => {
+  it("shows ms, s and minutes, and splits the time off a step", () => {
+    expect([took(850.4), took(6400), took(125_000)]).toEqual(["850 ms", "6.4 s", "2 min 5 s"]);
+    expect(stepTime(`web_search rain · ${took(6400)}`)).toEqual(["web_search rain", "6.4 s"]);
+    expect(stepTime(`run_shell dir · ${took(125_000)}`)).toEqual(["run_shell dir", "2 min 5 s"]);
+    expect(stepTime("web_search a · b")).toEqual(["web_search a · b", ""]); // an old chat: no time
   });
 });

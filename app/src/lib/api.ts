@@ -115,7 +115,7 @@ export const tools = {
   set: (on: boolean) => invoke<void>("tools_set", { on }),
   setWeb: (on: boolean) => invoke<void>("web_set", { on }),
   call: (chatId: number, name: string, args: string, webOnly: boolean) =>
-    invoke<{ text: string; bad_args: boolean; summary: string }>("tool_call", { chatId, name, args, webOnly }),
+    invoke<{ text: string; bad_args: boolean; summary: string; ms: number }>("tool_call", { chatId, name, args, webOnly }),
   answer: (id: number, answer: "yes" | "no" | "always") => invoke<void>("tool_answer", { id, answer }),
   /** Ends the tool that runs now in this chat. */
   stop: (chatId: number) => invoke<void>("tool_stop", { chatId }),
