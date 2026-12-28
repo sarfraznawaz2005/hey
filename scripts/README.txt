@@ -116,6 +116,7 @@ Tray icon: click = quick chat window (click again to close), right click = menu
 it and free the RAM. Hey.exe --tray starts it hidden in the tray.
 The quick window opens in the bottom-right corner. Drag its edge to resize it;
 Hey remembers the size. New chats use the model you used last, in both windows.
+Dot on the icon: red = no model loaded, yellow = a model loads, green = ready, blue = the AI writes
 
 Models: click "Models" at the bottom left of the full window. There you can load,
 rename, delete (to the Recycle Bin) and download models: suggested models, Hugging

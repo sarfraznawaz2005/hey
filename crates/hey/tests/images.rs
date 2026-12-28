@@ -236,6 +236,11 @@ async fn the_image_model_leaves_the_card_before_a_chat_model_loads() {
     h.engine.images.fake_card.store(true, SeqCst);
     picture().await;
     assert!(h.engine.images.on_card().await);
+    // The chat model runs on the processor (chat switch off): the picture model keeps the card.
+    assert_eq!(chat().await.0, 200);
+    assert!(h.engine.images.loaded().await.is_some());
+    // The chat model goes on the card too: the picture model leaves first.
+    *h.engine.gpu.lock().unwrap() = Some(("Card".into(), 64 << 30));
     let (st, _, v) = h
         .post(
             "/v1/chat/completions",

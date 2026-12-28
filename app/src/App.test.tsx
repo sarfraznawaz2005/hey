@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false }));
+const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -188,7 +188,7 @@ vi.mock("./lib/api", async () => {
     cleanup: async (del: boolean) => { store.calls.push(`cleanup ${del}`); },
     newKey: async () => { store.prefs.api_key = "hey-abc123"; store.calls.push("new key"); return "hey-abc123"; },
     hfToken: async (t: string | null) => { store.calls.push(`hf ${t}`); store.prefs.hf_token = !!t; },
-    restartEngine: async () => { store.calls.push("restart"); },
+    restartEngine: async () => { store.calls.push("restart"); await store.restartGate; },
     openDir: async () => {},
     pickFolder: async () => "D:\\LLMTest\\models",
     pcInfo: async () => ({ cpu: "Intel Core i5-8250U", threads: 8, ram_total: 34e9, ram_free: 15e9, disk_free: 200e9, models_dir: "C:\\Hey\\models" }),
@@ -227,7 +227,7 @@ vi.mock("./lib/api", async () => {
     check: async () => { store.calls.push("app check"); if (store.updateErr) throw store.updateErr; return store.update; },
     install: async () => { store.calls.push("app install"); return (store.update = { ...store.update, state: "downloading", done: 35e6 }); },
   };
-  return { stopAttach: async () => { store.calls.push("attach stop"); store.halt(); }, FORMULA_FILES: ["a.onnx", "b.onnx"], formulasReady: async () => store.formulas, searchReady: async () => false, ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ port: store.portUser ? 14747 : 4747, wanted_port: 4747, port_user: store.portUser, loaded: store.loaded, loading: [], models_dir: "C:\\m", online: !store.offline, ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
+  return { stopAttach: async () => { store.calls.push("attach stop"); store.halt(); }, FORMULA_FILES: ["a.onnx", "b.onnx"], formulasReady: async () => store.formulas, searchReady: async () => false, ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ port: store.portUser ? 14747 : 4747, wanted_port: 4747, port_user: store.portUser, loaded: store.loaded, loading: [], models_dir: "C:\\m", online: !store.offline, card: store.card, ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
 });
 
 import App from "./App";
@@ -238,7 +238,7 @@ import { SUGGESTED } from "./lib/catalog";
 
 beforeEach(() => {
   for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
-  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, card: null, restartGate: null, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -356,6 +356,24 @@ describe("engine updates, moved folder and clean-up", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
     fireEvent.click(await screen.findByRole("button", { name: page }));
   };
+  it("chats and pictures have their own graphics card switch", async () => {
+    render(<App />);
+    await settings("Engine");
+    // No dedicated card: the picture switch cannot be used.
+    const none = await screen.findByRole("switch", { name: "Use the graphics card for pictures" });
+    expect((none as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+    store.card = { name: "Quadro M1200", good: true };
+    render(<App />);
+    await settings("Engine");
+    const pics = await screen.findByRole("switch", { name: "Use the graphics card for pictures" });
+    await waitFor(() => expect(pics.getAttribute("aria-checked")).toBe("true")); // automatic: a good card
+    fireEvent.click(pics);
+    await waitFor(() => expect(store.calls).toContain("set gpu_images=false"));
+    fireEvent.click(screen.getByRole("switch", { name: "Use the graphics card for chats" }));
+    await waitFor(() => expect(store.calls).toContain("set gpu=true"));
+  });
+
   it("compares both engines, shows the run and the result, and can stop", async () => {
     render(<App />);
     await settings("Engine");
@@ -1029,8 +1047,16 @@ describe("settings pages (PLAN 8.4)", () => {
     fireEvent.change(port, { target: { value: "4800" } });
     fireEvent.keyDown(port, { key: "Enter" });
     expect((await screen.findByRole("status")).textContent).toContain("api_port after a restart");
+    let restarted = () => {};
+    store.restartGate = new Promise<void>((r) => { restarted = r; });
     fireEvent.click(screen.getByRole("button", { name: "Restart engine" }));
-    await waitFor(() => expect(store.calls).toContain("restart"));
+    // While it restarts the button says so and takes no second click.
+    const busy = await screen.findByRole("button", { name: "Restarting…" });
+    expect((busy as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(busy);
+    restarted();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Restarting…" })).toBeNull());
+    expect(store.calls.filter((c) => c === "restart")).toHaveLength(1);
     fireEvent.click(screen.getByRole("switch", { name: "Other PCs on the network" }));
     await waitFor(() => expect(store.calls.slice(-2)).toEqual(["new key", "set lan_access=true"]));
     expect(await screen.findByRole("button", { name: "Copy API key" })).toBeTruthy();

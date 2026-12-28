@@ -23,6 +23,8 @@ pub struct Settings {
     pub threads: u32,
     /// Use a dedicated graphics card (built-in graphics are never used). None = only a good one, see `cards`.
     pub gpu: Option<bool>,
+    /// The same for pictures, apart from chats: on a weak card pictures gain and chats do not (PLAN 92).
+    pub gpu_images: Option<bool>,
     pub lock_model: bool,
     pub load_anyway: bool,
     pub strict_mode: bool,
@@ -163,6 +165,7 @@ impl Default for Settings {
             default_ctx: 8192,
             threads: 0,
             gpu: None,
+            gpu_images: None,
             lock_model: false,
             load_anyway: false,
             strict_mode: false,
@@ -451,7 +454,7 @@ impl Settings {
         let v = value.trim();
         let new: serde_json::Value = match kind {
             Kind::Bool => match v.to_ascii_lowercase().as_str() {
-                "auto" if key == "gpu" => serde_json::Value::Null,
+                "auto" if key == "gpu" || key == "gpu_images" => serde_json::Value::Null,
                 "true" | "on" | "yes" | "1" => true.into(),
                 "false" | "off" | "no" | "0" => false.into(),
                 _ => return Err(format!("{key} must be true or false, got '{v}'.")),
@@ -532,7 +535,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ("threads", "1-64, or auto"),
     (
         "gpu",
-        "true/false, or auto (a dedicated graphics card with 4 GB or more)",
+        "chats: true/false, or auto (a dedicated graphics card with 4 GB or more)",
+    ),
+    (
+        "gpu_images",
+        "pictures: true/false, or auto (a dedicated graphics card with 4 GB or more)",
     ),
     ("lock_model", "true/false"),
     ("load_anyway", "true/false"),
@@ -716,6 +723,7 @@ fn find_key(key: &str) -> Result<Kind, String> {
             zero_word: Some("auto"),
         },
         "gpu"
+        | "gpu_images"
         | "lock_model"
         | "load_anyway"
         | "strict_mode"
@@ -883,6 +891,11 @@ mod tests {
         assert!(s.set_key("global_hotkey", "Q").is_err());
         s.set_key("global_hotkey", "Alt+Space").unwrap();
         assert_eq!(s.global_hotkey.as_deref(), Some("Alt+Space"));
+        assert_eq!(s.gpu_images, None);
+        s.set_key("gpu_images", "on").unwrap();
+        assert_eq!(s.gpu_images, Some(true));
+        s.set_key("gpu_images", "auto").unwrap();
+        assert_eq!(s.gpu_images, None);
         assert_eq!(s.gpu, None);
         s.set_key("gpu", "off").unwrap();
         assert_eq!(s.gpu, Some(false));

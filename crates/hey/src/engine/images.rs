@@ -393,11 +393,15 @@ impl Images {
         Err("the test picture took more than 5 minutes".into())
     }
 
-    /// Pictures follow the chat engine's card choice ("Use the graphics card" and its automatic rule).
+    /// Pictures have their own switch (`gpu_images`). Automatic: a dedicated card with 4 GB or more.
     fn want_card(&self, e: &Engine) -> bool {
         let on = match self.fake {
             Some(_) => self.fake_card.load(Ordering::SeqCst),
-            None => e.gpu.lock().unwrap().is_some(),
+            None => match (e.settings().gpu_images, &*e.card.lock().unwrap()) {
+                (Some(false), _) | (_, None) => false,
+                (Some(true), Some(_)) => true,
+                (None, Some((_, good))) => *good,
+            },
         };
         on && !self.no_card.load(Ordering::SeqCst)
     }

@@ -43,6 +43,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
   const [p, setP] = useState<Prefs | null>(null);
   const [page, setPage] = useState<Page>(start);
   const [restart, setRestart] = useState<string[]>([]);
+  const [restarting, setRestarting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [imgModels, setImgModels] = useState<ImageModel[]>([]);
   const [vinfo, setVinfo] = useState<VoiceInfo | null>(null);
@@ -52,6 +53,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
   useEffect(() => { if (page === "About") modelApi.readTexts().then((bytes) => setTexts({ bytes }), () => {}); }, [page]);
   const [eng, setEng] = useState<Awaited<ReturnType<typeof engineStatus>> | null>(null);
   const gpu = eng?.gpu ?? null;
+  const card = eng?.card ?? null; // the PC's dedicated card, also when chats do not use it
   useEffect(() => { if (page === "Engine" || page === "API") engineStatus().then(setEng, () => {}); }, [page, restart]);
   /** A saved key to remove, after the question. */
   const [removing, setRemoving] = useState<{ name: string; text: string; run: () => void } | null>(null);
@@ -161,7 +163,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
         {restart.length > 0 && (
           <div role="status" className="mb-3 flex items-center gap-3 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-sm">
             <span className="flex-1">The engine uses the new {restart.join(", ")} after a restart. A loaded model unloads.</span>
-            <Button onClick={async () => { setErr(null); try { await prefs.restartEngine(); setRestart([]); toast("The engine is restarted."); } catch (e) { setErr(String(e)); } }}>Restart engine</Button>
+            <Button disabled={restarting} onClick={async () => { setErr(null); setRestarting(true); try { await prefs.restartEngine(); setRestart([]); toast("The engine is restarted."); } catch (e) { setErr(String(e)); } finally { setRestarting(false); } }}>{restarting ? "Restarting…" : "Restart engine"}</Button>
           </div>
         )}
         {page === "General" && (
@@ -338,7 +340,8 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             <EngineBuilds />
             <EngineCompare />
             <Row label="CPU threads" hint="auto = physical cores (best on most PCs), or 1–64."><Field label="CPU threads" width="w-24" value={p.threads === 0 ? "auto" : t("threads")} onSave={(v) => set("threads", v)} /></Row>
-            <Row label="Use the graphics card" hint={gpu ? `In use: ${gpu}, for chats and pictures. On an old card, chats can be slower: compare with it off. Turn it off also if models do not load or Hey stops.` : "On by itself when this PC has a dedicated graphics card with 4 GB or more. Built-in graphics are slower than the processor, so Hey never uses them."}><Switch label="Use the graphics card" on={(p.gpu as boolean | null) ?? !!gpu} onChange={(on) => set("gpu", on)} /></Row>
+            <Row label="Use the graphics card for chats" hint={gpu ? `In use: ${gpu}. On an old card, chats can be slower: compare with it off. Turn it off also if models do not load or Hey stops.` : "On by itself when this PC has a dedicated graphics card with 4 GB or more. Built-in graphics are slower than the processor, so Hey never uses them."}><Switch label="Use the graphics card for chats" on={(p.gpu as boolean | null) ?? !!gpu} onChange={(on) => set("gpu", on)} /></Row>
+            <Row label="Use the graphics card for pictures" hint={card ? `${card.name}: pictures are 2 to 3 times faster on a card. It works at once, with no restart. If a picture fails on the card, Hey makes it on the processor.` : "This PC has no dedicated graphics card, so the processor makes the pictures."}><Switch label="Use the graphics card for pictures" on={!!card && ((p.gpu_images as boolean | null) ?? card.good)} onChange={(on) => set("gpu_images", on)} disabled={!card} /></Row>
             <Row label="Load time limit" hint="Seconds a model may take to load (10–3600)."><Field label="Load time limit" width="w-24" value={t("load_timeout_secs")} onSave={(v) => set("load_timeout_secs", v)} /></Row>
             <Row label="Engine logs"><Button onClick={() => prefs.openDir("logs")}>Open logs folder</Button></Row>
           </>

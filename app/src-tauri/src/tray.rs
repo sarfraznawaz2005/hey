@@ -64,45 +64,52 @@ pub fn up_opens(now: Instant, down: Option<Instant>, blur_hidden: Option<Instant
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Look {
-    /// No model in RAM (or the engine is off): yellow.
+    /// No model in RAM (or the engine is off): red.
     NoModel,
     /// A model is in RAM and ready: green.
     Loaded,
-    /// A model is loading: green, blinking.
+    /// A model is loading: yellow.
     Loading,
     /// An answer is being written (any client): blue.
     Generating,
 }
 
-/// The app icon with a status dot in the lower right that always shows the state.
-/// `blink` hides the dot (loading animation).
-pub fn icon(look: Look, blink: bool) -> Image<'static> {
-    let base = Image::from_bytes(include_bytes!("../icons/32x32.png")).expect("bundled icon");
-    let (w, h) = (base.width(), base.height());
-    let mut px = base.rgba().to_vec();
-    let color = match look {
-        _ if blink => return Image::new_owned(px, w, h),
-        Look::NoModel => [0xea, 0xb3, 0x08], // yellow
-        Look::Loaded | Look::Loading => [0x16, 0xa3, 0x4a], // green
+fn color(look: Look) -> [u8; 3] {
+    match look {
+        Look::NoModel => [0xdc, 0x26, 0x26],    // red
+        Look::Loading => [0xea, 0xb3, 0x08],    // yellow
+        Look::Loaded => [0x16, 0xa3, 0x4a],     // green
         Look::Generating => [0x25, 0x63, 0xeb], // blue
-    };
-    let (cx, cy, r) = (w as f32 - 7.5, h as f32 - 7.5, 7.0f32);
-    for y in 0..h {
-        for x in 0..w {
-            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-            if d <= r {
-                let i = ((y * w + x) * 4) as usize;
-                // A white ring keeps the dot visible on a dark or a light taskbar.
-                let c = if d > r - 1.6 {
-                    [0xff, 0xff, 0xff]
-                } else {
-                    color
-                };
-                px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 0xff]);
-            }
+    }
+}
+
+/// Drawn at 64 px, Windows makes it smaller: sharper than a 32 px picture on a scaled screen.
+const SIZE: u32 = 64;
+/// The logo takes 7/8 of the square, so the dot can stand out of its corner.
+const LOGO: u32 = 56;
+/// The empty margin of the logo file (128 px), cut off so the logo is as big as the tray allows.
+const MARGIN: u32 = 5;
+const DOT: f32 = 13.0;
+
+/// The tray icon, also used for the taskbar button: the green logo in the lower left, and a status dot
+/// with a white ring (visible on a dark or a light taskbar) that stands out of its upper right corner.
+pub fn icon(look: Look) -> Image<'static> {
+    let logo = image::load_from_memory(include_bytes!("../icons/128x128.png"))
+        .expect("bundled icon")
+        .crop_imm(MARGIN, MARGIN, 128 - 2 * MARGIN, 128 - 2 * MARGIN)
+        .resize_exact(LOGO, LOGO, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let mut canvas = image::RgbaImage::new(SIZE, SIZE);
+    image::imageops::replace(&mut canvas, &logo, 0, (SIZE - LOGO) as i64);
+    let (cx, cy, c) = (SIZE as f32 - DOT, DOT, color(look));
+    for (x, y, p) in canvas.enumerate_pixels_mut() {
+        let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+        if d <= DOT {
+            let c = if d > DOT - 3.0 { [0xff; 3] } else { c };
+            *p = image::Rgba([c[0], c[1], c[2], 0xff]);
         }
     }
-    Image::new_owned(px, w, h)
+    Image::new_owned(canvas.into_raw(), SIZE, SIZE)
 }
 
 /// What the menu shows. Rebuilt only when this changes.
@@ -417,32 +424,27 @@ mod tests {
     }
 
     #[test]
-    fn status_dot_colors() {
-        let px = |img: &Image, x: u32, y: u32| {
-            let i = ((y * img.width() + x) * 4) as usize;
-            img.rgba()[i..i + 3].to_vec()
+    fn the_status_dot_has_the_colour_of_the_state() {
+        let at = |img: &Image, x: u32, y: u32| {
+            let i = ((y * SIZE + x) * 4) as usize;
+            img.rgba()[i..i + 4].to_vec()
         };
-        let (w, h) = (
-            icon(Look::NoModel, false).width(),
-            icon(Look::NoModel, false).height(),
-        );
-        let (x, y) = (w - 8, h - 8);
-        assert_eq!(
-            px(&icon(Look::NoModel, false), x, y),
-            vec![0xea, 0xb3, 0x08]
-        );
-        assert_eq!(px(&icon(Look::Loaded, false), x, y), vec![0x16, 0xa3, 0x4a]);
-        assert_eq!(
-            px(&icon(Look::Loading, false), x, y),
-            vec![0x16, 0xa3, 0x4a]
-        );
-        assert_eq!(
-            px(&icon(Look::Generating, false), x, y),
-            vec![0x25, 0x63, 0xeb]
-        );
-        // The blink frame has no dot: the plain app icon.
-        let plain = Image::from_bytes(include_bytes!("../icons/32x32.png")).unwrap();
-        assert_eq!(px(&icon(Look::Loading, true), x, y), px(&plain, x, y));
+        let centre = SIZE - DOT as u32;
+        for (look, c) in [
+            (Look::NoModel, [0xdc, 0x26, 0x26, 0xff]),
+            (Look::Loading, [0xea, 0xb3, 0x08, 0xff]),
+            (Look::Loaded, [0x16, 0xa3, 0x4a, 0xff]),
+            (Look::Generating, [0x25, 0x63, 0xeb, 0xff]),
+        ] {
+            let img = icon(look);
+            assert_eq!(at(&img, centre, DOT as u32), c, "{look:?}");
+            // The logo stays green, and it reaches the left and lower edge.
+            assert_eq!(at(&img, 2, SIZE / 2), [0x16, 0xa3, 0x4a, 0xff]);
+            assert_eq!(at(&img, SIZE / 2, SIZE - 2), [0x16, 0xa3, 0x4a, 0xff]);
+            // The dot stands out: its top is above the logo, where nothing else is.
+            assert_eq!(at(&img, centre, 1), [0xff; 4]);
+            assert_eq!(at(&img, 20, 1)[3], 0);
+        }
     }
 
     #[test]

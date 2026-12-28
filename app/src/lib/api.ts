@@ -222,7 +222,7 @@ export const images = {
     return pictures.get(file)!;
   },
 };
-export const engineStatus = () => get<{ port: number; wanted_port: number; port_user: string | null; loaded: string[]; loading: string[]; models_dir: string; gpu?: string | null; online?: boolean; ram: { total_bytes: number; free_bytes: number; models_bytes: number } }>("/hey/status");
+export const engineStatus = () => get<{ port: number; wanted_port: number; port_user: string | null; loaded: string[]; loading: string[]; models_dir: string; gpu?: string | null; card?: { name: string; good: boolean } | null; online?: boolean; ram: { total_bytes: number; free_bytes: number; models_bytes: number } }>("/hey/status");
 
 /** Models page and downloads (PLAN 7.4-7.6). */
 export const models = {

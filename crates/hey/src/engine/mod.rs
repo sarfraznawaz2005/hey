@@ -73,6 +73,8 @@ pub struct Engine {
     pub ahead: prefix::Ahead,
     /// The real graphics cards llama-server uses: names and free memory in bytes.
     pub gpu: Mutex<Option<(String, u64)>>,
+    /// The dedicated card of this PC, also when chats do not use it: its name, and "4 GB or more".
+    pub card: Mutex<Option<(String, bool)>>,
 }
 
 /// How long a model may save its read texts to disk when it unloads. llama-server's own 10 s lost a text of
@@ -187,6 +189,7 @@ impl Engine {
             rules: Default::default(),
             ahead: Default::default(),
             gpu: Mutex::new(None),
+            card: Mutex::new(None),
             no_card: Mutex::new(Default::default()),
         }
     }
@@ -468,7 +471,7 @@ impl Engine {
             // The image model leaves the graphics card first: llama.cpp gives a chat model only the card
             // memory that is free, and Ling wrote 40 % slower next to SD-Turbo on a 4 GB card (TASK-212).
             // It loads again with the next picture (about 3 s).
-            if !self.images.busy() && self.images.on_card().await {
+            if self.on_card(&m.id) && !self.images.busy() && self.images.on_card().await {
                 self.images.stop().await;
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }

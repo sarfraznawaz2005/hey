@@ -307,6 +307,8 @@ async fn status(State(e): E) -> Response {
         "llama": {"running": !e.llama_down.load(Ordering::SeqCst), "restarts": e.restarts.load(Ordering::SeqCst)},
         "gpu": e.gpu.lock().unwrap().as_ref().map(|g| g.0.clone()),
         "online": e.online.load(Ordering::SeqCst),
+        // The dedicated card of this PC, also when no part uses it; `good` = 4 GB or more.
+        "card": e.card.lock().unwrap().as_ref().map(|c| json!({"name": c.0, "good": c.1})),
         "loaded": pick("loaded"),
         "loading": pick("loading"),
         // models_bytes: RAM of the engine's child processes (llama-server, sd-server).

@@ -183,7 +183,7 @@ async fn look(http: &reqwest::Client, k: &Kind) -> Result<Found, String> {
 /// Downloads, checks and unpacks a build to `<root>\<kind>-<tag>`.
 async fn get_build(e: &Engine, k: &Kind, f: &Found, root: &Path) -> Result<PathBuf, String> {
     let dest = builds::dir_of(root, k.key, &f.tag);
-    if dest.join(k.exe).is_file() {
+    if dest.join(k.exe).is_file() && !processor_only(k, &dest) {
         return Ok(dest); // still here from an earlier choice
     }
     std::fs::create_dir_all(root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
@@ -200,19 +200,36 @@ async fn get_build(e: &Engine, k: &Kind, f: &Found, root: &Path) -> Result<PathB
     .await?;
     let tmp = root.join(format!("{}-{}.tmp", k.key, f.tag));
     let _ = std::fs::remove_dir_all(&tmp);
-    let r = unpack(&zip, &tmp).await.and_then(|_| {
+    let mut r = unpack(&zip, &tmp).await.and_then(|_| {
         if !tmp.join(k.exe).is_file() {
             return Err(format!("{} is not in {}.", k.exe, f.name));
         }
         // The zips from GitHub do not hold the Visual C++ runtime; the bundled engine does.
         let _ = crate::selfupdate::copy_runtime(&root.join(k.key), &tmp);
-        std::fs::rename(&tmp, &dest).map_err(|e| format!("Cannot rename {}: {e}", tmp.display()))
+        Ok(())
     });
+    if r.is_ok() && dest.is_dir() {
+        // The processor build of the same release makes room; its sd-server must not hold the files.
+        e.images.stop().await;
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+    if r.is_ok() {
+        r = std::fs::rename(&tmp, &dest)
+            .map_err(|e| format!("Cannot rename {}: {e}", tmp.display()));
+    }
     let _ = std::fs::remove_file(&zip);
     if r.is_err() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
     r.map(|_| dest)
+}
+
+/// An engine folder from a processor-only zip: it has no card file. Hey gets card (Vulkan) builds now,
+/// so the same release is offered again to a user who has the old kind (TASK-218).
+fn processor_only(k: &Kind, dir: &Path) -> bool {
+    k.asset.contains("vulkan")
+        && dir.join(k.exe).is_file()
+        && !dir.join("ggml-vulkan.dll").is_file()
 }
 
 /// Downloads a file with a few tries, and checks its size and SHA-256.
@@ -436,7 +453,10 @@ fn view(e: &Engine, k: &Kind) -> Value {
         "builds": list,
         "custom": custom,
         "newest": found,
-        "newer": found.as_ref().is_some_and(|f| number(k, &f.tag) > number(k, now.as_deref().unwrap_or(k.pin))),
+        "newer": found.as_ref().is_some_and(|f| {
+            let (new, cur) = (number(k, &f.tag), number(k, now.as_deref().unwrap_or(k.pin)));
+            new > cur || (new == cur && processor_only(k, &e.engine_dir(k.key)))
+        }),
     })
 }
 
@@ -732,6 +752,27 @@ mod tests {
             !e.gate.state.lock().unwrap().busy(),
             "requests may run again"
         );
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_processor_build_of_the_same_release_is_replaced_by_the_card_build() {
+        let (f, root) = zip_server(Some("llama-server.exe")).await;
+        let (k, e) = (&KINDS[0], engine());
+        let dest = root.join("llama-b20000");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("llama-server.exe"), "old").unwrap();
+        std::fs::write(dest.join("old.txt"), "x").unwrap();
+        assert!(processor_only(k, &dest));
+        // With the card file it is kept as it is: no download.
+        std::fs::write(dest.join("ggml-vulkan.dll"), "x").unwrap();
+        assert!(!processor_only(k, &dest));
+        get_build(&e, k, &f, &root).await.unwrap();
+        assert!(dest.join("old.txt").is_file());
+        // Without it the new zip takes its place.
+        std::fs::remove_file(dest.join("ggml-vulkan.dll")).unwrap();
+        get_build(&e, k, &f, &root).await.unwrap();
+        assert!(dest.join("llama-server.exe").is_file() && !dest.join("old.txt").exists());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 

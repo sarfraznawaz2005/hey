@@ -92,7 +92,7 @@ Away from home: install [Tailscale](https://tailscale.com) on the PC and the pho
 
 - `hey.exe` = CLI + shared engine (`hey serve`) + OpenAI-compatible API.
 - `Hey.exe` = desktop chat window (Tauri 2 + React, in `app\`). Chats are stored in `%APPDATA%\Hey\hey.db`.
-- Tray icon (click = quick window, right click = menu; "Open in full window" or the menu opens the full window), the quick window, window leases, Quit.
+- Tray icon (click = quick window, right click = menu; "Open in full window" or the menu opens the full window), the quick window, window leases, Quit. A dot on the icon (tray and taskbar) shows the state: red = no model loaded, yellow = a model loads, green = ready, blue = the AI writes.
   - `Hey.exe --tray` starts hidden in the tray. A second `Hey.exe` shows the first one.
   - The quick window snaps into the bottom-right corner (taskbar bottom or right), can be resized, and remembers its size (`%APPDATA%\Hey\quick-window.json`).
   - Settings: `hey config set close_to_tray false` (the close button quits), `hey config set global_hotkey Alt+Space` (off by default). Select text in any app and press Ctrl+Alt+H: a menu shows what Hey can do with it (`selection_hotkey`, `none` = off).
@@ -120,7 +120,7 @@ Away from home: install [Tailscale](https://tailscale.com) on the PC and the pho
 - Compare engines (Settings > Engine): a speed test of the Hey engine against the newest llama.cpp on this PC, 5 minutes at most. Reading and writing in tokens per second. Code: `crates\hey\src\engine\compare.rs`.
 - Engine updates with a test, a choice between the built-in Hey engine and a downloaded llama.cpp (Settings > Engine), `hey cleanup`, moved-folder fix, rotating logs, models are in RAM only once (Granite 7.8 -> 4.9 GB). Code: `crates\hey\src\engine\update.rs`, `crates\hey-core\src\builds.rs`, `crates\hey\src\logs.rs`.
 - Voice input. The mic button in the chat box turns English speech into text with whisper.cpp, on this PC. Enter stops, Esc cancels; the text is never sent by itself and the audio is never saved. Get a voice model in Settings > Voice (base.en, 148 MB). Code: `crates\hey\src\voice.rs`, `app\src-tauri\src\voice.rs`.
-- Pictures. stable-diffusion.cpp `sd-server` with SD-Turbo + TAESD, about 15 to 22 s per 512x512 picture on a laptop CPU. When "Use the graphics card" is on (Settings > Engine), pictures run on the card too: about 6 s on a 4 GB card. If a picture fails on the card, Hey makes it on the processor.
+- Pictures. stable-diffusion.cpp `sd-server` with SD-Turbo + TAESD, about 15 to 22 s per 512x512 picture on a laptop CPU. When "Use the graphics card for pictures" is on (Settings > Engine, or `hey config set gpu_images on|off|auto`), pictures run on the card: about 6 s on a 4 GB card. Chats have their own switch ("Use the graphics card for chats", `gpu`), because an old card can make pictures faster and chats slower. Both are on by themselves with a dedicated card of 4 GB or more. If a picture fails on the card, Hey makes it on the processor.
 - A model too big for the graphics card. The app asks once per chat: "Run anyway" puts a part of the model on the card, "Run without GPU" runs it on the processor. The chat keeps the choice. The CLI and other apps are never asked: `hey --no-gpu` or the request field `"hey_gpu": "off"` (or `"on"`) chooses.
   - Desktop: ask a tool model ("make me a picture of a fox"), or type `/image <prompt>`. Live progress with Cancel; Save as, Copy, variations, new seed.
   - CLI: `hey image -o fox.png a red fox in snow`. API: `POST /v1/images/generations` (OpenAI shape).

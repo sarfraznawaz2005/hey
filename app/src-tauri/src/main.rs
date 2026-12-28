@@ -637,9 +637,10 @@ async fn watch(app: AppHandle, tray: TrayIcon) {
     let mut tooltip = String::new();
     let mut shown: Vec<&str> = vec![];
     let mut last_lease = Instant::now() - Duration::from_secs(60);
-    // What the icon shows now (state, dot hidden), and the state the engine reports.
-    let mut look = (tray::Look::NoModel, false);
+    // What the icon shows now, and the state the engine reports.
+    let mut look = tray::Look::NoModel;
     let mut target = tray::Look::NoModel;
+    let mut badged = false;
     let mut n: u64 = 0;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -670,7 +671,7 @@ async fn watch(app: AppHandle, tray: TrayIcon) {
                         let busy = st["active_requests"].as_u64().unwrap_or(0) > 0;
                         let loading = st["loading"].as_array().is_some_and(|a| !a.is_empty());
                         // Loading first: the question that waits for the load already counts as a running request.
-                        // Then blue while writing, else green or yellow by what is in RAM.
+                        // Then blue while writing, else green or red by what is in RAM (yellow while it loads).
                         want = if loading {
                             tray::Look::Loading
                         } else if busy {
@@ -699,13 +700,21 @@ async fn watch(app: AppHandle, tray: TrayIcon) {
             menu_state = Some(state);
             target = want;
         }
-        let frame = (target, target == tray::Look::Loading && blink);
-        if frame != look {
-            if frame.0 != look.0 {
-                tray_log(&format!("icon {:?}", frame.0));
+        if target != look {
+            tray_log(&format!("icon {target:?}"));
+            let _ = tray.set_icon(Some(tray::icon(target)));
+            look = target;
+            badged = false;
+        }
+        // The same picture on the taskbar button of the main window; set again when the window shows.
+        let main = win(&app, "main").filter(|w| w.is_visible().unwrap_or(false));
+        match main {
+            Some(w) if !badged => {
+                let _ = w.set_icon(tray::icon(look));
+                badged = true;
             }
-            let _ = tray.set_icon(Some(tray::icon(frame.0, frame.1)));
-            look = frame;
+            None => badged = false,
+            _ => {}
         }
         // Leases: a visible quick window, or a visible, not minimized full window.
         let now: Vec<&str> = ["quick", "main"]
@@ -1051,7 +1060,7 @@ fn main() {
                 hey::engine::log(&format!("Windows notifications may not show: {e}"));
             }
             let tray = TrayIconBuilder::with_id("hey")
-                .icon(tray::icon(tray::Look::NoModel, false))
+                .icon(tray::icon(tray::Look::NoModel))
                 .tooltip("Hey")
                 .menu(&tray::menu(&h, &tray::MenuState::default())?)
                 .show_menu_on_left_click(false)

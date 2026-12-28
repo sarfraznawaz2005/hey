@@ -99,7 +99,8 @@ fn cards(out: &str, any: bool) -> Option<(String, u64)> {
 }
 
 /// Runs in its own process with a time limit, so a bad graphics driver cannot stop Hey.
-async fn find_cards(exe: &std::path::Path, any: bool) -> Option<(String, u64)> {
+/// The text of `--list-devices`, for `cards`.
+async fn list_devices(exe: &std::path::Path) -> Option<String> {
     let run = Command::new(exe)
         .args(["-v", "--list-devices"])
         .stdin(std::process::Stdio::null())
@@ -110,11 +111,10 @@ async fn find_cards(exe: &std::path::Path, any: bool) -> Option<(String, u64)> {
         .await
         .ok()?
         .ok()?;
-    cards(
-        &[o.stdout, o.stderr]
+    Some(
+        [o.stdout, o.stderr]
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .join("\n"),
-        any,
     )
 }
 
@@ -132,11 +132,11 @@ async fn spawn(e: &Arc<Engine>) -> Result<(Child, Option<Job>), String> {
     // The release zip has no models folder, and llama-server does not start without it.
     let _ = std::fs::create_dir_all(&models_dir);
     let want = e.settings().gpu;
-    let gpu = if want != Some(false) {
-        find_cards(&exe, want == Some(true)).await
-    } else {
-        None
-    };
+    // Also with the chat switch off: pictures have their own switch and need to know the card.
+    let devices = list_devices(&exe).await.unwrap_or_default();
+    let gpu = cards(&devices, want == Some(true)).filter(|_| want != Some(false));
+    *e.card.lock().unwrap() =
+        cards(&devices, true).map(|c| (c.0, cards(&devices, false).is_some()));
     log(&match &gpu {
         Some((name, free)) => format!("Graphics card: {name}, {:.1} GB free", *free as f64 / 1e9),
         None => "Graphics card: none used, the processor does the work".into(),
