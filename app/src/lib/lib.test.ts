@@ -151,6 +151,9 @@ describe("request body", () => {
     expect(buildBody(chat, h, model("none")).chat_template_kwargs).toBeUndefined();
     expect(buildBody(chat, h, model("effort")).reasoning_effort).toBe("medium");
     expect(buildBody(chat, h, model("none"), true).hey_load_anyway).toBe(true);
+    // The card choice of the chat; without one the engine may ask.
+    expect(b.hey_gpu).toBe("ask");
+    expect(buildBody({ ...chat, params: { gpu: "on" } }, h, model("none")).hey_gpu).toBe("on");
     // No custom prompt: the base note alone. With tools, no "no internet" line (the tools note covers it).
     // Tool calls of an earlier answer go back only when the request has tools.
     const steps = [callMessage("", [{ id: "c", name: "f", args: "x".repeat(2001) }]), { role: "tool", tool_call_id: "c", content: "é".repeat(6501) }];

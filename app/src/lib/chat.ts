@@ -89,6 +89,7 @@ export function buildBody(chat: Chat, history: Message[], model: ModelInfo | und
   else if (think) body.reasoning_effort = think; // the engine turns it into a token limit (validate.rs)
   if (loadAnyway) body.hey_load_anyway = true;
   if (chat.params.read_all) body.hey_read_all = true;
+  body.hey_gpu = chat.params.gpu ?? "ask"; // the engine asks only when the model does not fit on the card
   return body;
 }
 

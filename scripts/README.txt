@@ -59,6 +59,7 @@ Voice: the mic button in the app turns your English speech into
 text. Get the voice model first in Settings > Voice. The audio never leaves memory.
 
 Web search and reading web pages work without -x (the globe button in the app).
+Without internet Hey turns web search off by itself, and on again when it is back.
 In the app, Hey answers after one search. "Look deeper" below that answer opens web
 pages and writes a fuller one. This can take some minutes.
 Turn them off with: cli\hey.exe config set web_tools false

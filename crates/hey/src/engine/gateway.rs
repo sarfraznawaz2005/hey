@@ -306,6 +306,7 @@ async fn status(State(e): E) -> Response {
         "models_dir": s.models_dir(),
         "llama": {"running": !e.llama_down.load(Ordering::SeqCst), "restarts": e.restarts.load(Ordering::SeqCst)},
         "gpu": e.gpu.lock().unwrap().as_ref().map(|g| g.0.clone()),
+        "online": e.online.load(Ordering::SeqCst),
         "loaded": pick("loaded"),
         "loading": pick("loading"),
         // models_bytes: RAM of the engine's child processes (llama-server, sd-server).
@@ -893,6 +894,49 @@ async fn set_ctx(
         .unwrap_or_else(|err| Err(ApiError::new(500, "engine_error", err.to_string())))
 }
 
+/// llama.cpp keeps about 1 GB of the card free, so a model fits when the rest holds all of it.
+/// shortcut: `free` is the value from the engine start, upgrade to a fresh read when other apps use the card.
+fn fits_card(need: u64, free: u64) -> bool {
+    need <= free.saturating_sub(1 << 30)
+}
+
+/// Moves a model to the processor or back to the card: unload, new preset. The next step loads it.
+async fn set_card(e: &Arc<Engine>, m: &Model, off: bool) -> Result<(), ApiError> {
+    let (e, id) = (e.clone(), m.id.clone());
+    // Like a context reload: wait for running answers of the same model.
+    let ticket = e
+        .gate
+        .enter(&format!("{id}#reload"), Duration::from_secs(5), |_| {})
+        .await;
+    // Its own task: an app that leaves in the middle must not leave half a change.
+    let work = async move {
+        let _ticket = ticket;
+        if e.loaded().await.contains(&id) {
+            e.unload_and_wait(&id).await?;
+        }
+        super::log(&format!(
+            "Model {id}: {}",
+            if off {
+                "runs without the graphics card"
+            } else {
+                "uses the graphics card again"
+            }
+        ));
+        {
+            let mut all = e.no_card.lock().unwrap();
+            if off {
+                all.insert(id)
+            } else {
+                all.remove(&id)
+            };
+        }
+        e.reload_preset().await
+    };
+    tokio::spawn(work)
+        .await
+        .unwrap_or_else(|err| Err(ApiError::new(500, "engine_error", err.to_string())))
+}
+
 /// `proxy_inner` once more, now with the exact size of the prompt. Its own function, because it is called
 /// from inside `proxy_inner`.
 fn again(
@@ -986,8 +1030,48 @@ async fn proxy_inner(
     let own_chat = chat && headers.contains_key("x-hey-client");
     let ahead = v.as_object_mut().unwrap().remove("hey_read_ahead") == Some(Value::Bool(true));
     let read_all = v.as_object_mut().unwrap().remove("hey_read_all") == Some(Value::Bool(true));
+    // The card choice of a chat (PLAN 90): "on" = Run anyway, "off" = Run without GPU, "ask" = no choice yet.
+    // No field (other apps, the CLI without --no-gpu): no question. Such a request leaves a loaded model
+    // where it is, and a model that is not loaded goes back to the card.
+    let gpu_choice = v.as_object_mut().unwrap().remove("hey_gpu");
+    let gpu_choice = gpu_choice.as_ref().and_then(Value::as_str);
+    let card = e.gpu.lock().unwrap().as_ref().map(|g| g.1);
+    if let Some(free) = card {
+        let off = e.no_card.lock().unwrap().contains(&model.id);
+        let need = model.card_needed(e.ctx_for(&model));
+        let fits = fits_card(need, free);
+        let want_off = match gpu_choice {
+            Some("off") => true,
+            Some("on") => false,
+            Some(_) => !fits && off, // "ask": a model that fits needs no choice
+            None => off && e.loaded().await.contains(&model.id),
+        };
+        if gpu_choice == Some("ask") && !fits {
+            if ahead {
+                return Ok(Json(json!({"ok": true})).into_response()); // nothing loads before the user chose
+            }
+            let gb = |b: u64| format!("{:.1}", b as f64 / 1e9);
+            return Err(ApiError::new(
+                409,
+                "card_too_small",
+                format!(
+                    "Model '{}' needs about {} GB on the graphics card, and {} GB are free. Run anyway: a part of it runs on the card. Run without GPU: the processor does all the work.",
+                    model.display_name(&s),
+                    gb(need),
+                    gb(free)
+                ),
+            )
+            .param("model"));
+        }
+        if want_off != off {
+            if ahead {
+                return Ok(Json(json!({"ok": true})).into_response()); // a reload is for a real message
+            }
+            set_card(&e, &model, want_off).await?;
+        }
+    }
     // A graphics card reads a long file in seconds.
-    if own_chat && s.quick_read && !read_all && e.gpu.lock().unwrap().is_none() {
+    if own_chat && s.quick_read && !read_all && !e.on_card(&model.id) {
         let budget = super::quick::budget(&model);
         let note = e
             .meaning
@@ -1131,7 +1215,7 @@ async fn proxy_inner(
                 .map(|m| m.size_bytes)
                 .sum::<u64>();
         // A graphics card takes a part of the model; llama.cpp leaves about 1 GB of it free.
-        let card = e.gpu.lock().unwrap().as_ref().map_or(0, |g| g.1);
+        let card = card.filter(|_| e.on_card(&model.id)).unwrap_or(0);
         let need = model
             .ram_needed(ctx)
             .saturating_sub(card.saturating_sub(1 << 30));
@@ -1415,4 +1499,15 @@ async fn proxy_inner(
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_model_fits_when_one_gb_of_the_card_stays_free() {
+        let gb = 1u64 << 30;
+        assert!(super::fits_card(3 * gb, 4 * gb));
+        assert!(!super::fits_card(3 * gb + 1, 4 * gb));
+        assert!(!super::fits_card(1, gb / 2)); // a card smaller than the reserve
+    }
 }

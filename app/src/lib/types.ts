@@ -1,4 +1,4 @@
-export type Params = Partial<Record<ParamKey, number>> & { reasoning_effort?: "low" | "medium" | "high"; /** Long files: read all of it, not only the parts that fit (PLAN 48). */ read_all?: boolean };
+export type Params = Partial<Record<ParamKey, number>> & { reasoning_effort?: "low" | "medium" | "high"; /** Long files: read all of it, not only the parts that fit (PLAN 48). */ read_all?: boolean; /** A model too big for the graphics card: "on" = Run anyway, "off" = Run without GPU (PLAN 90). */ gpu?: "on" | "off" };
 export type ParamKey =
   | "temperature" | "top_p" | "top_k" | "min_p"
   | "repeat_penalty" | "presence_penalty" | "frequency_penalty" | "max_tokens";
@@ -48,7 +48,7 @@ export type Stats = {
   picture_from?: string;
   /** Why this answer failed. With no text the message exists only for this card, and the model never gets it.
    *  `ram`: "Load anyway" can help. `more`: it failed while it continued. `picture`: what Retry makes again. */
-  error?: { message: string; ram?: boolean; more?: boolean; picture?: { prompt: string; opts: { size?: string; n?: number; seed?: number }; note: string; label: string } };
+  error?: { message: string; ram?: boolean; card?: boolean; more?: boolean; picture?: { prompt: string; opts: { size?: string; n?: number; seed?: number }; note: string; label: string } };
 };
 
 export type Version = { content: string; reasoning: string | null; stats: Stats | null };

@@ -5,6 +5,7 @@ pub mod fit;
 pub mod gateway;
 pub mod images;
 pub mod meaning;
+mod net;
 mod ntfs;
 pub mod prefix;
 pub mod quick;
@@ -43,6 +44,8 @@ pub struct Engine {
     pub log_tail: Mutex<VecDeque<String>>,
     /// Context sizes asked for with `hey -c` (until the engine stops).
     pub ctx_override: Mutex<HashMap<String, u32>>,
+    /// Models that run on the processor although a graphics card is in use ("Run without GPU", PLAN 90).
+    pub no_card: Mutex<std::collections::HashSet<String>>,
     /// Models with a context that Hey raised by itself, until they unload (PLAN 45).
     pub raised: Mutex<HashMap<String, Raised>>,
     pub load_times: Mutex<HashMap<String, f64>>,
@@ -58,6 +61,8 @@ pub struct Engine {
     pub shutdown: tokio::sync::Notify,
     pub stopping: AtomicBool,
     pub llama_down: AtomicBool,
+    /// The internet answers (`net::watch`). True until two checks failed.
+    pub online: AtomicBool,
     pub restarts: AtomicU32,
     /// The supervisor's restart line, set while llama-server is watched.
     pub restart: Mutex<Option<tokio::sync::mpsc::Sender<supervisor::Restart>>>,
@@ -173,6 +178,7 @@ impl Engine {
             shutdown: tokio::sync::Notify::new(),
             stopping: AtomicBool::new(false),
             llama_down: AtomicBool::new(false),
+            online: AtomicBool::new(true),
             restarts: AtomicU32::new(0),
             restart: Mutex::new(None),
             update: update::Update::default(),
@@ -181,6 +187,7 @@ impl Engine {
             rules: Default::default(),
             ahead: Default::default(),
             gpu: Mutex::new(None),
+            no_card: Mutex::new(Default::default()),
         }
     }
 
@@ -268,11 +275,9 @@ impl Engine {
         // Without a graphics card short copies (12, 6, 24) beat its defaults (24, 48, 64), PLAN 53.
         // batch-size: llama-server sees a Stop only between two steps of this many tokens. Its 2048 is about 45 s on a
         // small processor. A graphics card reads that in a moment and is faster with big steps, so it keeps 2048.
-        let batch = if self.gpu.lock().unwrap().is_some() {
-            ""
-        } else {
-            "batch-size = 256\nspec-ngram-mod-n-match = 12\nspec-ngram-mod-n-min = 6\nspec-ngram-mod-n-max = 24\n"
-        };
+        const CPU_STEPS: &str = "batch-size = 256\nspec-ngram-mod-n-match = 12\nspec-ngram-mod-n-min = 6\nspec-ngram-mod-n-max = 24\n";
+        let card = self.gpu.lock().unwrap().is_some();
+        let batch = if card { "" } else { CPU_STEPS };
         // cache-disk (PLAN 44): a text bigger than cache-ram is not saved at all, and 24,000 tokens can be 1 GB.
         // So a PC with more than 8 GB of RAM gives it an eighth, 4 GB at most; only read texts use it.
         let (ram, disk) = match self.prompt_disk() {
@@ -291,6 +296,10 @@ impl Engine {
         );
         for m in self.models() {
             out += &format!("\n[{}]\nc = {}\n", m.id, self.ctx_for(&m));
+            // "Run without GPU": this model alone stays off the card (measured: 0 MiB on it, TASK-214).
+            if card && !self.on_card(&m.id) {
+                out += &format!("device = none\n{CPU_STEPS}");
+            }
             // A file of another app is not in --models-dir, so the router gets its path here.
             if m.from.is_some() {
                 out += &format!("model = {}\n", m.path.display());
@@ -303,6 +312,11 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// This model runs on the graphics card (all of it or a part).
+    pub fn on_card(&self, id: &str) -> bool {
+        self.gpu.lock().unwrap().is_some() && !self.no_card.lock().unwrap().contains(id)
     }
 
     /// The folder for `prompt_disk`. None: the setting is off, or the disk is almost full.
@@ -750,6 +764,7 @@ pub async fn serve(auto_exit: bool) -> i32 {
     ));
     tokio::spawn(idle_loop(e.clone(), auto_exit));
     tokio::spawn(ntfs::watch(e.clone()));
+    tokio::spawn(net::watch(e.clone()));
     e.downloads.resume_all(&e);
     let app = gateway::router(e.clone());
     let e2 = e.clone();

@@ -18,6 +18,8 @@ pub struct Opts {
     pub tools: Option<bool>,
     /// Read long files completely, not only the parts that fit the question.
     pub full: bool,
+    /// Run the model on the processor, also when a graphics card is in use.
+    pub no_gpu: bool,
     pub yes: bool,
     pub json: bool,
     pub no_stream: bool,
@@ -208,6 +210,7 @@ pub fn parse(args: &[String]) -> Result<Cmd, Usage> {
             "-C" | "--continue" => o.continue_last = true,
             "--chat" => o.chat = Some(value(&mut i)?),
             "--full" => o.full = true,
+            "--no-gpu" => o.no_gpu = true,
             "-x" | "--tools" => o.tools = Some(true),
             "--no-tools" => o.tools = Some(false),
             "-y" | "--yes" => o.yes = true,
@@ -267,6 +270,7 @@ OPTIONS (put them before the question)
   -c, --ctx <n>             context size; larger than loaded = reload; capped at the model max
   -f, --file <path>         attach a file (repeat for more): text, code, csv, json, pdf, docx;
                             images (png, jpg, webp) for vision models
+  --no-gpu                  run this model on the processor, also when a graphics card is in use
   --full                    read long files completely. Without it, and without a graphics
                             card, the model gets only the parts that fit the question,
                             because reading is slow. -q and --json always read all

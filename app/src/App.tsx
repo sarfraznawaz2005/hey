@@ -28,11 +28,27 @@ type PictureOpts = { size?: string; n?: number; seed?: number };
 /** What a message keeps about a picture (PLAN 15.2: prompt, seed and settings are saved with the chat). */
 const pictureMeta = (j: ImageJob) => ({ prompt: j.ask.prompt, seed: j.ask.seed, steps: j.ask.steps, size: `${j.ask.width}x${j.ask.height}`, model: j.ask.model, seconds: j.seconds, files: j.files.length });
 const NO_TOOLS_NOTE = "This model cannot use tools, so Hey used your message as the picture prompt.";
+const WEB_TOOLS = ["web_search", "web_fetch"];
+const toolName = (t: unknown) => (t as { function?: { name?: string } }).function?.name ?? "";
+const NO_NET_NOTE = "The PC has no internet now, so there are no web tools: say so when asked for live information.";
 const BUSY = "Hey is still writing an answer. Wait for it, or stop it first.";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type ErrorCard = { message: string; retry: () => void; loadAnyway?: () => void };
 
-function ErrorBox({ message, retry, loadAnyway }: { message: string; retry?: () => void; loadAnyway?: () => void }) {
+/** `card`: the model does not fit on the graphics card; the user chooses once for the chat. */
+function ErrorBox({ message, retry, loadAnyway, card }: { message: string; retry?: () => void; loadAnyway?: () => void; card?: (gpu: "on" | "off") => void }) {
+  if (card) {
+    return (
+      <div role="alert" className="rounded-xl border border-warn/30 bg-warn-soft p-4 text-sm text-warn">
+        <p className="flex items-start gap-2 [overflow-wrap:anywhere]"><AlertCircle size={16} className="mt-0.5 shrink-0" /> {message}</p>
+        <div className="mt-3 flex gap-2">
+          <Button variant="primary" onClick={() => card("off")}>Run without GPU</Button>
+          <Button onClick={() => card("on")}>Run anyway</Button>
+        </div>
+        <p className="mt-2 text-xs">Recommended: Run without GPU. A model that does not fit on the card is usually faster on the processor. Hey keeps your choice for this chat.</p>
+      </div>
+    );
+  }
   return (
     <div role="alert" className="rounded-xl border border-danger/30 bg-danger-soft p-4 text-sm text-danger">
       <p className="flex items-start gap-2 [overflow-wrap:anywhere]"><AlertCircle size={16} className="mt-0.5 shrink-0" /> {message}</p>
@@ -118,6 +134,7 @@ export default function App() {
   const [toolsOn, setToolsOn] = useState(false);
   // Globe button (PLAN 23): web_search and web_fetch without the wrench. On by default.
   const [webOn, setWebOn] = useState(true);
+  const [online, setOnline] = useState(true); // the engine checks the internet (PLAN 91)
   /** Read ahead (PLAN 35): on in Settings, this window is in front, and the long text in the message box. */
   const [ahead, setAhead] = useState(false);
   const [front, setFront] = useState(false);
@@ -227,6 +244,7 @@ export default function App() {
     const check = () =>
       engineStatus()
         .then((s) => {
+          setOnline(s.online !== false);
           setRam(`${s.loaded.length ? `Model uses ${gb(s.ram.models_bytes)} RAM` : "No model in RAM"} · ${gb(s.ram.free_bytes)} free`);
           setPorted(s.port_user && localStorage.getItem("hey.portSeen") !== String(s.port) ? { port: s.port, wanted: s.wanted_port, user: s.port_user } : null);
           if (busy || !cur.chat.model) return;
@@ -328,14 +346,16 @@ export default function App() {
     // Tools: not when continuing a cut answer (that sends no new question).
     const all = toolInfo.current;
     const webOnly = !toolsOn;
-    const info = !more && (toolsOn || webOn) && model?.capabilities.tools && all
+    const picked = !more && (toolsOn || webOn) && model?.capabilities.tools && all
       ? (webOnly ? { schemas: all.web_schemas, note: all.web_note } : all)
       : null;
+    // No internet: no web tools. The other tools stay.
+    const info = !picked || online ? picked : webOnly ? null : { schemas: picked.schemas.filter((t) => !WEB_TOOLS.includes(toolName(t))), note: `${picked.note} ${NO_NET_NOTE}` };
     // generate_image (PLAN 15.2): offered when an image model is installed, with or without the tool switches.
     const draw = !more && imageModels.length > 0 && !!model?.capabilities.tools;
     const schemas = [...(info?.schemas ?? []), ...(draw ? [IMAGE_TOOL] : [])];
     const note = [info?.note, draw ? IMAGE_NOTE : null].filter(Boolean).join("\n\n");
-    const body = buildBody(chat, history, model, loadAnyway, new Date(), !!info, schemas.length > 0, place, brief);
+    const body = buildBody(chat, history, model, loadAnyway, new Date(), !!info && online, schemas.length > 0, place, brief);
     const sent = body.messages as Record<string, unknown>[];
     if (schemas.length) {
       if (sent[0]?.role === "system") sent[0] = { ...sent[0], content: `${sent[0].content}\n\n${note}` };
@@ -354,7 +374,7 @@ export default function App() {
       modelApi.readAhead(request(withDefaultThink(cur.chat, newThink), [...cur.msgs, next], false).body).catch(() => {}); // no RAM: the real message tells the user
     }, 700);
     return () => clearTimeout(t);
-  }, [ahead, front, busy, view, onboard, usable, cur.chat.id, cur.chat.thinking, cur.chat.system_prompt, cur.chat.params, cur.msgs, newThink, draftText, toolsOn, webOn, imageModels.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ahead, front, busy, view, onboard, usable, cur.chat.id, cur.chat.thinking, cur.chat.system_prompt, cur.chat.params, cur.msgs, newThink, draftText, toolsOn, webOn, online, imageModels.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function generate(chat: Chat, history: Message[], mode: Mode, loadAnyway = false, deeper = false) {
     toBottom();
@@ -429,7 +449,7 @@ export default function App() {
         setLive((l) => ({ since: l?.since ?? Date.now(), notice: doing, picture: l?.picture, msg: liveMsg() }));
       }, Math.max(0, painted + gap - performance.now()));
     };
-    let failed: { message: string; loadAnyway: boolean } | null = null;
+    let failed: { message: string; loadAnyway: boolean; card?: boolean } | null = null;
     setLive({ since: Date.now(), notice: quickOld ? (doing = "Looking deeper…") : null, msg: liveMsg() });
     const warns: string[] = [];
     // Safety net (PLAN 69), once per answer: the model says it cannot search while web_search is offered. Then it must
@@ -535,6 +555,7 @@ export default function App() {
         failed = {
           message: e instanceof TypeError ? `The Hey engine is not reachable (${msg}). Retry starts it again.` : msg,
           loadAnyway: e instanceof ApiError && e.code === "insufficient_memory",
+          card: e instanceof ApiError && e.code === "card_too_small",
         };
       }
       finish = failed ? "error" : "stopped";
@@ -551,7 +572,7 @@ export default function App() {
       return;
     }
     if (!nothing) lastUsed.current = chat.model;
-    const error = failed && { message: failed.message, ram: failed.loadAnyway || undefined, more: mode.kind === "continue" || undefined };
+    const error = failed && { message: failed.message, ram: failed.loadAnyway || undefined, card: failed.card || undefined, more: mode.kind === "continue" || undefined };
     const stats = { ...statsFrom(timings, usage, thinkMs, finish), ...(note && { note }), ...(tool_thought && reasoning && { tool_thought }), ...(quickWeb && content && { quick: true }), ...(steps.length ? { tool_steps: steps.length, tools: steps, history: shortSteps(sent.slice(firstStep)) } : {}), ...(flow.length ? { flow } : {}), ...(pics.length ? { images: pics.map((p) => p.meta) } : {}), ...(error && { error }) };
     const v = { content, reasoning: reasoning || null, stats };
     let saved: Message | null = null;
@@ -673,6 +694,12 @@ export default function App() {
       return makePicture(chat, p.prompt, p.opts, p.note, p.label, loadAnyway);
     }
     return more ? generate(chat, [...before(m), m], { kind: "continue", target: m }, loadAnyway) : generate(chat, before(m), { kind: "regen", target: m }, loadAnyway);
+  };
+  /** The model does not fit on the graphics card: the chat keeps the choice, then the same answer is tried again. */
+  const cardChoice = async (m: Message, gpu: "on" | "off") => {
+    await patchChat({ params: { ...curRef.current.chat.params, gpu } });
+    const c = { ...chat, params: { ...chat.params, gpu } };
+    return m.stats?.error?.more ? generate(c, [...before(m), m], { kind: "continue", target: m }) : generate(c, before(m), { kind: "regen", target: m });
   };
   /** The same question again, now with the whole file. The chat keeps this: another choice later means a new read. */
   const readAll = async (m: Message) => {
@@ -915,7 +942,7 @@ export default function App() {
                   onDelete={() => (askDelete ? setMsgToDelete(m) : deleteMsg(m))}
                   onContinue={() => cont(m)}
                   onReadAll={() => readAll(m)}
-                  onDeeper={(webOn || toolsOn) && model?.capabilities.tools ? () => generate(chat, before(m), { kind: "regen", target: m }, false, true) : undefined}
+                  onDeeper={(webOn || toolsOn) && online && model?.capabilities.tools ? () => generate(chat, before(m), { kind: "regen", target: m }, false, true) : undefined}
                   onPicture={(prompt, opts) => makePicture(chat, prompt, opts, "", `${opts.n === 2 ? "Variations of" : "New seed"}: ${prompt}`)}
                 />
                 {m.stats?.error && live?.msg.id !== m.id && (i === shown.length - 1 || !m.content) && (
@@ -923,6 +950,7 @@ export default function App() {
                     message={friendly(m.stats.error.message, models)}
                     retry={i === shown.length - 1 && !busy ? () => retryFailed(m) : undefined}
                     loadAnyway={i === shown.length - 1 && !busy && m.stats.error.ram ? () => retryFailed(m, true) : undefined}
+                    card={i === shown.length - 1 && !busy && m.stats.error.card ? (gpu) => cardChoice(m, gpu) : undefined}
                   />
                 )}
                 </Fragment>
@@ -934,7 +962,7 @@ export default function App() {
                 </p>
               )}
               {live?.read && !ask && (
-                <p role="note" className="flex items-start gap-2 rounded-lg border border-accent/25 bg-accent-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-accent" />
+                <p role="note" className="flex items-start gap-2 rounded-lg border border-info/25 bg-info-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-info" />
                   <span>The model must read about {live.read.tokens.toLocaleString("en-US")} tokens first (the tool rules, this chat and your message). This is slow now, but the next messages in this chat are much faster. <b className="font-medium">{timeLeft(live.read.end - Date.now())}</b></span></p>
               )}
               {live && !live.notice && !live.picture && !live.msg.content && !live.msg.reasoning && !live.msg.stats?.flow?.length && !ask && (
@@ -971,6 +999,7 @@ export default function App() {
               toolsOn={toolsOn}
               onTools={setTools}
               webOn={webOn}
+              online={online}
               onWeb={setWeb}
               briefOn={brief}
               onBrief={setBrief}

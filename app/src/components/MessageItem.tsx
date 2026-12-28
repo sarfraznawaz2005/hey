@@ -208,7 +208,7 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
   return (
     <div className="group" data-testid="msg-assistant">
       {msg.stats?.note && (
-        <p role="note" className="mb-3 flex items-start gap-2 rounded-lg border border-accent/25 bg-accent-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-accent" /> <span>{msg.stats.note}{isLast && !streaming && onReadAll && msg.stats.note.includes(QUICK_READ) && <> <button disabled={busy} onClick={onReadAll} className="font-medium text-accent underline disabled:opacity-50">Read everything (slow)</button></>}</span></p>
+        <p role="note" className="mb-3 flex items-start gap-2 rounded-lg border border-info/25 bg-info-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-info" /> <span>{msg.stats.note}{isLast && !streaming && onReadAll && msg.stats.note.includes(QUICK_READ) && <> <button disabled={busy} onClick={onReadAll} className="font-medium text-accent underline disabled:opacity-50">Read everything (slow)</button></>}</span></p>
       )}
       {groups.map((g, i) => {
         if ("thought" in g) return <Thinking key={i} text={g.words} seconds={g.s} short={msg.stats?.tool_thought} live={false} />;

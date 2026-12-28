@@ -121,6 +121,14 @@ impl Model {
             .map_or(0, |m| m.kv_values_per_token * ctx as u64 * 2);
         self.size_bytes + kv + 512 * 1024 * 1024
     }
+
+    /// Graphics card memory the whole model takes: the file, the picture reader and the chat memory.
+    pub fn card_needed(&self, ctx: u32) -> u64 {
+        let reader = (self.mmproj.as_ref())
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        self.ram_needed(ctx) - 512 * 1024 * 1024 + reader
+    }
 }
 
 fn is_gguf(p: &Path) -> bool {

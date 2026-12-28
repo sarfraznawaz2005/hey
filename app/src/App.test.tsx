@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[] }));
+const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -91,6 +91,7 @@ vi.mock("./lib/api", async () => {
       await new Promise((r) => setTimeout(r, 300));
     }
     if (store.mode === "ram") throw new ApiError("Model 'moe' needs about 9.0 GB free RAM, 2.0 GB free.", 507, "insufficient_memory");
+    if (store.mode === "card") throw new ApiError("Model 'moe' needs about 4.6 GB on the graphics card, and 3.8 GB are free.", 409, "card_too_small");
     const n = store.bodies.length;
     // Model test: the logic question works only with thinking on.
     const smart = body.reasoning_effort === "medium" && String((body.messages as { content: string }[]).at(-1)!.content).includes("Who is the shortest");
@@ -226,7 +227,7 @@ vi.mock("./lib/api", async () => {
     check: async () => { store.calls.push("app check"); if (store.updateErr) throw store.updateErr; return store.update; },
     install: async () => { store.calls.push("app install"); return (store.update = { ...store.update, state: "downloading", done: 35e6 }); },
   };
-  return { stopAttach: async () => { store.calls.push("attach stop"); store.halt(); }, FORMULA_FILES: ["a.onnx", "b.onnx"], formulasReady: async () => store.formulas, searchReady: async () => false, ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ port: store.portUser ? 14747 : 4747, wanted_port: 4747, port_user: store.portUser, loaded: store.loaded, loading: [], models_dir: "C:\\m", ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
+  return { stopAttach: async () => { store.calls.push("attach stop"); store.halt(); }, FORMULA_FILES: ["a.onnx", "b.onnx"], formulasReady: async () => store.formulas, searchReady: async () => false, ApiError, appUpdate, db, chatStream, saveFile, savePicture, images, voice, engines, win, onEvent, models, tools, attachFile, prefs, connect: async () => ({}), listModels, engineStatus: async () => ({ port: store.portUser ? 14747 : 4747, wanted_port: 4747, port_user: store.portUser, loaded: store.loaded, loading: [], models_dir: "C:\\m", online: !store.offline, ram: { total_bytes: 2 ** 34, free_bytes: 8e9, models_bytes: 4.9e9 } }) };
 });
 
 import App from "./App";
@@ -237,7 +238,7 @@ import { SUGGESTED } from "./lib/catalog";
 
 beforeEach(() => {
   for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
-  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -1442,6 +1443,51 @@ describe("desktop chat", () => {
     expect(await screen.findByText("Answer number 2")).toBeTruthy();
     expect(store.bodies[1].hey_load_anyway).toBe(true);
   });
+
+  it("a model too big for the graphics card asks once, and the chat keeps the choice", async () => {
+    store.mode = "card";
+    render(<App />);
+    await sendText("hi");
+    expect((await screen.findByRole("alert")).textContent).toContain("on the graphics card");
+    expect(store.bodies[0].hey_gpu).toBe("ask");
+    expect(screen.getByRole("button", { name: "Run anyway" })).toBeTruthy();
+    store.mode = "ok";
+    fireEvent.click(screen.getByRole("button", { name: "Run without GPU" }));
+    expect(await screen.findByText("Answer number 2")).toBeTruthy();
+    expect(store.bodies[1].hey_gpu).toBe("off");
+    // The next message of the same chat: no question, the same choice.
+    await sendText("and more");
+    await screen.findByText("Answer number 3");
+    expect(store.bodies[2].hey_gpu).toBe("off");
+    expect(store.chats[0].params.gpu).toBe("off");
+  });
+
+  it("no internet: the web button is off with the reason, no web tools are sent, and both come back", async () => {
+    Object.assign(store, { toolModel: true, offline: true });
+    render(<App />);
+    const off = await screen.findByRole("button", { name: /No internet connection/ });
+    expect((off as HTMLButtonElement).disabled).toBe(true);
+    await sendText("what is the news");
+    await screen.findByText("Answer number 1");
+    expect(store.bodies[0].tools).toBeUndefined();
+    expect((store.bodies[0].messages as { content: string }[])[0].content).toContain("no internet access");
+    expect(store.calls).not.toContain("web_set false"); // the saved switch stays
+    // Wrench on: the other tools stay, the two web tools go.
+    fireEvent.click(screen.getByRole("button", { name: /^Tools/ }));
+    await sendText("list my files");
+    await screen.findByText("Answer number 2");
+    const names = (store.bodies[1].tools as { function: { name: string } }[]).map((t) => t.function.name);
+    expect(names.length).toBeGreaterThan(0);
+    expect(names.some((n) => n.startsWith("web_"))).toBe(false);
+    expect((store.bodies[1].messages as { content: string }[])[0].content).toContain("no internet");
+    fireEvent.click(screen.getByRole("button", { name: /^Tools/ }));
+    store.offline = false; // the next status check sees it
+    const on = await screen.findByRole("button", { name: /Web search on/ }, { timeout: 7000 });
+    expect((on as HTMLButtonElement).disabled).toBe(false);
+    await sendText("and now");
+    await screen.findByText("Answer number 3");
+    expect((store.bodies[2].tools as { function: { name: string } }[]).map((t) => t.function.name)).toContain("web_search");
+  }, 15000);
 
   it("exports the chat as Markdown through the Save dialog", async () => {
     render(<App />);

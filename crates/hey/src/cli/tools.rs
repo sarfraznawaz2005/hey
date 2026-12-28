@@ -591,6 +591,8 @@ pub struct Tools {
     pub web: super::web::Web,
     /// Only web_search and web_fetch (no -x / wrench off, setting web_tools on).
     pub web_only: bool,
+    /// No internet now: all tools but web_search and web_fetch (PLAN 91).
+    pub no_web: bool,
     last_search: String,
     /// The addresses of the last search, and those Hey opened since: a page that does not open is replaced (PLAN 78).
     results: Vec<String>,
@@ -616,11 +618,26 @@ impl Tools {
             bad_args: 0,
             web: Default::default(),
             web_only: false,
+            no_web: false,
             last_search: String::new(),
             results: vec![],
             opened: vec![],
             stand_ins: vec![],
         }
+    }
+
+    fn offers(&self, name: &str) -> bool {
+        let web = WEB_TOOLS.contains(&name);
+        if web { !self.no_web } else { !self.web_only }
+    }
+
+    /// The tool list for the request.
+    pub fn schemas(&self) -> Value {
+        let mut all = schemas_for(self.web_only);
+        if let Some(list) = all.as_array_mut() {
+            list.retain(|t| self.offers(t["function"]["name"].as_str().unwrap_or("")));
+        }
+        all
     }
 
     /// The system message for a tool run: the facts small models get wrong if they guess.
@@ -631,8 +648,13 @@ impl Tools {
                  Do not use them for greetings, general knowledge or writing tasks. Say which sources you used."
                 .to_string();
         }
+        let web = if self.no_web {
+            ". The PC has no internet now, so there are no web tools: say so when asked for live information"
+        } else {
+            " and the web"
+        };
         format!(
-            "You can use tools on the user's Windows PC and the web. Folders: current folder (also called \"this folder\"): {}. \
+            "You can use tools on the user's Windows PC{web}. Folders: current folder (also called \"this folder\"): {}. \
              Downloads: {}. Desktop: {}. Documents: {}. When the user names one of these folders, pass its full path. \
              A file or folder name without a folder is in the current folder: pass only the name. \
              Use the tools to get facts; do not guess file names or sizes. When the task is done, answer in plain text.",
@@ -656,7 +678,7 @@ impl Tools {
             ),
             bad_args: true,
         };
-        let on = |s: &&Spec| !self.web_only || WEB_TOOLS.contains(&s.name);
+        let on = |s: &&Spec| self.offers(s.name);
         let Some(spec) = SPECS.iter().filter(on).find(|s| s.name == name) else {
             let names: Vec<&str> = SPECS.iter().filter(on).map(|s| s.name).collect();
             return bad(format!(
@@ -2298,6 +2320,25 @@ mod tests {
             .text
             .contains("said no")
         );
+    }
+
+    #[tokio::test]
+    async fn without_internet_the_web_tools_are_left_out() {
+        let root = tmp("noweb");
+        let (mut t, _) = tools(&root, true, "");
+        t.no_web = true;
+        let list = t.schemas();
+        let names: Vec<&str> = (list.as_array().unwrap().iter())
+            .map(|s| s["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), SPECS.len() - WEB_TOOLS.len());
+        assert!(!names.iter().any(|n| WEB_TOOLS.contains(n)));
+        assert!(t.system_note().contains("no internet"));
+        let o = call(&mut t, "web_search", json!({"query": "x"})).await;
+        assert!(o.bad_args, "{}", o.text);
+        t.no_web = false;
+        assert_eq!(t.schemas().as_array().unwrap().len(), SPECS.len());
+        assert!(t.system_note().contains("PC and the web"));
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ export function ChatSettings({ chat, roles, onRole, started, open, onOpenChange,
   const errors = Object.fromEntries(PARAMS.map((p) => [p.key, checkParam(p.key, vals[p.key] ?? "")]));
   const bad = Object.values(errors).some(Boolean);
   const save = () => {
-    const params: Params = { ...(chat?.params.reasoning_effort ? { reasoning_effort: chat.params.reasoning_effort } : {}) };
+    const params: Params = { ...(chat?.params.reasoning_effort ? { reasoning_effort: chat.params.reasoning_effort } : {}), ...(chat?.params.gpu ? { gpu: chat.params.gpu } : {}) };
     for (const p of PARAMS) if ((vals[p.key] ?? "").trim() !== "") params[p.key as ParamKey] = Number(vals[p.key]);
     onSave(system.trim() ? system : null, params);
     onOpenChange(false);

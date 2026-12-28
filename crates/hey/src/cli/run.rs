@@ -319,6 +319,8 @@ struct Session {
     db: Option<Db>,
     chat: Option<Chat>,
     tools: Option<Tools>,
+    /// From the engine status, read before each question.
+    online: bool,
 }
 
 fn pick(models: &[Value], s: &Settings, wanted: Option<&str>) -> Result<Value, (String, i32)> {
@@ -504,6 +506,7 @@ impl Session {
             db,
             chat,
             tools: None,
+            online: true,
         };
         sess.setup_tools();
         Ok(sess)
@@ -539,7 +542,7 @@ impl Session {
     fn setup_tools(&mut self) {
         let want = self.o.tools.unwrap_or(self.s.cli_tools);
         // web_search and web_fetch are on without -x (setting web_tools, PLAN 23); --no-tools turns all off.
-        let web = !want && self.o.tools != Some(false) && self.s.web_tools;
+        let web = !want && self.o.tools != Some(false) && self.s.web_tools && self.online;
         if self.o.yes && !want {
             self.warn("--yes only matters with tools (-x).");
         }
@@ -575,6 +578,30 @@ impl Session {
         }
         if let Some(t) = &mut self.tools {
             t.web_only = web;
+            t.no_web = !self.online;
+        }
+    }
+
+    /// The engine checks the internet (`engine/net.rs`). Without it the web tools are left out.
+    async fn check_internet(&mut self) {
+        let status = match self.c.get("/hey/status").send().await {
+            Ok(r) => r.json::<Value>().await.unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
+        let online = status["online"] != Value::Bool(false);
+        if online == self.online {
+            return;
+        }
+        self.online = online;
+        let had = self.tools.is_some();
+        self.setup_tools();
+        if (had || self.tools.is_some()) && !self.o.quiet && !self.o.json {
+            let text = if online {
+                "The internet is back: web search is on again."
+            } else {
+                "No internet connection: web search is off until it is back."
+            };
+            eprintln!("{}", self.st.dim(text));
         }
     }
 
@@ -633,12 +660,15 @@ impl Session {
         if let Some(n) = o.ctx {
             body.insert("hey_ctx".into(), n.into());
         }
+        if o.no_gpu {
+            body.insert("hey_gpu".into(), "off".into());
+        }
         // Scripts do not see the note about a quick read, so they get the complete text.
         if o.full || o.quiet || o.json {
             body.insert("hey_read_all".into(), true.into());
         }
         if let Some(t) = &self.tools {
-            body.insert("tools".into(), super::tools::schemas_for(t.web_only));
+            body.insert("tools".into(), t.schemas());
         }
         body
     }
@@ -925,6 +955,7 @@ impl Session {
 
     /// One question: the answer, with tool steps when tools are on. Saves the chat.
     async fn turn(&mut self, content: String) -> i32 {
+        self.check_internet().await;
         self.option_warnings();
         let started = Instant::now();
         super::tools::add_date(&mut self.messages, &crate::win::today());
@@ -937,7 +968,7 @@ impl Session {
         let (code, last) = loop {
             // Safety net (PLAN 69): only in the first round, and only with words to search for. A model that says it
             // cannot search must search (`force`); if it still does not, hey searches itself.
-            let query = (steps == 0 && self.tools.is_some())
+            let query = (steps == 0 && self.tools.is_some() && self.online)
                 .then(|| self.net_query(&content))
                 .flatten();
             let mut r = match self
@@ -1360,6 +1391,7 @@ mod tests {
             db: Some(db),
             chat: None,
             tools: None,
+            online: true,
         };
         s.setup_tools();
         assert!(s.tools.is_some());

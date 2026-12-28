@@ -20,6 +20,8 @@
   --color-danger-soft: #fef3f2;
   --color-warn: #8a5a00;
   --color-warn-soft: #fff8e6;
+  --color-info: #16784a;
+  --color-info-soft: #eaf7f0;
   --shadow-soft: 0 1px 2px rgb(16 16 24 / 0.04), 0 4px 16px rgb(16 16 24 / 0.07);
   --default-transition-duration: 150ms;
   /* In steps: a smooth animation redraws 60 times a second and took 70% of a core from the model (PLAN 42). */

@@ -1479,3 +1479,95 @@ async fn model_of_another_app_is_listed_and_never_deleted() {
     assert!(file.exists());
     let _ = std::fs::remove_dir_all(out);
 }
+
+#[tokio::test]
+async fn a_model_too_big_for_the_card_asks_and_each_answer_is_applied() {
+    let h = start(|_| {}).await;
+    let body = |gpu: Option<&str>| {
+        let mut b = json!({"model": "moe-a", "messages": [{"role": "user", "content": "hi"}]});
+        if let Some(g) = gpu {
+            b["hey_gpu"] = g.into();
+        }
+        b
+    };
+    let off = || h.engine.no_card.lock().unwrap().contains("moe-a");
+    let preset = || std::fs::read_to_string(&h.engine.preset_path).unwrap();
+
+    // No card: the field does nothing.
+    assert_eq!(
+        h.post("/v1/chat/completions", body(Some("ask"))).await.0,
+        200
+    );
+    assert_eq!(
+        h.post("/v1/chat/completions", body(Some("off"))).await.0,
+        200
+    );
+    assert!(!off());
+
+    // A card with much room: no question.
+    *h.engine.gpu.lock().unwrap() = Some(("Big card".into(), 64 << 30));
+    assert_eq!(
+        h.post("/v1/chat/completions", body(Some("ask"))).await.0,
+        200
+    );
+
+    // A card with no room: the app's chat gets the question; a request with no field does not.
+    *h.engine.gpu.lock().unwrap() = Some(("Small card".into(), 1 << 30));
+    let (st, _, v) = h.post("/v1/chat/completions", body(Some("ask"))).await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (409, Some("card_too_small")),
+        "{v}"
+    );
+    assert_eq!(h.post("/v1/chat/completions", body(None)).await.0, 200);
+    assert!(!off());
+
+    // Run without GPU: this model alone leaves the card, with a reload.
+    assert_eq!(
+        h.post("/v1/chat/completions", body(Some("off"))).await.0,
+        200
+    );
+    assert!(off());
+    let p = preset();
+    let part = &p[p.find("[moe-a]").unwrap()..];
+    let part = &part[..part[1..].find("\n[").map_or(part.len(), |i| i + 1)];
+    assert!(part.contains("device = none"), "{part}");
+    assert_eq!(p.matches("device = none").count(), 1, "{p}");
+    assert!(
+        h.fake.events().iter().any(|x| x == "unload moe-a"),
+        "{:?}",
+        h.fake.events()
+    );
+
+    // A request with no field does not move a loaded model back. A new chat asks again.
+    assert_eq!(h.post("/v1/chat/completions", body(None)).await.0, 200);
+    assert!(off());
+    let st = h.post("/v1/chat/completions", body(Some("ask"))).await.0;
+    assert_eq!(st, 409);
+    assert!(off());
+
+    // Run anyway (another chat): back on the card.
+    assert_eq!(
+        h.post("/v1/chat/completions", body(Some("on"))).await.0,
+        200
+    );
+    assert!(!off());
+    assert!(!preset().contains("device = none"));
+
+    // A model that fits needs no choice: "ask" brings it back to the card.
+    let st = h.post("/v1/chat/completions", body(Some("off"))).await.0;
+    assert_eq!(st, 200);
+    *h.engine.gpu.lock().unwrap() = Some(("Big card".into(), 64 << 30));
+    let st = h.post("/v1/chat/completions", body(Some("ask"))).await.0;
+    assert_eq!(st, 200);
+    assert!(!off());
+
+    // A model that is not loaded goes back to the card for a request with no field.
+    let st = h.post("/v1/chat/completions", body(Some("off"))).await.0;
+    assert_eq!(st, 200);
+    assert_eq!(h.post("/hey/unload", json!({})).await.0, 200);
+    assert_eq!(h.post("/v1/chat/completions", body(None)).await.0, 200);
+    assert!(!off());
+    // The field never reaches llama-server.
+    assert!(h.fake.last_body.lock().unwrap().get("hey_gpu").is_none());
+}

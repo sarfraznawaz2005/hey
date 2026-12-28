@@ -90,6 +90,8 @@ type Props = {
   toolsOn: boolean;
   onTools: (on: boolean) => void;
   webOn: boolean;
+  /** False: no internet, so web search cannot work now. The saved switch stays. */
+  online?: boolean;
   onWeb: (on: boolean) => void;
   /** Short answers, for this chat only. */
   briefOn: boolean;
@@ -131,7 +133,9 @@ const tell = () => heard.forEach((f) => f());
 /** The selected text that is in the box already: it must not come back after a visit to Settings. */
 let taken: object | null = null;
 
-export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, briefOn, onBrief, busy, models, model, think, ctxUsed, onSend, onDraft, picked, onStop, onModel, onThink, onSettings, onSetup, inputRef }: Props) {
+const NO_NET = "No internet connection: web search is off until it is back";
+
+export function Composer({ chatId, compact, toolsOn, onTools, webOn, online = true, onWeb, briefOn, onBrief, busy, models, model, think, ctxUsed, onSend, onDraft, picked, onStop, onModel, onThink, onSettings, onSetup, inputRef }: Props) {
   const [text, setText] = useState(() => drafts.get(chatId)?.text ?? "");
   const [files, setFiles] = useState<Attachment[]>(() => drafts.get(chatId)?.files ?? []);
   const [note, setNote] = useState<string | null>(null);
@@ -410,9 +414,9 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, brie
         <IconButton label="Attach files: text, code, csv, json, pdf, docx (or drop or paste them)" disabled={busy} onClick={() => fileInput.current?.click()}><Paperclip size={16} /></IconButton>
         {!compact && <IconButton label={vision ? "Attach images" : "Attach images: this model gets the text in them"} disabled={busy} onClick={() => imageInput.current?.click()}><ImagePlus size={16} /></IconButton>}
         {!compact && <IconButton
-          label={!model?.capabilities.tools ? "This model cannot search the web" : toolsOn ? "Web search is part of the tools (wrench on)" : webOn ? "Web search on: the model can search the web and read pages" : "Web search off"}
-          active={(webOn || toolsOn) && !!model?.capabilities.tools}
-          disabled={!model?.capabilities.tools || toolsOn}
+          label={!online ? NO_NET : !model?.capabilities.tools ? "This model cannot search the web" : toolsOn ? "Web search is part of the tools (wrench on)" : webOn ? "Web search on: the model can search the web and read pages" : "Web search off"}
+          active={(webOn || toolsOn) && online && !!model?.capabilities.tools}
+          disabled={!model?.capabilities.tools || toolsOn || !online}
           aria-pressed={webOn || toolsOn}
           onClick={() => onWeb(!webOn)}
         >
@@ -446,7 +450,7 @@ export function Composer({ chatId, compact, toolsOn, onTools, webOn, onWeb, brie
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content side="top" align="end" sideOffset={6} className={cn(menuCls, "w-60")}>
-                {check(Globe, "Web search", (webOn || toolsOn) && canTool, onWeb, !canTool || toolsOn)}
+                {check(Globe, online ? "Web search" : NO_NET, (webOn || toolsOn) && canTool && online, onWeb, !canTool || toolsOn || !online)}
                 {check(Wrench, "Tools (use this PC)", toolsOn && canTool, onTools, !canTool)}
                 {check(Scissors, "Short answers", briefOn, onBrief)}
                 {toolsOn && canTool && <DropdownMenu.Item className={itemCls} onSelect={() => tools.openFolder().catch(() => {})}><FolderOpen size={15} className="text-muted" /> Open the tools folder</DropdownMenu.Item>}
