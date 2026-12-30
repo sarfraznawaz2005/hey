@@ -12,7 +12,7 @@ import { SettingsPage } from "./components/SettingsPage";
 import { Onboarding } from "./components/Onboarding";
 import { fieldCls, Button, Confirm, gb, IconButton, itemCls, menuCls } from "./components/ui";
 import { ApiError, chatStream, connect, db, engineStatus, images, listModels, models as modelApi, onEvent, prefs, saveFile, tools, win, type ImageJob, type ImageModel, type ToolAsk } from "./lib/api";
-import { IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
+import { promptSoFar, IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLinks, wantsPicture } from "./lib/images";
 import { LivePicture } from "./components/MessageItem";
 import { addCallDelta, AGAIN, callMessage, isFailure, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
 import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, type ThinkLevel, thoughtSoFar, timeLeft, titleFrom, took, withDefaultThink } from "./lib/chat";
@@ -473,7 +473,13 @@ export default function App() {
           if (ev.type === "progress") { setLive((l) => l && { ...l, read: slowRead(ev.p, l.read) }); continue; }
           if (forced && !calls.length && (ev.type === "reasoning" || (ev.type === "content" && ev.text.trim()))) break;
           if (ev.type !== "reasoning") thinkEnd(); // a tool step is not thinking time
-          if (ev.type === "tool_call") { addCallDelta(calls, ev); continue; }
+          if (ev.type === "tool_call") {
+            addCallDelta(calls, ev);
+            // The model still writes what to draw, which takes a while on a small PC: the card comes now.
+            const c = calls[ev.index];
+            if (c.name === "generate_image" && offered(c.name)) setLive((l) => l && { ...l, picture: { prompt: promptSoFar(c.args), job: null } });
+            continue;
+          }
           if (ev.type === "reasoning" || ev.type === "content") doing = null;
           if (ev.type === "reasoning") { thinkStart ??= Date.now(); reasoning += ev.text; }
           if (ev.type === "content") content += ev.text;
@@ -509,6 +515,7 @@ export default function App() {
           if (c.name === "generate_image") {
             const a = imageArgs(c.args);
             let text = typeof a === "string" ? a : "";
+            if (text) setLive((l) => l && { ...l, picture: undefined });
             if (typeof a !== "string") {
               const job = await runPicture({ prompt: a.prompt, size: a.size, n: a.n, hey_load_anyway: loadAnyway || undefined }, ctrl.signal);
               pics.push({ links: pictureLinks(a.prompt, job.files), meta: pictureMeta(job) });
@@ -602,6 +609,7 @@ export default function App() {
 
   /** Polls a picture job and shows its progress card. The Stop button (abort) cancels it. */
   async function runPicture(body: PictureOpts & { prompt: string; hey_load_anyway?: boolean }, signal: AbortSignal): Promise<ImageJob> {
+    setLive((l) => l && { ...l, picture: { prompt: body.prompt, job: null } }); // the start can take some seconds
     const { id } = await images.start(body);
     const cancel = () => { images.cancel(id).catch(() => {}); };
     signal.addEventListener("abort", cancel);
@@ -961,9 +969,9 @@ export default function App() {
                   <Loader2 size={15} className="shrink-0 animate-spin" /> <span className="min-w-0 truncate">{noticeText(live.notice, models, secs)}</span>
                 </p>
               )}
-              {live?.read && !ask && (
+              {live?.read?.show && !ask && (
                 <p role="note" className="flex items-start gap-2 rounded-lg border border-info/25 bg-info-soft px-3 py-2 text-sm"><Info size={15} className="mt-0.5 shrink-0 text-info" />
-                  <span>The model must read about {live.read.tokens.toLocaleString("en-US")} tokens first (the tool rules, this chat and your message). This is slow now, but the next messages in this chat are much faster. <b className="font-medium">{timeLeft(live.read.end - Date.now())}</b></span></p>
+                  <span>The model must read about {live.read.tokens.toLocaleString("en-US")} tokens first (the tool rules, this chat and your message). This is slow now, but the next messages in this chat are much faster. <b className="font-medium">{timeLeft(live.read.end && live.read.end - Date.now())}</b></span></p>
               )}
               {live && !live.notice && !live.picture && !live.msg.content && !live.msg.reasoning && !live.msg.stats?.flow?.length && !ask && (
                 <p role="status" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={15} className="animate-spin" /> Reading your message…</p>

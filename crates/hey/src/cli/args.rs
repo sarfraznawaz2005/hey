@@ -263,7 +263,8 @@ OPTIONS (put them before the question)
   -m, --model <name>        model id, name, or a unique start of it (nemotron)
   -s, --system <text>       system prompt
   --think / --no-think      thinking on or off (warning if the model has none)
-  --effort low|medium|high  how long the model thinks (medium; low = 256 tokens, medium = 1,024, high = no limit)
+  --effort low|medium|high  how long the model thinks (medium; low = 256 tokens,
+                            512 for models from 5B on, medium = 1,024, high = no limit)
   -t, --temperature 0-2     --top-p 0-1     --top-k 0-200     --min-p 0-1
   --repeat-penalty 1-2      --presence-penalty -2-2           --frequency-penalty -2-2
   --seed <n>                -n, --max-tokens <n>

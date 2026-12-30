@@ -187,11 +187,14 @@ fn wants_thinking(body: &Value) -> bool {
             .is_some_and(|e| e != "none")
 }
 
+/// From this many parameters on (all of them, not only the active ones) a model gets the longer Low thinking.
+const BIG: u64 = 5_000_000_000;
+
 /// The most tokens a model may think for `reasoning_effort` (user choice). None = no limit. Models with levels of
 /// their own (gpt-oss) learned them, so they get no limit from Hey.
-fn think_budget(effort: &str) -> Option<u32> {
+fn think_budget(effort: &str, big: bool) -> Option<u32> {
     match effort {
-        "minimal" | "low" => Some(256),
+        "minimal" | "low" => Some(if big { 512 } else { 256 }),
         "medium" => Some(1024),
         _ => None,
     }
@@ -241,8 +244,9 @@ pub fn map_thinking(body: &mut Value, model: &Model) {
     if effort == "none" || thinking != Thinking::Effort {
         body.as_object_mut().unwrap().remove("reasoning_effort");
     }
+    let big = (model.meta.as_ref()).is_some_and(|m| m.total_params >= BIG);
     if matches!(thinking, Thinking::Toggle | Thinking::AlwaysOn)
-        && let Some(n) = think_budget(&effort)
+        && let Some(n) = think_budget(&effort, big)
     {
         limit_thinking(
             body,
@@ -610,7 +614,16 @@ mod tests {
             map_thinking(&mut b, &model(8, template, false));
             b["thinking_budget_tokens"].as_u64()
         };
-        assert_eq!(budget("enable_thinking", "low"), Some(256));
+        let low = |params: u64| {
+            let mut m = model(8, "enable_thinking", false);
+            m.meta.as_mut().unwrap().total_params = params;
+            let mut b = json!({"reasoning_effort": "low"});
+            map_thinking(&mut b, &m);
+            b["thinking_budget_tokens"].as_u64()
+        };
+        assert_eq!(low(2_000_000_000), Some(256));
+        assert_eq!(low(BIG - 1), Some(256));
+        assert_eq!(low(BIG), Some(512));
         assert_eq!(budget("enable_thinking", "medium"), Some(1024));
         assert_eq!(budget("<think>", "medium"), Some(1024));
         assert_eq!(budget("enable_thinking", "none"), None);

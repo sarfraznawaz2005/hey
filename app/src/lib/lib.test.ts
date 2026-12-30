@@ -310,20 +310,50 @@ describe("voice input", () => {
 describe("slowRead", () => {
   const at = (total: number, cache: number, processed: number, time_ms: number) => ({ total, cache, processed, time_ms });
   it("tells the time left from the measured speed", () => {
-    expect(slowRead(at(2246, 0, 0, 0), undefined, 0)).toBeUndefined(); // no speed yet
+    expect(slowRead(at(2246, 0, 0, 0), undefined, 0)).toBeUndefined(); // nothing read yet
     // 12.6 tokens a second, as Nemotron on a small PC
-    const r = slowRead(at(2246, 0, 256, 20320), undefined, 0)!;
-    expect(r.tokens).toBe(2246);
-    expect(Math.round(r.end / 1000)).toBe(158);
-    expect(timeLeft(r.end)).toBe("About 3 minutes left.");
+    const one = slowRead(at(2246, 0, 256, 20320), undefined, 0)!;
+    expect(one).toMatchObject({ show: true, tokens: 2246, end: null });
+    expect(timeLeft(one.end)).toBe("Working out the time left…");
+    const r = slowRead(at(2246, 0, 512, 40640), one, 0)!;
+    expect(Math.round(r.end! / 1000)).toBe(138);
+    expect(timeLeft(r.end)).toBe("About 2 minutes left.");
     // Goes on until the end once shown, also when the next part starts.
     expect(slowRead(at(2300, 2246, 2246, 0), r, 0)).toBe(r);
-    expect(timeLeft(slowRead(at(2246, 0, 2200, 170000), r, 0)!.end)).toBe("Almost done.");
+    expect(timeLeft(slowRead(at(2246, 0, 2200, 174625), r, 0)!.end)).toBe("Almost done.");
+    // The next read knows the speed from the one before.
+    const next = slowRead(at(2800, 2246, 2300, 4290), r, 0)!;
+    expect(Math.round(next.end! / 1000)).toBe(40);
+    expect(next.tokens).toBe(2246);
+  });
+  it("does not take a slow start (the model file still loads) for the speed", () => {
+    // Before: 736 tokens at the speed of the first step, "24 minutes left" for a read of 37 s.
+    const a = slowRead(at(736, 0, 2, 3920), undefined, 0)!;
+    expect(a).toMatchObject({ show: true, end: null });
+    const b = slowRead(at(736, 0, 258, 16720), a, 0)!; // then 20 tokens a second
+    expect(b.end).toBe(23900);
+    expect(timeLeft(b.end)).toBe("About 30 seconds left.");
+    // A tiny next step says nothing either.
+    expect(slowRead(at(736, 0, 6, 9000), a, 0)!.end).toBeNull();
   });
   it("stays quiet for a fast PC and for a text that is known", () => {
-    expect(slowRead(at(22000, 0, 2048, 1200), undefined, 0)).toBeUndefined();
+    expect(slowRead(at(22000, 0, 2048, 1200), undefined, 0)!.show).toBe(false);
     expect(slowRead(at(22740, 22162, 22418, 9000), undefined, 0)!.tokens).toBe(578); // 20 s: only the new part counts
-    expect(slowRead(at(22740, 22500, 22700, 5000), undefined, 0)).toBeUndefined();
+    expect(slowRead(at(22740, 22500, 22700, 5000), undefined, 0)!.show).toBe(false);
+  });
+});
+
+import { dropEmptyThink } from "./think";
+import { promptSoFar } from "./images";
+describe("an old answer with think tags at its start", () => {
+  it("loses only an empty pair", () => {
+    expect(dropEmptyThink("<think>\n\n</think>\n\nHi")).toBe("Hi");
+    for (const s of ["<think> is a tag.", "Use <think>\n\n</think>.", "  <b>x</b>"]) expect(dropEmptyThink(s)).toBe(s);
+  });
+});
+describe("promptSoFar", () => {
+  it("reads the prompt while the model writes it", () => {
+    expect(["", '{"pro', '{"prompt": "a red', '{"prompt": "a \\"red\\" f', '{"prompt": "a \\', '{"size":"512x512","prompt":"fox"}'].map(promptSoFar)).toEqual(["", "", "a red", 'a "red" f', "a", "fox"]);
   });
 });
 

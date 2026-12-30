@@ -1308,6 +1308,11 @@ async fn proxy_inner(
         r
     };
 
+    // An app that wants the tags in the text (`reasoning_format` none) gets them.
+    let thinks =
+        (model.meta.as_ref()).is_some_and(|m| m.thinking != hey_core::gguf::Thinking::None);
+    let clean = chat && thinks && v["reasoning_format"] != "none";
+
     // Fast path: the model is ready and no other model is generating. A stream for the app goes the other way when
     // the rules and tools are not read yet: only that way can say how long it takes.
     let ready = loaded && reload_ctx.is_none();
@@ -1328,12 +1333,19 @@ async fn proxy_inner(
         let body = if stream {
             // The ticket lives until the last byte, so no swap happens in the middle of the answer.
             let (e2, id) = (e.clone(), model.id.clone());
-            Body::from_stream(r.bytes_stream().map(move |c| {
+            let mut think = super::think::Stream::default();
+            // One more round at the end (None): what the filter still holds.
+            let up = r.bytes_stream().map(Some);
+            let up = up.chain(futures_util::stream::iter([None]));
+            Body::from_stream(up.map(move |c| {
                 let _keep = &ticket;
+                let Some(c) = c else {
+                    return Ok(think.end());
+                };
                 if let Ok(b) = &c {
                     e2.note_run(&id, b);
                 }
-                c
+                c.map(|b| if clean { think.push(&b) } else { b })
             }))
         } else {
             let b = r
@@ -1342,7 +1354,7 @@ async fn proxy_inner(
                 .map_err(|_| e.engine_err("The engine stopped in the middle of the answer"))?;
             drop(ticket);
             e.note_run(&model.id, &b);
-            Body::from(b)
+            Body::from(if clean { super::think::whole(b) } else { b })
         };
         return Ok(with_headers(Response::new(body), ct, &warnings));
     }
@@ -1377,6 +1389,7 @@ async fn proxy_inner(
             .map_err(|_| e.engine_err("The engine stopped in the middle of the answer"))?;
         drop(ticket);
         e.note_run(&model.id, &b);
+        let b = if clean { super::think::whole(b) } else { b };
         return Ok(with_headers(Response::new(Body::from(b)), ct, &warnings));
     }
 
@@ -1453,14 +1466,17 @@ async fn proxy_inner(
         match result {
             Ok(r) => {
                 let mut up = r.bytes_stream();
+                let mut think = super::think::Stream::default();
                 while let Some(c) = up.next().await {
                     if let Ok(b) = &c {
                         e.note_run(&model.id, b);
                     }
+                    let c = c.map(|b| if clean { think.push(&b) } else { b });
                     if tx.send(c.map_err(std::io::Error::other)).await.is_err() {
                         break; // the client left; dropping `up` cancels the generation
                     }
                 }
+                let _ = tx.send(Ok(think.end())).await;
             }
             Err(err) => {
                 let mut err = err;

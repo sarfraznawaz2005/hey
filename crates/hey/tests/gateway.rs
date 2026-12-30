@@ -1571,3 +1571,30 @@ async fn a_model_too_big_for_the_card_asks_and_each_answer_is_applied() {
     // The field never reaches llama-server.
     assert!(h.fake.last_body.lock().unwrap().get("hey_gpu").is_none());
 }
+
+/// An empty think block at the start of an answer never reaches an app: stream or not, model loaded or not.
+#[tokio::test]
+async fn no_think_tags_at_the_start_of_an_answer() {
+    let h = start(|s| {
+        let dir = std::path::PathBuf::from(s.models_dir.as_ref().unwrap());
+        let b = hey_core::gguf::testutil::model("qwen35moe", 8, "enable_thinking");
+        std::fs::write(dir.join("thinker.gguf"), b).unwrap();
+    })
+    .await;
+    let ask = async |stream: bool, format: &str| {
+        let b = json!({"model": "thinker", "stream": stream, "reasoning_format": format,
+            "messages": [{"role": "user", "content": "THINKTAG"}]});
+        let r = h.http.post(format!("{}/v1/chat/completions", h.base));
+        r.json(&b).send().await.unwrap().text().await.unwrap()
+    };
+    for stream in [true, false] {
+        h.set_loaded("moe-a"); // the first request loads the model
+        for _ in 0..2 {
+            let t = ask(stream, "auto").await;
+            assert!(t.contains("Hi") && !t.contains("think>"), "{t}");
+            assert_eq!(t.contains("[DONE]"), stream, "{t}");
+        }
+        // An app that asks for the tags gets them.
+        assert!(ask(stream, "none").await.contains("</think>"));
+    }
+}

@@ -11,6 +11,7 @@ pub mod prefix;
 pub mod quick;
 pub mod sched;
 pub mod supervisor;
+pub mod think;
 pub mod update;
 pub mod validate;
 

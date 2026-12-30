@@ -134,7 +134,7 @@ Away from home: install [Tailscale](https://tailscale.com) on the PC and the pho
   - Start at login and background mode use `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`Hey` and `Hey Engine`); "Add hey to PATH" changes only the user PATH. Dev uses `HKCU\Software\Hey-dev`. Code: `crates\hey\src\setup.rs`.
   - The Hugging Face token lives in Windows Credential Manager. Per-model context and sampler values on the Models page ("Model settings").
 - App updates: Hey looks on GitHub once a day for a new version, shows a Windows notification, and updates itself after a click (Settings > About). If the new version does not start, the old one comes back. `hey config set update_check false` turns the check off.
-- Thinking levels: Low = 256 tokens, Medium = 1,024 (the default when thinking is on), High = no limit. API apps can send `reasoning_effort`.
+- Thinking levels: Low = 256 tokens (512 for models with 5 billion parameters or more), Medium = 1,024 (the default when thinking is on), High = no limit. API apps can send `reasoning_effort`.
 - Speed (Ling Tiny on an i5-8250U): llama.cpp alone 15.4 tokens a second, CLI 14.2, desktop 13.1.
 
 ## What a user needs

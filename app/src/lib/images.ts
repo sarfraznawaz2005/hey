@@ -1,5 +1,6 @@
 // Pictures in chats (PLAN 15.2): the pure parts. App.tsx runs the jobs.
 import type { ImageJob } from "./api";
+import { dropEmptyThink } from "./think";
 
 /** A picture in a message: `![prompt](hey-image:<file name in the pictures folder>)`. */
 const LINK = /!\[([^\]\n]*)\]\(hey-image:([\w.-]+)\)\n?/g;
@@ -18,7 +19,7 @@ export const pictureLinks = (prompt: string, files: string[]) =>
   files.map((f) => `![${prompt.replace(/[[\]\n]/g, " ").trim()}](hey-image:${f.split(/[\\/]/).pop()})`).join("\n");
 
 /** What the chat model sees of an earlier picture: its prompt, not a link it might copy. */
-export const forModel = (content: string) => content.replace(LINK, (_, prompt: string) => `[picture made by Hey: ${prompt}]\n`).trim();
+export const forModel = (content: string) => dropEmptyThink(content).replace(LINK, (_, prompt: string) => `[picture made by Hey: ${prompt}]\n`).trim();
 
 /** Markdown export: links to the files in the pictures folder. */
 export const fileLinks = (content: string, dir: string) =>
@@ -55,6 +56,12 @@ export function imageCommand(text: string): string | null {
 export const wantsPicture = (text: string) =>
   /^(please\s+)?(draw|paint|sketch)\b/i.test(text.trim()) ||
   /^(please\s+)?(make|create|generate|show)\s+(me\s+)?(a|an|some|\d+)?\s*(picture|image|photo|drawing|painting|illustration)s?\b/i.test(text.trim());
+
+/** The prompt in a generate_image call that is still being written ("" = none yet). */
+export function promptSoFar(args: string): string {
+  const m = /"prompt"\s*:\s*"((?:[^"\\]|\\u[\da-f]{4}|\\[^u])*)/i.exec(args);
+  try { return m ? (JSON.parse(`"${m[1]}"`) as string).trim() : ""; } catch { return ""; }
+}
 
 /** Arguments of a generate_image call. Bad JSON or no prompt -> an error text for the model. */
 export function imageArgs(args: string): { prompt: string; size?: string; n?: number } | string {

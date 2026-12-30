@@ -118,6 +118,20 @@ async fn fake_chat(State(f): State<Arc<Fake>>, h: axum::http::HeaderMap, b: Byte
         f.ev(format!("autoload {id}"));
     }
     let slow = text.contains("SLOW");
+    if text.contains("THINKTAG") {
+        let c = |t: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"index": 0, "delta": {"content": t}}]})
+            )
+        };
+        let body = if v["stream"] == true {
+            c("<think>") + &c("\n\n</think>") + &c("\n\nHi") + "data: [DONE]\n\n"
+        } else {
+            json!({"choices": [{"message": {"content": "<think>\n\n</think>\n\nHi"}}]}).to_string()
+        };
+        return Response::new(Body::from(body));
+    }
     if v["stream"] == true {
         let f2 = f.clone();
         f.ev(format!("gen-start {id}"));

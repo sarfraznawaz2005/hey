@@ -140,18 +140,31 @@ export function dayGroup(ms: number, now = Date.now()): "Today" | "Yesterday" | 
 
 /** A read this long gets an info bubble. */
 const SLOW_MS = 15_000;
-export type SlowRead = { tokens: number; end: number };
+/** Fewer tokens than this say nothing about the speed. */
+const MIN_STEP = 32;
+/** `show` = slow enough for the bubble. `end` null = the speed is not known yet. `first` = the first report of this read. */
+export type SlowRead = { tokens: number; show: boolean; end: number | null; perToken: number | null; first: { processed: number; time_ms: number } | null; time_ms: number };
 
-/** How long the model still reads, from its own speed in this read: so it fits any model and any PC. Null = quick, or not known yet. */
+/** How long the model still reads, from its own speed in this read: so it fits any model and any PC. Undefined = nothing known yet.
+ *  The first report is no speed: Windows may still load the model file in that time, and the first step can be a small one
+ *  (measured: 82 tokens in 28 s, "24 minutes" for a read of 37 s). So the speed comes from what is read after it. */
 export function slowRead(p: { total: number; cache: number; processed: number; time_ms: number }, before: SlowRead | undefined, now = Date.now()): SlowRead | undefined {
   const done = p.processed - p.cache;
-  if (done <= 0 || p.time_ms < 1000) return before;
-  const perToken = p.time_ms / done;
+  if (done <= 0) return before;
   const tokens = p.total - p.cache;
-  return before || tokens * perToken > SLOW_MS ? { tokens: Math.max(tokens, before?.tokens ?? 0), end: now + (p.total - p.processed) * perToken } : undefined;
+  const first = before?.first && p.time_ms >= before.time_ms ? before.first : null; // less time = the next read started
+  const more = first ? p.processed - first.processed : 0;
+  const perToken = more >= MIN_STEP ? (p.time_ms - first!.time_ms) / more : before?.perToken ?? null;
+  return {
+    tokens: Math.max(tokens, before?.show ? before.tokens : 0),
+    show: !!before?.show || (p.time_ms >= 1000 && tokens * (perToken ?? p.time_ms / done) > SLOW_MS),
+    end: perToken == null ? null : now + (p.total - p.processed) * perToken,
+    perToken, first: first ?? { processed: p.processed, time_ms: p.time_ms }, time_ms: p.time_ms,
+  };
 }
 
-export function timeLeft(ms: number): string {
+export function timeLeft(ms: number | null): string {
+  if (ms == null) return "Working out the time left…";
   if (ms < 8000) return "Almost done.";
   if (ms < 55_000) return `About ${Math.ceil(ms / 10_000) * 10} seconds left.`;
   const min = Math.max(1, Math.round(ms / 60_000));

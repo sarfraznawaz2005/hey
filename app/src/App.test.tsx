@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
+const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "writes" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -78,6 +78,7 @@ vi.mock("./lib/api", async () => {
       for (const [i, name] of store.toolPlan.entries()) {
         yield { type: "tool_call" as const, index: i, id: `c${i}`, name };
         yield { type: "tool_call" as const, index: i, args: name === "generate_image" ? '{"prompt": "a red fox"' : '{"path"' };
+        if (store.mode === "writes") await new Promise((r) => setTimeout(r, 400));
         yield { type: "tool_call" as const, index: i, args: name === "generate_image" ? "}" : ': "."}' };
       }
       yield { type: "finish" as const, reason: "tool_calls" };
@@ -87,7 +88,8 @@ vi.mock("./lib/api", async () => {
     if (store.mode === "quick" && !body.hey_read_all) yield { type: "warning" as const, text: "Quick read: Hey read the parts of your file that fit your question (2500 of 33000 characters), not all of it." };
     if (store.mode === "thought") yield { type: "reasoning" as const, text: "No tool needed." };
     if (store.mode === "reading") {
-      yield { type: "progress" as const, p: { total: 2246, cache: 0, processed: 256, time_ms: 20320 } };
+      yield { type: "progress" as const, p: { total: 2246, cache: 0, processed: 256, time_ms: 40320 } };
+      yield { type: "progress" as const, p: { total: 2246, cache: 0, processed: 512, time_ms: 60640 } };
       await new Promise((r) => setTimeout(r, 300));
     }
     if (store.mode === "ram") throw new ApiError("Model 'moe' needs about 9.0 GB free RAM, 2.0 GB free.", 507, "insufficient_memory");
@@ -543,6 +545,17 @@ describe("voice input", () => {
 });
 
 describe("pictures", () => {
+  it("the card shows while the model still writes the call", async () => {
+    Object.assign(store, { toolModel: true, pics: true, toolPlan: ["generate_image"], mode: "writes" });
+    render(<App />);
+    await sendText("make me a picture of a fox");
+    expect((await screen.findByTestId("picture-progress")).textContent).toBe("Getting ready");
+    expect(screen.getByRole("status", { name: "Making a picture" }).textContent).toContain("a red fox");
+    expect(store.calls).not.toContain("image a red fox n=1");
+    expect(await screen.findByText("Answer number 2", {}, { timeout: 3000 })).toBeTruthy();
+    expect(screen.queryByTestId("picture-progress")).toBeNull();
+  });
+
   it("a tools model calls generate_image: a progress card, then the picture is shown, stored and hidden from the model", async () => {
     Object.assign(store, { toolModel: true, pics: true, toolPlan: ["generate_image"] });
     render(<App />);
@@ -1256,7 +1269,7 @@ describe("desktop chat", () => {
     render(<App />);
     await sendText("hi");
     const note = await screen.findByRole("note");
-    expect(note.textContent).toMatch(/about 2,246 tokens first.*About 3 minutes left\./);
+    expect(note.textContent).toMatch(/about 2,246 tokens first.*About 2 minutes left\./);
     await screen.findByText("Answer number 1");
     expect(screen.queryByRole("note")).toBeNull();
   });

@@ -5,6 +5,7 @@ import { Button, IconButton, Modal, Tip } from "./ui";
 import { images, savePicture, type ImageJob } from "../lib/api";
 import { progressOf, splitImages, type Picture } from "../lib/images";
 import { flowOf, splitAttachments, STATS_HELP, thoughtSoFar, statsLine, QUICK_READ, stepTime } from "../lib/chat";
+import { dropEmptyThink } from "../lib/think";
 import { plainText } from "../lib/exporters";
 import type { Message } from "../lib/types";
 import { cn } from "../lib/cn";
@@ -117,12 +118,12 @@ export function LivePicture({ prompt, job, onCancel }: { prompt: string; job: Im
   const { line, share } = progressOf(job);
   return (
     <div role="status" aria-label="Making a picture" className="w-72 rounded-xl border border-line bg-panel p-3 text-sm">
-      <p className="truncate font-medium" title={prompt}>{prompt}</p>
+      <p className="truncate font-medium" title={prompt}>{prompt || "Your picture"}</p>
       <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-line">
         <div className={share == null ? "h-full w-1/3 animate-pulse bg-accent" : "h-full bg-accent transition-all"} style={share == null ? undefined : { width: `${Math.max(5, share * 100)}%` }} />
       </div>
       <div className="mt-2 flex items-center justify-between text-xs text-muted">
-        <span data-testid="picture-progress">{line}</span>
+        <span data-testid="picture-progress">{job ? line : "Getting ready"}</span>
         <Button onClick={onCancel}><X size={13} /> Cancel</Button>
       </div>
     </div>
@@ -198,7 +199,7 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
     else if (last && "tools" in last) last.tools.push(d.tool);
     else groups.push({ tools: [d.tool] });
   }
-  const { pictures: all, text } = splitImages(msg.content);
+  const { pictures: all, text } = splitImages(dropEmptyThink(msg.content));
   /** `content` has every picture (for copy, export and the model); one that shows in the flow shows only there. */
   const pictures = all.filter((p) => !flow.some((d) => "text" in d && d.text.includes(p.file)));
   const stats = statsLine(msg.stats);
