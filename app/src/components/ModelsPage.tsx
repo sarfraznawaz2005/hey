@@ -328,7 +328,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                 <div className="mt-2 flex flex-wrap gap-1">
                   {!m.error && <MoeTag moe={m.moe} size={m.size_bytes} tps={m.median_tps} />}
                   {isUncensored(m) && <Tag name="Uncensored" />}
-                  {(entryFor(m)?.tags ?? guessTags(m)).filter((t) => t !== "Thinking" && t !== "Vision" && t !== "Small uploader").map((t) => <Tag key={t} name={t} />)}
+                  {(entryFor(m)?.tags ?? guessTags(m)).filter((t) => !["Thinking", "Tools", "Vision", "Small uploader"].includes(t)).map((t) => <Tag key={t} name={t} />)}
                   {m.capabilities.thinking !== "none" && <Tag name="Thinking">Thinking{m.capabilities.thinking === "effort" ? " (effort levels)" : m.capabilities.thinking === "always" ? " (always on)" : ""}</Tag>}
                   {m.capabilities.tools && <Tag name="Tools" />}
                   {m.capabilities.vision && <Tag name="Vision" />}

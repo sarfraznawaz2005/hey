@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "writes" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
+const store = vi.hoisted(() => ({ liquid: false, denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "writes" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -143,7 +143,8 @@ vi.mock("./lib/api", async () => {
   const dense: ModelInfo = { ...other, id: "dense", display_name: "Dense 30B", moe: false, file: "dense.gguf" };
   const granite: ModelInfo = { ...other, id: "granite-4.0-h-tiny-Q4_K_M", display_name: "granite-4.0-h-tiny-Q4_K_M", file: "granite-4.0-h-tiny-Q4_K_M.gguf" };
   const qwen: ModelInfo = { ...other, id: "Qwen3-30B-A3B-Q4_K_M", display_name: "Qwen3 30B", file: "Qwen3-30B-A3B-Q4_K_M.gguf", size_bytes: 18e9, max_context: 40960, context_length: 8192, kv_bytes_per_token: 98304, status: "loaded" };
-  const listModels = async () => [model, other, ...(store.dense ? [{ ...dense, size_bytes: store.denseSize }] : []), ...(store.granite ? [granite] : []), ...(store.qwen ? [qwen] : [])].map((m) => ({ ...m, display_name: store.names[m.id] ?? m.display_name, capabilities: { ...m.capabilities, tools: store.toolModel, vision: store.visionModel } }));
+  const liquid: ModelInfo = { ...other, id: "LFM3-VL-2B", display_name: "Liquid Vision 2B", file: "LFM3-VL-2B/LFM3-VL-2B-Q4_K_M.gguf" };
+  const listModels = async () => [model, other, ...(store.dense ? [{ ...dense, size_bytes: store.denseSize }] : []), ...(store.granite ? [granite] : []), ...(store.qwen ? [qwen] : []), ...(store.liquid ? [liquid] : [])].map((m) => ({ ...m, display_name: store.names[m.id] ?? m.display_name, capabilities: { ...m.capabilities, tools: store.toolModel, vision: store.visionModel } }));
   const models = {
     load: async (id: string) => { store.calls.push(`load ${id}`); },
     readAhead: async (b: Record<string, unknown>) => { store.ahead.push(b); },
@@ -240,7 +241,7 @@ import { SUGGESTED } from "./lib/catalog";
 
 beforeEach(() => {
   for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
-  Object.assign(store, { denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, card: null, restartGate: null, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { liquid: false, denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, card: null, restartGate: null, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -1824,6 +1825,13 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     expect(sugg.getAllByText("MoE")).toHaveLength(SUGGESTED.length - 1);
     expect(sugg.queryByText("Qwen3 30B")).toBeNull(); // not suggested any more
     expect(within(sugg.getByText("Liquid Vision 2B").closest("li")!).queryByText("MoE")).toBeNull();
+  });
+
+  it("shows each tag of a suggested model once", async () => {
+    Object.assign(store, { liquid: true, toolModel: true, visionModel: true }); // the catalog and the file both say Tools, Thinking and Vision
+    const list = await openModels();
+    const card = within(list).getByText("Liquid Vision 2B").closest("li")!;
+    for (const t of ["Tools", "Thinking", "Vision"]) expect(within(card).getAllByText(t)).toHaveLength(1);
   });
 
   it("tests a model: progress, Stop, results per step, and the result stays on the card", async () => {
