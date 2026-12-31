@@ -2,9 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
-import type { Chat, Message, ModelInfo } from "./lib/types";
+import type { Chat, Download, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ liquid: false, denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "writes" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
+const store = vi.hoisted(() => ({ liquid: false, jobs: [] as Download[], denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "writes" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -160,7 +160,7 @@ vi.mock("./lib/api", async () => {
       store.calls.push(`remove ${id}${permanent ? " for good" : ""}`);
     },
     showInFolder: async (p: string) => { store.calls.push(`folder ${p}`); },
-    downloads: async () => [],
+    downloads: async () => store.jobs,
     peek: async (src: { file?: string; url?: string; folder?: string }) => {
       const file = src.file ?? src.url!.split("/").pop()!;
       return { id: `${src.folder ? src.folder + "/" : ""}${file}`, url: src.url ?? `https://huggingface.co/x/${file}`, size: 5e9, moe: !file.includes("dense"), installed: false, arch: "dory2", known: store.unsure ? null : store.known, unsure: store.unsure };
@@ -241,7 +241,7 @@ import { SUGGESTED } from "./lib/catalog";
 
 beforeEach(() => {
   for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
-  Object.assign(store, { liquid: false, denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, card: null, restartGate: null, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { liquid: false, jobs: [], denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, card: null, restartGate: null, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -1833,6 +1833,21 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     const card = within(list).getByText("Liquid Vision 2B").closest("li")!;
     for (const t of ["Tools", "Thinking", "Vision"]) expect(within(card).getAllByText(t)).toHaveLength(1);
   });
+
+  it("lists a model again that was deleted and downloaded a second time", async () => {
+    const job = (state: Download["state"]) => [{ id: "LFM3-VL-2B/LFM3-VL-2B-Q4_K_M.gguf", state, size: 1e9, done: 1e9, speed: 0, error: null, moe: false } as unknown as Download];
+    const list = await openModels();
+    const shows = (yes: boolean) => waitFor(() => expect(within(list).queryAllByText("Liquid Vision 2B")).toHaveLength(yes ? 1 : 0), { timeout: 4000 });
+    Object.assign(store, { liquid: true, jobs: job("done") });
+    await shows(true);
+    Object.assign(store, { liquid: false, jobs: [] }); // deleted
+    fireEvent.click(within(within(list).getByText("Other MoE").closest("li")!).getByRole("button", { name: "Load" })); // refreshes the list
+    await shows(false);
+    store.jobs = job("running");
+    await screen.findByRole("button", { name: "Pause" }, { timeout: 4000 }); // the page has seen the second download
+    Object.assign(store, { liquid: true, jobs: job("done") });
+    await shows(true);
+  }, 15000);
 
   it("tests a model: progress, Stop, results per step, and the result stays on the card", async () => {
     store.mode = "slow";

@@ -148,9 +148,11 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
         const list = await api.downloads();
         if (stop) return;
         setDownloads(list);
-        const fresh = list.filter((d) => d.state === "done" && !done.current.has(d.id));
-        fresh.forEach((d) => done.current.add(d.id));
-        if (fresh.length) await onChanged();
+        const ids = list.filter((d) => d.state === "done").map((d) => d.id);
+        const fresh = ids.some((id) => !done.current.has(id));
+        // Only what is done now: a model that was deleted and downloaded again must count as new.
+        done.current = new Set(ids);
+        if (fresh) await onChanged();
       } catch {
         /* the engine restarts; try again */
       }
