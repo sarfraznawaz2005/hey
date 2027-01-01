@@ -1,6 +1,6 @@
 // Pictures in chats (PLAN 15.2): the pure parts. App.tsx runs the jobs.
 import type { ImageJob } from "./api";
-import { dropEmptyThink } from "./think";
+import { splitThought } from "./think";
 
 /** A picture in a message: `![prompt](hey-image:<file name in the pictures folder>)`. */
 const LINK = /!\[([^\]\n]*)\]\(hey-image:([\w.-]+)\)\n?/g;
@@ -19,7 +19,7 @@ export const pictureLinks = (prompt: string, files: string[]) =>
   files.map((f) => `![${prompt.replace(/[[\]\n]/g, " ").trim()}](hey-image:${f.split(/[\\/]/).pop()})`).join("\n");
 
 /** What the chat model sees of an earlier picture: its prompt, not a link it might copy. */
-export const forModel = (content: string) => dropEmptyThink(content).replace(LINK, (_, prompt: string) => `[picture made by Hey: ${prompt}]\n`).trim();
+export const forModel = (content: string) => splitThought(content).text.replace(LINK, (_, prompt: string) => `[picture made by Hey: ${prompt}]\n`).trim();
 
 /** Markdown export: links to the files in the pictures folder. */
 export const fileLinks = (content: string, dir: string) =>

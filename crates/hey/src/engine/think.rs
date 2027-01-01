@@ -1,21 +1,31 @@
 //! Think tags at the start of an answer. After Hey's limit ended the real thought, some models (Qwen3.5) start their
 //! answer with an empty `<think></think>`: their template writes one before each answer without thinking.
+//! Others write their thought in tags of their own (`<thought>`, `<answer>`), which the engine does not know.
 //! Every chat answer goes through here, so the app, the CLI and other apps never see it.
 use axum::body::Bytes;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-const OPEN: &str = "<think>";
-const CLOSE: &str = "</think>";
+/// Each tag that starts a thought, and the tag that ends it. Liquid 8B Coder sometimes writes `<thought>`.
+const THOUGHTS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thought>", "</thought>")];
+const ANSWER: (&str, &str) = ("<answer>", "</answer>");
+/// Between a thought and the next tag.
+const LABELS: [&str; 2] = ["**Answer:**", "**Final Answer:**"];
 
-/// Takes a think block off the start of one answer. Words in it are a thought. Later tags stay, and so does a
-/// sentence that starts with the word "<think>".
+/// Takes think blocks off the start of one answer. Words in them are a thought. After such a thought, an `<answer>`
+/// around the real answer goes away too. Later tags stay, and so does a sentence that starts with the word "<think>".
 #[derive(Default)]
 struct Filter {
     held: String,
     at: At,
     /// Only an empty block goes away: `/v1/messages` has no place for a thought after the text started.
     empty_only: bool,
+    /// The tag that ends the thought we are in.
+    close: &'static str,
+    /// A thought with words was there.
+    thought: bool,
+    /// `<answer>` was taken off, so an `</answer>` at the very end goes too.
+    wrapped: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -27,51 +37,137 @@ enum At {
     Text,
 }
 
+/// What a text starts with.
+enum Head<'a> {
+    /// It may still become a tag.
+    Wait,
+    /// The tag that ends the thought, and the words after the opening tag.
+    Thought(&'static str, &'a str),
+    Answer(&'a str),
+    Text,
+}
+
+/// How many bytes at the end of `s` may be the start of `tag`.
+fn piece(s: &str, tag: &str) -> usize {
+    let n = (1..tag.len()).rev().find(|n| s.ends_with(&tag[..*n]));
+    n.unwrap_or(0)
+}
+
+fn starts_with_thought(s: &str) -> bool {
+    let s = s.trim_start();
+    THOUGHTS.iter().any(|(open, _)| s.starts_with(open))
+}
+
+/// `s` without a label in front, or None when it may still become one.
+fn skip_label(s: &str) -> Option<&str> {
+    if let Some(rest) = LABELS.iter().find_map(|l| s.strip_prefix(l)) {
+        return Some(rest.trim_start());
+    }
+    (!LABELS.iter().any(|l| l.starts_with(s))).then_some(s)
+}
+
 impl Filter {
+    fn head<'a>(&self, s: &'a str) -> Head<'a> {
+        let mut s = s.trim_start();
+        if self.thought {
+            match skip_label(s) {
+                Some(rest) => s = rest,
+                None => return Head::Wait,
+            }
+        }
+        for (open, close) in THOUGHTS {
+            if open.starts_with(s) {
+                return Head::Wait;
+            }
+            if let Some(inside) = s.strip_prefix(open) {
+                let words = inside.trim_start();
+                if close.starts_with(words) && words != close {
+                    return Head::Wait;
+                }
+                let space = &inside[..inside.len() - words.len()];
+                let real = space.contains('\n') && !self.empty_only;
+                return if words.starts_with(close) || real {
+                    Head::Thought(close, words)
+                } else {
+                    Head::Text
+                };
+            }
+        }
+        if self.thought {
+            if ANSWER.0.starts_with(s) {
+                return Head::Wait;
+            }
+            if let Some(inside) = s.strip_prefix(ANSWER.0) {
+                let words = inside.trim_start();
+                let space = &inside[..inside.len() - words.len()];
+                if space.is_empty() && !words.is_empty() || space.contains('\n') {
+                    return Head::Answer(words);
+                }
+                // "<answer> is a tag" is a sentence.
+                return if words.is_empty() {
+                    Head::Wait
+                } else {
+                    Head::Text
+                };
+            }
+        }
+        Head::Text
+    }
+
     /// (answer, thought)
     fn push(&mut self, t: &str) -> (String, String) {
         let mut thought = String::new();
         self.held.push_str(t);
-        if self.at == At::Start {
-            let s = self.held.trim_start();
-            if OPEN.starts_with(s) {
-                return Default::default(); // may still become the tag
-            }
-            self.at = At::Text;
-            if let Some(inside) = s.strip_prefix(OPEN) {
-                let words = inside.trim_start();
-                if CLOSE.starts_with(words) && words != CLOSE {
-                    self.at = At::Start;
-                    return Default::default();
+        loop {
+            match self.at {
+                At::Start | At::After => {
+                    if self.at == At::After {
+                        self.held = self.held.trim_start().to_string();
+                    }
+                    match self.head(&self.held) {
+                        Head::Wait => break,
+                        Head::Thought(close, words) => {
+                            let words = words.to_string();
+                            if !words.starts_with(close) {
+                                if self.thought {
+                                    thought += "\n\n";
+                                }
+                                self.thought = true;
+                            }
+                            (self.held, self.close, self.at) = (words, close, At::Think);
+                        }
+                        Head::Answer(words) => {
+                            self.held = words.to_string();
+                            self.wrapped = true;
+                            self.at = At::Text;
+                        }
+                        Head::Text => self.at = At::Text,
+                    }
                 }
-                let space = &inside[..inside.len() - words.len()];
-                if words.starts_with(CLOSE) || space.contains('\n') && !self.empty_only {
-                    self.held = words.to_string();
-                    self.at = At::Think;
+                At::Think => {
+                    let Some(end) = self.held.find(self.close) else {
+                        // The tag may come in pieces.
+                        let upto = self.held.len() - piece(&self.held, self.close);
+                        thought.extend(self.held.drain(..upto));
+                        break;
+                    };
+                    thought += &self.held[..end];
+                    self.held.drain(..end + self.close.len());
+                    self.at = At::After;
+                }
+                At::Text => {
+                    let mut upto = self.held.len();
+                    if self.wrapped {
+                        // `</answer>` may be the end of the answer.
+                        let s = self.held.trim_end();
+                        upto = match s.strip_suffix(ANSWER.1) {
+                            Some(s) => s.len(),
+                            None => upto - piece(&self.held, ANSWER.1),
+                        };
+                    }
+                    return (self.held.drain(..upto).collect(), thought);
                 }
             }
-        }
-        if self.at == At::Think {
-            if let Some(end) = self.held.find(CLOSE) {
-                thought = self.held[..end].to_string();
-                self.held.drain(..end + CLOSE.len());
-                self.at = At::After;
-            } else {
-                // The tag may come in pieces.
-                let keep = (1..CLOSE.len()).rev();
-                let keep = keep.into_iter().find(|n| self.held.ends_with(&CLOSE[..*n]));
-                let upto = self.held.len() - keep.unwrap_or(0);
-                thought = self.held.drain(..upto).collect();
-            }
-        }
-        if self.at == At::After {
-            self.held = self.held.trim_start().to_string();
-            if !self.held.is_empty() {
-                self.at = At::Text;
-            }
-        }
-        if self.at == At::Text {
-            return (std::mem::take(&mut self.held), thought);
         }
         (String::new(), thought)
     }
@@ -79,11 +175,16 @@ impl Filter {
     /// The answer is over, or a tool call comes: what was held back.
     fn end(&mut self) -> (String, String) {
         let s = std::mem::take(&mut self.held);
-        if std::mem::replace(&mut self.at, At::Text) == At::Think {
-            return (String::new(), s);
-        }
-        let tag = s.trim_start().starts_with(OPEN);
-        (if tag { String::new() } else { s }, String::new())
+        let text = match std::mem::replace(&mut self.at, At::Text) {
+            At::Think => return (String::new(), s),
+            At::Text => s.trim_end() != ANSWER.1,
+            At::Start => !starts_with_thought(&s),
+            At::After => {
+                let rest = skip_label(&s).unwrap_or(&s);
+                !starts_with_thought(rest) && !(self.thought && rest.starts_with(ANSWER.0))
+            }
+        };
+        (if text { s } else { String::new() }, String::new())
     }
 }
 
@@ -106,7 +207,7 @@ pub fn whole(b: Bytes) -> Bytes {
     };
     let mut changed = false;
     let mut clean = |v: &mut Value, key: &str, empty_only: bool| {
-        let Some(old) = v[key].as_str().filter(|t| t.trim_start().starts_with(OPEN)) else {
+        let Some(old) = v[key].as_str().filter(|t| starts_with_thought(t)) else {
             return;
         };
         let mut f = Filter {
@@ -245,10 +346,41 @@ mod tests {
             is("Hi", "I see é.")
         );
         assert_eq!(run(&["<think>\n\n</think>"]), is("", ""));
+        // Liquid 8B Coder, once.
+        let liquid = "<thought>\nOkay, é.\n</thought>\n**Answer:**  \n<thought>\nMore.\n</thought>\n**Final Answer:**  \n<answer>  \nTo make <b>, you\n</answer>";
+        let clean = is("To make <b>, you\n", "Okay, é.\n\n\nMore.\n");
+        let t = "<thought>\nHm.</thought>\n";
+        let with = |rest: &str| format!("{t}{rest}");
+        for (s, want) in [
+            (liquid.to_string(), clean),
+            (with("<answer>42</answer>\n"), is("42", "Hm.")),
+            (with("<answer>\nA </answer> b"), is("A </answer> b", "Hm.")),
+            (with("<answer>\n1 </ans"), is("1 </ans", "Hm.")),
+            (with("<answer> is a tag."), is("<answer> is a tag.", "Hm.")),
+            (with("**Answer:** 42"), is("**Answer:** 42", "Hm.")),
+            (with("**Answer:**"), is("**Answer:**", "Hm.")),
+            (with("**Bold**"), is("**Bold**", "Hm.")),
+            (with("**Answer:**\n<answer>"), is("", "Hm.")),
+            (
+                with("Hi <thought>\nx</thought>"),
+                is("Hi <thought>\nx</thought>", "Hm."),
+            ),
+            ("<thought>\n</thought>\nHi".into(), is("Hi", "")),
+        ] {
+            assert_eq!(run(&[&s]), want);
+            let letters: Vec<String> = s.chars().map(String::from).collect();
+            let letters: Vec<&str> = letters.iter().map(String::as_str).collect();
+            assert_eq!(run(&letters), want);
+        }
         for s in [
             "<think> is a tag.",
             "Use <think>\n\n</think>.",
             "  <b>",
+            "<thought> is a tag.",
+            "<thoughts>\nx",
+            "<answer>\nx\n</answer>",
+            "**Final Answer:**\n<answer>\nx\n</answer>",
+            "**Answer:** x",
             "<t",
             "<",
             "Hi",
@@ -387,6 +519,13 @@ mod tests {
         let same =
             Bytes::from("{ \"choices\": [{\"message\": {\"content\": \"<think> is a tag\"}}] }");
         assert_eq!(whole(same.clone()), same);
+        let v = run(
+            json!({"choices": [{"message": {"content": "<thought>\nB</thought>\n<answer>\nYo\n</answer>"}}]}),
+        );
+        assert_eq!(
+            v,
+            json!({"choices": [{"message": {"content": "Yo\n", "reasoning_content": "B"}}]})
+        );
         assert_eq!(whole(Bytes::from("no json")), "no json");
     }
 }

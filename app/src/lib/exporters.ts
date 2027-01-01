@@ -1,9 +1,10 @@
 import { fileLinks } from "./images";
+import { splitThought } from "./think";
 import type { Chat, Message } from "./types";
 
 const roleName = (r: string) => (r === "user" ? "You" : r === "assistant" ? "Assistant" : "System");
 
-const textOf = (m: Message) => m.content || (m.stats?.error ? `(No answer: ${m.stats.error.message})` : "");
+const textOf = (m: Message) => (m.role === "assistant" ? splitThought(m.content).text : m.content) || (m.stats?.error ? `(No answer: ${m.stats.error.message})` : "");
 
 /** `imagesDir`: the pictures folder, so picture links point at the files (PLAN 15.2). */
 export function toMarkdown(chat: Chat, msgs: Message[], imagesDir = ""): string {

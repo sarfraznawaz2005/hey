@@ -353,12 +353,15 @@ describe("slowRead", () => {
   });
 });
 
-import { dropEmptyThink } from "./think";
+import { splitThought } from "./think";
 import { promptSoFar } from "./images";
 describe("an old answer with think tags at its start", () => {
-  it("loses only an empty pair", () => {
-    expect(dropEmptyThink("<think>\n\n</think>\n\nHi")).toBe("Hi");
-    for (const s of ["<think> is a tag.", "Use <think>\n\n</think>.", "  <b>x</b>"]) expect(dropEmptyThink(s)).toBe(s);
+  it("gives the thought and the clean answer", () => {
+    expect(splitThought("<think>\n\n</think>\n\nHi")).toEqual({ thought: "", text: "Hi" });
+    const liquid = "<thought>\nOkay.\n</thought>\n**Answer:**  \n<thought>\nMore.\n</thought>\n**Final Answer:**  \n<answer>  \nTo make it\n</answer>";
+    expect(splitThought(liquid)).toEqual({ thought: "Okay.\n\nMore.", text: "To make it" });
+    expect(splitThought("<thought>\nHm.</thought>\n**Answer:** 42")).toEqual({ thought: "Hm.", text: "**Answer:** 42" });
+    for (const s of ["<think> is a tag.", "Use <think>\n\n</think>.", "  <b>x</b>", "<thought> is a tag, </thought> too.", "<answer>\nx\n</answer>", "**Answer:**\n<thought>\nx</thought>"]) expect(splitThought(s)).toEqual({ thought: "", text: s });
   });
 });
 describe("promptSoFar", () => {

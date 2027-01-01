@@ -54,6 +54,7 @@ describe("the order of an answer (PLAN 79)", () => {
     expect(screen.getByTestId("thinking-text").textContent).toBe("last");
   });
   it("an older answer without the order looks as before", () => {
+    expect(show({ content: "<thought>\nhm\n</thought>\n**Final Answer:**\n<answer>\nThe end.\n</answer>" })).toMatch(/^Thought(?! for)(?!.*(<|Final)).*The end\./s); // tags saved by an older Hey
     expect(show({ reasoning: "hm", stats: { thinking_s: 4, tools: ["list_dir .", "read_file a"] } })).toMatch(/Thought for 4\.0 s.*list_dir.*read_file.*The end\./s);
     expect(screen.getAllByRole("button", { name: /Thought for/ })).toHaveLength(1);
   });

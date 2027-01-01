@@ -5,7 +5,7 @@ import { Button, IconButton, Modal, Tip } from "./ui";
 import { images, savePicture, type ImageJob } from "../lib/api";
 import { progressOf, splitImages, type Picture } from "../lib/images";
 import { flowOf, splitAttachments, STATS_HELP, thoughtSoFar, statsLine, QUICK_READ, stepTime } from "../lib/chat";
-import { dropEmptyThink } from "../lib/think";
+import { splitThought } from "../lib/think";
 import { plainText } from "../lib/exporters";
 import type { Message } from "../lib/types";
 import { cn } from "../lib/cn";
@@ -22,7 +22,7 @@ function Thinking({ text, seconds, short, live }: { text: string; seconds?: numb
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-muted hover:text-ink"
       >
         <Brain size={15} />
-        <span className={cn(live && "animate-pulse")}>{short ? "Short thought to choose a tool" : live ? "Thinking…" : `Thought for ${(seconds ?? 0).toFixed(1)} s`}</span>
+        <span className={cn(live && "animate-pulse")}>{short ? "Short thought to choose a tool" : live ? "Thinking…" : seconds === undefined ? "Thought" : `Thought for ${seconds.toFixed(1)} s`}</span>
         <ChevronDown size={15} className={cn("ml-auto transition-transform", shown && "rotate-180")} />
       </button>
       {/* No height limit and no scrollbars: the box grows with the text, and long words (URLs) wrap too. */}
@@ -188,7 +188,8 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
 
   const flow = flowOf(msg);
   const before = thoughtSoFar(flow);
-  const lastThought = msg.reasoning?.slice(before.end);
+  const saved = splitThought(msg.content);
+  const lastThought = [msg.reasoning?.slice(before.end), saved.thought].filter(Boolean).join("\n\n");
   /** The flow, with tool steps that follow each other in one list, and each thought with its words. */
   const groups: ({ tools: string[] } | { text: string } | { thought: number; s: number; words: string })[] = [];
   let from = 0;
@@ -199,7 +200,7 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
     else if (last && "tools" in last) last.tools.push(d.tool);
     else groups.push({ tools: [d.tool] });
   }
-  const { pictures: all, text } = splitImages(dropEmptyThink(msg.content));
+  const { pictures: all, text } = splitImages(saved.text);
   /** `content` has every picture (for copy, export and the model); one that shows in the flow shows only there. */
   const pictures = all.filter((p) => !flow.some((d) => "text" in d && d.text.includes(p.file)));
   const stats = statsLine(msg.stats);
@@ -232,7 +233,7 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
           </ul>
         );
       })}
-      {lastThought && <Thinking text={lastThought} seconds={(msg.stats?.thinking_s ?? 0) - before.s} short={msg.stats?.tool_thought} live={!!streaming && !text} />}
+      {lastThought && <Thinking text={lastThought} seconds={saved.thought && !msg.stats?.thinking_s ? undefined : (msg.stats?.thinking_s ?? 0) - before.s} short={msg.stats?.tool_thought} live={!!streaming && !text} />}
       {msg.stats?.picture_from && pictures.length > 0 && (
         <p className="mb-1 flex items-center gap-1.5 text-xs text-muted" data-testid="picture-from"><Images size={13} className="shrink-0" /> <span className="truncate">{msg.stats.picture_from}</span></p>
       )}
@@ -253,7 +254,7 @@ export function MessageItem({ msg, streaming, isLast, busy, onRegenerate, onSwit
               <IconButton label="Next version" disabled={busy || msg.active >= n - 1} onClick={() => onSwitch(msg.active + 1)}><ChevronRight size={14} /></IconButton>
             </span>
           )}
-          {!failed && <CopyButton icon text={plainText(msg.content)} />}
+          {!failed && <CopyButton icon text={plainText(saved.text)} />}
           {!failed && canSpeak && <ReadAloud text={text} busy={busy} />}
           {isLast && !failed && <IconButton label="Regenerate" disabled={busy} onClick={onRegenerate}><RefreshCw size={14} /></IconButton>}
           {isLast && cut && !failed && <IconButton label="Continue the answer" disabled={busy} onClick={onContinue}><FastForward size={14} /></IconButton>}
