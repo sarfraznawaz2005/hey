@@ -1,7 +1,7 @@
 // Suggested models (PLAN 7.5). MoE models; `dense` marks a small one that is not. Repos and files were checked with the Hugging Face
 // tree API on 2026-12-22 (TASK-030). Size and SHA-256 are never written here: the engine reads them
 // live from Hugging Face before each download.
-import type { DownloadSource, Params } from "./types";
+import type { DownloadSource, ModelInfo, Params } from "./types";
 
 export type CatalogEntry = {
   /** Short name: family + total parameters + variant. Installed copies get it as their display name. */
@@ -277,6 +277,10 @@ export const SUGGESTED = CATALOG.filter((c) => !c.old);
 
 /** The path below the models folder where the entry's main file lands. */
 export const catalogPath = (e: CatalogEntry) => (e.folder ? `${e.folder}/${e.file}` : e.file);
+
+/** A model marked as uncensored by the catalog, or named abliterated/uncensored by its file. */
+export const isUncensored = (m: ModelInfo) =>
+  /abliterated|uncensored/i.test(m.id) || CATALOG.some((c) => c.uncensored && catalogPath(c) === m.file);
 
 /** Picture models (PLAN 15.2). Not MoE: stable-diffusion.cpp runs them. `extra` = a small helper file. */
 export type ImageEntry = { name: string; official: string; repo: string; file: string; extra?: { repo: string; file: string; folder: string; why: string }; license: string; notes: string };

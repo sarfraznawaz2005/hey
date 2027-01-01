@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { EngineBuilds as Builds, Compare } from "./lib/api";
 import type { Chat, Download, Message, ModelInfo } from "./lib/types";
 
-const store = vi.hoisted(() => ({ liquid: false, jobs: [] as Download[], denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "writes" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
+const store = vi.hoisted(() => ({ liquid: false, jobs: [] as Download[], denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null as string | null, compare: null as Compare | null, chats: [] as Chat[], msgs: [] as Message[], nextId: 1, bodies: [] as Record<string, unknown>[], mode: "ok" as "quick" | "ok" | "raised" | "quick" | "reading" | "thought" | "slow" | "writes" | "ram" | "card" | "crash" | "fail" | "denies" | "offers" | "says", saved: null as null | { name: string; text: string }, loaded: ["moe"] as string[], updateErr: null as string | null, update: { found: null, state: "", done: 0, error: null } as import("./lib/api").AppUpdateInfo, label: "main", calls: [] as string[], events: {} as Record<string, (p: unknown) => void>, names: {} as Record<string, string>, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, uncensored: false, toolPlan: [] as string[], answer: null as null | ((a: string) => void), prefs: {} as Record<string, unknown>, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, ocr: null as unknown as (f: File) => Promise<unknown>, formulas: true, builds: null as unknown as Builds, long: false, halt: () => {}, gate: null as null | Promise<void>, ahead: [] as Record<string, unknown>[], offline: false, card: null as null | { name: string; good: boolean }, restartGate: null as null | Promise<void> }));
 
 vi.mock("./lib/api", async () => {
   const { CATALOG } = await import("./lib/catalog");
@@ -144,7 +144,9 @@ vi.mock("./lib/api", async () => {
   const granite: ModelInfo = { ...other, id: "granite-4.0-h-tiny-Q4_K_M", display_name: "granite-4.0-h-tiny-Q4_K_M", file: "granite-4.0-h-tiny-Q4_K_M.gguf" };
   const qwen: ModelInfo = { ...other, id: "Qwen3-30B-A3B-Q4_K_M", display_name: "Qwen3 30B", file: "Qwen3-30B-A3B-Q4_K_M.gguf", size_bytes: 18e9, max_context: 40960, context_length: 8192, kv_bytes_per_token: 98304, status: "loaded" };
   const liquid: ModelInfo = { ...other, id: "LFM3-VL-2B", display_name: "Liquid Vision 2B", file: "LFM3-VL-2B/LFM3-VL-2B-Q4_K_M.gguf" };
-  const listModels = async () => [model, other, ...(store.dense ? [{ ...dense, size_bytes: store.denseSize }] : []), ...(store.granite ? [granite] : []), ...(store.qwen ? [qwen] : []), ...(store.liquid ? [liquid] : [])].map((m) => ({ ...m, display_name: store.names[m.id] ?? m.display_name, capabilities: { ...m.capabilities, tools: store.toolModel, vision: store.visionModel } }));
+  const listModels = async () => [model, other, ...(store.dense ? [{ ...dense, size_bytes: store.denseSize }] : []), ...(store.granite ? [granite] : []), ...(store.qwen ? [qwen] : []), ...(store.liquid ? [liquid] : [])].map((m) => (m === model && store.uncensored
+    ? { ...m, id: "LFM2.5-8B-A1B-Hermes-Agentic-Coder-Abliterated-v3.i1-IQ4_XS", file: "LFM2.5-8B-A1B-Hermes-Agentic-Coder-Abliterated-v3.i1-IQ4_XS.gguf" }
+    : m)).map((m) => ({ ...m, display_name: store.names[m.id] ?? m.display_name, capabilities: { ...m.capabilities, tools: store.toolModel, vision: store.visionModel } }));
   const models = {
     load: async (id: string) => { store.calls.push(`load ${id}`); },
     readAhead: async (b: Record<string, unknown>) => { store.ahead.push(b); },
@@ -241,7 +243,7 @@ import { SUGGESTED } from "./lib/catalog";
 
 beforeEach(() => {
   for (let id = 0; id < 300; id++) dropDraft(id); // unsent text of the test before
-  Object.assign(store, { liquid: false, jobs: [], denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, card: null, restartGate: null, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
+  Object.assign(store, { liquid: false, jobs: [], denseSize: 4e9, hfMoe: true, known: true, unsure: false, hidden: false, pages: false, params: 8e9, portUser: null, compare: null, chats: [], msgs: [], nextId: 1, bodies: [], updateErr: null, update: { found: null, state: "", done: 0, error: null }, mode: "ok", saved: null, loaded: ["moe"], label: "main", calls: [], events: {}, names: {}, dense: false, tooBig: false, granite: false, toolsOn: false, webOn: true, toolModel: false, visionModel: false, uncensored: false, toolPlan: [], answer: null, prefs: {}, qwen: false, pics: false, polls: 0, voiceOn: true, voiceModel: true, micBlocked: false, formulas: true, long: false, halt: () => {}, gate: null, ahead: [], offline: false, card: null, restartGate: null, ocr: undefined, builds: { llama: { now: null, bundled: "b13526", fast: true, builds: [], custom: null, newest: null, newer: false }, sd: { now: null, bundled: "master-1282-96eeca1", fast: false, builds: [], custom: null, newest: null, newer: false }, job: null } });
   vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => setTimeout(() => f(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -644,7 +646,7 @@ describe("pictures", () => {
   });
 
   it("a tool the request did not offer never runs", async () => {
-    Object.assign(store, { toolModel: true, pics: true, webOn: false, toolPlan: ["list_dir"] });
+    Object.assign(store, { toolModel: true, pics: true, webOn: true, toolPlan: ["list_dir"] });
     render(<App />);
     await sendText("list my files");
     expect(await screen.findByText("Answer number 2")).toBeTruthy();
@@ -857,6 +859,30 @@ describe("desktop tools", () => {
     await sendText("hi");
     await screen.findByText("Answer number 1");
     expect(store.bodies[0].tools).toBeUndefined();
+  });
+
+  it("with both switches off, no tools are sent even when a picture model is installed", async () => {
+    Object.assign(store, { toolModel: true, pics: true, webOn: false, toolsOn: false });
+    render(<App />);
+    await sendText("hi");
+    await screen.findByText("Answer number 1");
+    expect(store.bodies[0].tools).toBeUndefined();
+    expect((store.bodies[0].messages as { role: string; content: string }[])[0].content).not.toContain("generate_image");
+  });
+
+  it("an uncensored model starts bare, and the globe opts in without changing the global setting", async () => {
+    Object.assign(store, { toolModel: true, pics: true, uncensored: true, webOn: true, toolsOn: false });
+    render(<App />);
+    const globe = await screen.findByRole("button", { name: /^Web search off/ });
+    expect(globe.getAttribute("aria-pressed")).toBe("false");
+    await sendText("hi");
+    await screen.findByText("Answer number 1");
+    expect(store.bodies[0].tools).toBeUndefined();
+    fireEvent.click(globe);
+    expect(store.calls).not.toContain("web true");
+    await sendText("news today");
+    await screen.findByText("Answer number 2");
+    expect((store.bodies[1].tools as { function: { name: string } }[]).map((t) => t.function.name)).toEqual(["web_search", "generate_image"]);
   });
 });
 
@@ -1854,7 +1880,7 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     const list = await openModels();
     const card = within(list).getByText("Test MoE").closest("li")!;
     fireEvent.click(within(card).getByRole("button", { name: "Test" }));
-    let box = await screen.findByRole("dialog", { name: "Test Test MoE" });
+    let box = await screen.findByRole("dialog", { name: "Model test · Test MoE" });
     expect(within(box).getByRole("status").textContent).toContain("Step 1 of 8: Loads and answers");
     await waitFor(() => expect(store.bodies).toHaveLength(1));
     fireEvent.keyDown(box, { key: "Escape" }); // stops like the Stop button, and the window stays
@@ -1873,7 +1899,7 @@ describe("Models page (PLAN 7.4-7.6)", () => {
     expect(store.msgs).toHaveLength(0);
     fireEvent.click(within(box).getAllByRole("button", { name: "Close" }).at(-1)!);
     fireEvent.click(await within(card).findByRole("button", { name: /^Test: 1 of 7 · 15\.0 tok\/s · Weak$/ }));
-    box = await screen.findByRole("dialog", { name: "Test Test MoE" });
+    box = await screen.findByRole("dialog", { name: "Model test · Test MoE" });
     expect(within(box).getByTestId("test-result")).toBeTruthy(); // the saved result, no new run
     expect(store.bodies).toHaveLength(14); // 1 stopped, 7 steps, 6 second tries
     expect(within(card).getByText("Test again")).toBeTruthy();

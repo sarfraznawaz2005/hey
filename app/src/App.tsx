@@ -16,6 +16,7 @@ import { promptSoFar, IMAGE_NOTE, IMAGE_TOOL, imageArgs, imageCommand, pictureLi
 import { LivePicture } from "./components/MessageItem";
 import { addCallDelta, AGAIN, callMessage, isFailure, netQuery, offersSearch, shortSteps, type ToolCall, webDenied, ANSWER_NOW, DEEPER, FOUND } from "./lib/tools";
 import { buildBody, flowOf, QUICK_READ, type SlowRead, slowRead, splitAttachments, statsFrom, thinkLevel, type ThinkLevel, thoughtSoFar, timeLeft, titleFrom, took, withDefaultThink } from "./lib/chat";
+import { isUncensored } from "./lib/catalog";
 import { slowDense } from "./lib/hf";
 import { fileName, toMarkdown, toText } from "./lib/exporters";
 import type { Chat, Done, Message, ModelInfo, Params, ChatPatch } from "./lib/types";
@@ -131,9 +132,19 @@ export default function App() {
   const [nonMoe, setNonMoe] = useState<{ m: ModelInfo; then: () => void } | null>(null);
   const [, tick] = useState(0);
   // Tools switch (PLAN 22): one setting for all chats and both windows.
-  const [toolsOn, setToolsOn] = useState(false);
+  const [globalTools, setGlobalTools] = useState(false);
   // Globe button (PLAN 23): web_search and web_fetch without the wrench. On by default.
-  const [webOn, setWebOn] = useState(true);
+  const [globalWeb, setGlobalWeb] = useState(true);
+  // Uncensored models start with no tools: the tool JSON in the system prompt makes them refuse even when the user did not ask for a tool.
+  // The switches below can still turn tools on for one chat and model without changing the global setting.
+  const [toolSwitch, setToolSwitch] = useState<Record<string, { tools: boolean; web: boolean }>>({});
+  const bareModel = !!models.find((m) => m.id === cur.chat.model && isUncensored(m));
+  const switchKey = `${cur.chat.id}:${cur.chat.model ?? ""}`;
+  // Normal models follow the one global setting (no drift). Only a bare (uncensored) chat keeps a private,
+  // in-memory opt-in so turning a tool on there never touches the saved global setting or other chats.
+  const switches = bareModel ? (toolSwitch[switchKey] ?? { tools: false, web: false }) : { tools: globalTools, web: globalWeb };
+  const toolsOn = switches.tools;
+  const webOn = switches.web;
   const [online, setOnline] = useState(true); // the engine checks the internet (PLAN 91)
   /** Read ahead (PLAN 35): on in Settings, this window is in front, and the long text in the message box. */
   const [ahead, setAhead] = useState(false);
@@ -145,7 +156,7 @@ export default function App() {
   const [ask, setAsk] = useState<ToolAsk | null>(null);
   const askRef = useRef<ToolAsk | null>(null);
   const showAsk = (a: ToolAsk | null) => { askRef.current = a; setAsk(a); };
-  const loadTools = () => tools.info().then((i) => { toolInfo.current = i; setToolsOn(i.on); setWebOn(i.web); }).catch(() => {});
+  const loadTools = () => tools.info().then((i) => { toolInfo.current = i; setGlobalTools(i.on); setGlobalWeb(i.web); }).catch(() => {});
   const maxSteps = useRef(20); // Settings > General: tool steps in one answer
   const loadPrefs = () => prefs.get().then((p) => { maxSteps.current = Number(p.tool_steps) || 20; setAskDelete(p.confirm_delete !== false); setPlace(String(p.location ?? "")); setRoles((p.roles ?? {}) as Record<string, string>); setAhead(p.read_ahead === true); setNewThink((p.new_chat_thinking ?? "off") as ThinkLevel); setImagesDir(p.paths?.images ?? ""); setMoved(p.system.stale.length > 0); return p; }).catch(() => null);
   useEffect(() => {
@@ -351,8 +362,9 @@ export default function App() {
       : null;
     // No internet: no web tools. The other tools stay.
     const info = !picked || online ? picked : webOnly ? null : { schemas: picked.schemas.filter((t) => !WEB_TOOLS.includes(toolName(t))), note: `${picked.note} ${NO_NET_NOTE}` };
-    // generate_image (PLAN 15.2): offered when an image model is installed, with or without the tool switches.
-    const draw = !more && imageModels.length > 0 && !!model?.capabilities.tools;
+    // generate_image (PLAN 15.2): offered when an image model is installed and a tool switch is on.
+    // With both switches off no `tools` field is sent at all: a bare request for models that over-refuse tool prompts.
+    const draw = !more && (toolsOn || webOn) && imageModels.length > 0 && !!model?.capabilities.tools;
     const schemas = [...(info?.schemas ?? []), ...(draw ? [IMAGE_TOOL] : [])];
     const note = [info?.note, draw ? IMAGE_NOTE : null].filter(Boolean).join("\n\n");
     const body = buildBody(chat, history, model, loadAnyway, new Date(), !!info && online, schemas.length > 0, place, brief);
@@ -752,8 +764,14 @@ export default function App() {
     tools.answer(askRef.current.id, a).catch(() => {});
     showAsk(null);
   };
-  const setTools = (on: boolean) => { setToolsOn(on); tools.set(on).catch((e) => show(String(e))); };
-  const setWeb = (on: boolean) => { setWebOn(on); tools.setWeb(on).catch((e) => show(String(e))); };
+  const setTools = (on: boolean) => {
+    if (bareModel) setToolSwitch((prev) => ({ ...prev, [switchKey]: { ...(prev[switchKey] ?? { tools: false, web: false }), tools: on } }));
+    else { setGlobalTools(on); tools.set(on).catch((e) => show(String(e))); }
+  };
+  const setWeb = (on: boolean) => {
+    if (bareModel) setToolSwitch((prev) => ({ ...prev, [switchKey]: { ...(prev[switchKey] ?? { tools: false, web: false }), web: on } }));
+    else { setGlobalWeb(on); tools.setWeb(on).catch((e) => show(String(e))); }
+  };
 
   on.current = {
     newChat,

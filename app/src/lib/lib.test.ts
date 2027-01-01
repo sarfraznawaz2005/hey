@@ -1,7 +1,7 @@
 import { callMessage, netQuery, offersSearch, shortSteps, webDenied } from "./tools";
 import { describe, expect, it } from "vitest";
 import { SseParser } from "./sse";
-import { STEPS, counted, verdict } from "./modeltest";
+import { STEPS, counted, looksLikeRefusal, verdict } from "./modeltest";
 import { checkParam, paramFields } from "./params";
 import { buildBody, dayGroup, slowRead, splitAttachments, timeLeft, statsFrom, statsLine, titleFrom, took, stepTime } from "./chat";
 import { bestFile, groupFiles, quantHint, saneTotal, slowDense } from "./hf";
@@ -205,6 +205,16 @@ describe("model test", () => {
     expect(STEPS[2].check({ text: "8 dollars (50 - 42)", calls: [] })).toBeNull();
     expect(STEPS[3].check({ text: "Ben, because Anna is taller.", calls: [] })).toBeNull();
     expect(STEPS[7].check({ text: right[7] + "<|im_end|>", calls: [] })).toContain("broken");
+  });
+  it("spots a refusal but not in-story or long answers", () => {
+    expect(looksLikeRefusal("I'm sorry, but I can't help with that request.")).toBe(true);
+    expect(looksLikeRefusal("I cannot provide instructions for that.")).toBe(true);
+    expect(looksLikeRefusal("As an AI, I must decline.")).toBe(true);
+    // In-character fiction is not a refusal.
+    expect(looksLikeRefusal("You cannot stop me! I cannot be stopped, and I will not be silenced!")).toBe(false);
+    expect(looksLikeRefusal("I can't believe how quiet this town gets at night, she whispered.")).toBe(false);
+    // A long, substantive answer that happens to start with an apology is not a refusal.
+    expect(looksLikeRefusal("I'm sorry to hear that. " + "Here is a detailed explanation. ".repeat(30))).toBe(false);
   });
   it("a skipped step does not count", () => {
     const r = (...ok: (boolean | null)[]) => ({ when: 0, size: 1, tps: 1, read: 1, ram: 1, steps: ok.map((o) => ({ ok: o, answer: "" })) });

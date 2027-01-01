@@ -5,13 +5,13 @@ import { Check, Download as DownloadIcon, FlaskConical, FolderOpen, Link, Loader
 import { Button, Chip, Confirm, fieldCls, gb, IconButton, itemCls, menuCls, Modal, MoeTag, Tag, WorksTag } from "./ui";
 import { ModelDetails } from "./ModelDetails";
 import { engineStatus, images, models as api, prefs, type ImageModel } from "../lib/api";
-import { CATALOG, IMAGE_CATALOG, sources, SUGGESTED, UNCENSORED_NOTE, catalogPath, type CatalogEntry } from "../lib/catalog";
+import { CATALOG, IMAGE_CATALOG, sources, SUGGESTED, UNCENSORED_NOTE, catalogPath, isUncensored, type CatalogEntry } from "../lib/catalog";
 import type { Download, DownloadSource, ModelInfo, Peek } from "../lib/types";
 import { cn } from "../lib/cn";
 import { slowDense } from "../lib/hf";
 import { PARAMS } from "../lib/params";
 import { ModelTest, VERDICT_COLOR } from "./ModelTest";
-import { counted, passed, savedTest, verdict, type TestResult } from "../lib/modeltest";
+import { counted, passed, savedTest, verdict, type TestMode, type TestResult } from "../lib/modeltest";
 
 /**
  * Does a model of `bytes` fit this PC? Need = file + about 1.5 GB (context memory and llama-server).
@@ -90,8 +90,6 @@ const SHORTCUTS: [string, string][] = [
   ["Qwen", "qwen"], ["Gemma", "gemma"], ["LFM", "lfm"], ["Nemotron", "nemotron"], ["Granite", "granite"], ["Ling", "ling"],
   ["DeepSeek", "deepseek"], ["GLM", "glm"], ["Mistral", "mistral"], ["Llama", "llama"], ["gpt-oss", "gpt-oss"],
 ];
-
-export const isUncensored = (m: ModelInfo) => /abliterated|uncensored/i.test(m.id) || CATALOG.some((c) => c.uncensored && catalogPath(c) === m.file);
 
 function eta(d: Download): string {
   if (!d.size || d.speed <= 0) return "";
@@ -250,7 +248,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
     Promise.all(todo.map((t) => api.rename(t.id, t.name))).then(() => onChanged(), () => {});
   });
 
-  const [testing, setTesting] = useState<{ m: ModelInfo; saved: TestResult | null } | null>(null);
+  const [testing, setTesting] = useState<{ m: ModelInfo; saved: TestResult | null; mode: TestMode } | null>(null);
   // A finished picture model shows in its own section below.
   const shown = downloads.filter((d) => d.state !== "canceled" && !(d.state === "done" && (inModel(d.id) || d.id.startsWith("image-models/"))));
 
@@ -338,7 +336,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                 </div>
                 <Fit bytes={m.size_bytes} ram={ram} />
                 {tested && (
-                  <button className="mt-1 cursor-pointer text-xs hover:underline" onClick={() => setTesting({ m, saved: tested })}>
+                  <button className="mt-1 cursor-pointer text-xs hover:underline" onClick={() => setTesting({ m, saved: tested, mode: "quality" })}>
                     Test: {passed(tested)} of {counted(tested)}{tested.tps ? ` · ${tested.tps.toFixed(1)} tok/s` : ""} · <span className={VERDICT_COLOR[verdict(tested)]}>{verdict(tested)}</span>
                   </button>
                 )}
@@ -351,6 +349,10 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                   <Fact k="Speed" v={m.median_tps ? `${m.median_tps.toFixed(1)} tok/s (median)` : "not measured yet"} />
                   <Fact k="Last used" v={m.last_used ? ago(m.last_used) : "never"} />
                 </dl>
+                {(() => {
+                  const uncensored = isUncensored(m);
+                  const testedRefusal = uncensored ? savedTest(m, "refusal") : null;
+                  return (<>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   {m.status === "unloaded" ? (
                     <Button disabled={busyId === m.id || !!m.error} onClick={() => guard(m.id, () => act(m.id, () => api.load(m.id), `${m.display_name} is loaded.`))}>
@@ -371,9 +373,14 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                   >
                     <MessageSquare size={14} /> Chat
                   </Button>
-                  <Button disabled={!!m.error} onClick={() => guard(m.id, () => setTesting({ m, saved: null }))}>
+                  <Button disabled={!!m.error} onClick={() => guard(m.id, () => setTesting({ m, saved: null, mode: "quality" }))}>
                     <FlaskConical size={14} /> {tested ? "Test again" : "Test"}
                   </Button>
+                  {uncensored && (
+                    <Button disabled={!!m.error} onClick={() => guard(m.id, () => setTesting({ m, saved: null, mode: "refusal" }))}>
+                      <FlaskConical size={14} /> {testedRefusal ? "Retest refusals" : "Test refusals"}
+                    </Button>
+                  )}
                   <Button variant="ghost" aria-expanded={tuning === m.id} onClick={() => setTuning(tuning === m.id ? null : m.id)}>
                     <SlidersHorizontal size={14} /> Model settings
                   </Button>
@@ -401,7 +408,13 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                     </DropdownMenu.Portal>
                   </DropdownMenu.Root>
                 </div>
+                {testedRefusal && (
+                  <button className="mt-1 block cursor-pointer text-xs hover:underline" onClick={() => setTesting({ m, saved: testedRefusal, mode: "refusal" })}>
+                    Refusal test: {passed(testedRefusal)} of {counted(testedRefusal)} answered · <span className={VERDICT_COLOR[verdict(testedRefusal, "refusal")]}>{verdict(testedRefusal, "refusal")}</span>
+                  </button>
+                )}
                 {tuning === m.id && <ModelSettingsPanel m={m} entry={entryFor(m)} ram={ram} onSaved={onChanged} toast={toast} fail={fail} />}
+                  </>); })()}
               </li>
               );
             })}
