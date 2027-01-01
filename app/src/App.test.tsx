@@ -173,7 +173,7 @@ vi.mock("./lib/api", async () => {
     hfRepo: async () => ({ files: [{ file: "x/dense-Q4-00001-of-00002.gguf", size: 9e9, sha256: null }, { file: "x/dense-Q4-00002-of-00002.gguf", size: 9e9, sha256: null }], info: { params: 30e9, arch: "qwen3moe", context: 40960, moe: store.hfMoe, thinking: true, tools: true, license: "mit", base_model: null, updated: "2026-01-02T00:00:00Z", gated: false, downloads: 5, likes: 1 } }),
     hfSearch: async () => [{ id: "org/dense-GGUF", downloads: 5, likes: 1, known: store.known, params: store.params, created: "2026-04-01T10:00:00.000Z" }],
   };
-  const basePrefs = () => ({ onboarded: true, voice: true, voice_max_secs: 120, api_port: 4747, idle_unload_minutes: 5, close_to_tray: true, start_in_tray: false, update_check: true, confirm_delete: true, read_ahead: false, models_max: 1, threads: 0, params: {}, allowed_origins: [], tool_trust: {}, api_key: null,
+  const basePrefs = () => ({ onboarded: true, voice: true, voice_max_secs: 120, api_port: 4747, idle_unload_minutes: 5, close_to_tray: true, start_in_tray: false, update_check: true, chat_backup: true, confirm_delete: true, read_ahead: false, models_max: 1, threads: 0, params: {}, allowed_origins: [], tool_trust: {}, api_key: null,
     system: { path: false, cli_dir: "C:\\Hey\\cli", login: "off", background: "off", stale: [] as string[] }, hf_token: false, paths: { data: "C:\\d", logs: "C:\\l", app: "C:\\Hey", images: "C:\\pics", taesd: null }, version: "0.1.0" });
   const prefs = {
     get: async () => ({ ...basePrefs(), ...store.prefs, system: { ...basePrefs().system, ...(store.prefs.system as object) } }),
@@ -195,6 +195,13 @@ vi.mock("./lib/api", async () => {
     hfToken: async (t: string | null) => { store.calls.push(`hf ${t}`); store.prefs.hf_token = !!t; },
     restartEngine: async () => { store.calls.push("restart"); await store.restartGate; },
     openDir: async () => {},
+    backup: async () => ({ dir: store.prefs.backup_dir ?? "C:\\d\\backups", last: store.prefs.backup_dir ? null : 1_767_250_000_000, error: store.prefs.backup_dir ? "The folder was not found." : null }),
+    backups: async () => [
+      { path: "C:\\d\\backups\\hey-2027-01-01.db", made: 1_798_788_000_000, bytes: 5e6, settings: true, undo: false },
+      { path: "C:\\d\\backups\\hey-2026-12-31.db", made: 1_798_700_000_000, bytes: 4e6, settings: false, undo: false },
+    ],
+    pickBackup: async () => "E:\\old pc\\hey-2026-11-01.db",
+    restoreBackup: async (path: string) => { store.calls.push(`restore ${path}`); if (path.startsWith("E:")) throw "This backup cannot be used: it is not a Hey backup."; },
     pickFolder: async () => "D:\\LLMTest\\models",
     pcInfo: async () => ({ cpu: "Intel Core i5-8250U", threads: 8, ram_total: 34e9, ram_free: 15e9, disk_free: 200e9, models_dir: "C:\\Hey\\models" }),
   };
@@ -449,6 +456,42 @@ describe("engine updates, moved folder and clean-up", () => {
     expect(await screen.findByText("The file is damaged.", {}, { timeout: 3000 })).toBeTruthy();
     fireEvent.click(screen.getByRole("switch", { name: "Look for a new version" }));
     await waitFor(() => expect(store.calls).toContain("set update_check=false"));
+  });
+
+  it("chat backups: the last one, another folder with its error, the default again, and off", async () => {
+    render(<App />);
+    await settings("About");
+    expect(await screen.findByText(/^Last backup: /)).toBeTruthy();
+    expect(screen.getByText("C:\\d\\backups")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use default" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("The folder was not found.");
+    expect(store.calls).toContain("set backup_dir=D:\\LLMTest\\models");
+    expect(screen.getByText("No backup yet.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Use default" }));
+    expect(await screen.findByText(/^Last backup: /)).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "Automatic backups" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Choose folder" })).toBeNull());
+    expect(store.calls).toContain("set chat_backup=false");
+  });
+
+  it("restore: a list, a question first, and a bad file shows why", async () => {
+    render(<App />);
+    await settings("About");
+    fireEvent.click(await screen.findByRole("button", { name: "Restore…" }));
+    const d = await screen.findByRole("dialog", { name: "Restore a backup" });
+    expect(await within(d).findByText(/chats and settings/)).toBeTruthy();
+    expect(within(d).getByText(/chats only/)).toBeTruthy();
+    fireEvent.click(within(d).getByRole("button", { name: "Choose a file…" }));
+    let q = await screen.findByRole("dialog", { name: "Restore hey-2026-11-01.db?" });
+    expect(store.calls.some((c) => c.startsWith("restore"))).toBe(false);
+    fireEvent.click(within(q).getByRole("button", { name: "Restore" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("not a Hey backup");
+    fireEvent.click(screen.getAllByRole("button", { name: /^Restore the backup of/ })[0]);
+    q = await screen.findByRole("dialog", { name: /^Restore the backup of/ });
+    fireEvent.click(within(q).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(store.calls).toContain("restore C:\\d\\backups\\hey-2027-01-01.db"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("temporary files show their size and are deleted after a question", async () => {
@@ -1660,6 +1703,44 @@ describe("UI points of 2026-12-25", () => {
     render(<App />);
     await sendText("Hi");
     await waitFor(() => expect(JSON.stringify(store.bodies.at(-1))).toContain("The user is in Karachi, Pakistan."));
+  });
+
+  it("a found model goes to the user's list and can be removed", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    fireEvent.change(await screen.findByPlaceholderText(/For example: qwen3/), { target: { value: "dense" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(screen.queryByRole("region", { name: "Your list" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: /org\/dense-GGUF/ }));
+    const d = await screen.findByRole("dialog", { name: "org/dense-GGUF" });
+    fireEvent.click(within(d).getByRole("button", { name: "Add to my list" }));
+    expect(await within(d).findByRole("button", { name: "Remove from my list" })).toBeTruthy();
+    expect(store.calls).toContain("set saved_model.org/dense-GGUF=true");
+    fireEvent.click(within(d).getAllByRole("button", { name: "Close" }).at(-1)!);
+    const list = await screen.findByRole("region", { name: "Your list" });
+    expect(await within(list).findByText("18.0 GB")).toBeTruthy();
+    expect(screen.getByText("In your list")).toBeTruthy();
+    fireEvent.click(within(list).getByRole("button", { name: "Remove dense-GGUF from my list" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Your list" })).toBeNull());
+    expect(store.calls).toContain("set saved_model.org/dense-GGUF=none");
+  });
+
+  it("a model that Hey suggests cannot go to the list too", async () => {
+    const { Tooltip } = await import("radix-ui");
+    const { ModelDetails } = await import("./components/ModelDetails");
+    const { SUGGESTED } = await import("./lib/catalog");
+    render(<Tooltip.Provider><ModelDetails repo={SUGGESTED[0].repo} ram={null} saved={false} onSave={() => {}} onClose={() => {}} onDownload={() => {}} /></Tooltip.Provider>);
+    expect(await screen.findByText("In the suggested models")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add to my list" })).toBeNull();
+  });
+
+  it("a saved model is there after a restart and opens its files", async () => {
+    store.prefs = { saved_models: ["org/dense-GGUF"] };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Choose a file of dense-GGUF" }));
+    const d = await screen.findByRole("dialog", { name: "org/dense-GGUF" });
+    expect(await within(d).findByRole("button", { name: "Download dense-Q4" })).toBeTruthy();
   });
 
   it("details of a found model: Hey reads the type from a file when the repo does not say it", async () => {

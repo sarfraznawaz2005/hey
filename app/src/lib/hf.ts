@@ -1,4 +1,4 @@
-import type { HfFile } from "./types";
+import type { HfFile, HfInfo } from "./types";
 
 /** One thing to download: a file, or all parts of a split model ("-00001-of-00003.gguf"). */
 export type HfGroup = { name: string; files: string[]; size: number; reader: boolean };
@@ -49,3 +49,9 @@ export const saneTotal = (total: number | null, groups: HfGroup[]) => {
  * second on a laptop processor. The measured speed on this PC counts more: 10 tokens per second is good (user rule).
  * Same rule as `slow_note` in validate.rs. */
 export const slowDense = (m: { moe?: boolean | null; size: number | null; tps?: number | null }) => m.moe === false && (m.size === null || m.size > 3e9) && !(m.tps && m.tps >= 10);
+
+/** What a found model can do, from its facts and its name. */
+export const repoTags = (repo: string, i: Pick<HfInfo, "moe" | "thinking" | "tools">, groups: HfGroup[]) => [
+  i.moe && "MoE", i.thinking && "Thinking", i.tools && "Tools", groups.some((g) => g.reader) && "Vision",
+  /abliterated|uncensored/i.test(repo) && "Uncensored", /(^|[^a-z])(code|coder|coding)([^a-z]|$)/i.test(repo) && "Coding",
+].filter((t) => typeof t === "string");

@@ -3,7 +3,7 @@ import { Dialog, Tooltip } from "radix-ui";
 import { Loader2, X } from "lucide-react";
 import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { cn } from "../lib/cn";
-import { slowDense } from "../lib/hf";
+import { slowDense, type HfGroup } from "../lib/hf";
 
 type Variant = "primary" | "outline" | "ghost" | "danger";
 const variants: Record<Variant, string> = {
@@ -122,6 +122,12 @@ export function Switch({ label, on, onChange, disabled }: { label: string; on: b
 }
 
 export const gb = (b: number) => (b < 1e9 ? `${Math.round(b / 1e6)} MB` : `${(b / 1e9).toFixed(1)} GB`);
+
+/** "4.1 GB to 25.1 GB": the model files of a repo, without the image readers. Empty: no model file. */
+export const sizeRange = (groups: HfGroup[]) => {
+  const s = groups.filter((g) => !g.reader).map((g) => g.size);
+  return !s.length ? "" : s.length === 1 ? gb(s[0]) : `${gb(s[0])} to ${gb(s.at(-1)!)}`;
+};
 
 export function Chip({ children, warn, accent }: { children: ReactNode; warn?: boolean; accent?: boolean }) {
   return <span className={cn("rounded px-1.5 py-0.5 text-[11px] leading-none", warn ? "bg-warn-soft text-warn" : accent ? "bg-accent-soft text-accent" : "bg-panel text-muted")}>{children}</span>;

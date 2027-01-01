@@ -85,6 +85,9 @@ export const searchReady = () => invoke<boolean>("search_ready");
 /** Settings pages (PLAN 8.4). `set` takes the same words as `hey config set`; it returns the keys that need an engine restart. */
 export type SystemState = { path: boolean; cli_dir: string; login: "on" | "off" | "moved"; background: "on" | "off" | "moved"; stale: string[] };
 export type Prefs = Record<string, unknown> & { system: SystemState; hf_token: boolean; paths: { data: string; logs: string; app: string; images: string; taesd: string | null }; version: string };
+export type ChatBackup = { dir: string; last: number | null; error: string | null };
+/** `made` in Unix ms. `undo`: Hey made it just before a restore. */
+export type BackupFile = { path: string; made: number; bytes: number; settings: boolean; undo: boolean };
 export const prefs = {
   get: () => invoke<Prefs>("settings_get"),
   set: (key: string, value: string) => invoke<string[]>("settings_set", { key, value }),
@@ -97,7 +100,13 @@ export const prefs = {
   hfToken: (token: string | null) => invoke<void>("hf_token_set", { token }),
   /** The port can be another one after it. */
   restartEngine: () => invoke<void>("restart_engine").then(connect),
-  openDir: (which: "logs" | "data" | "images" | "image_models" | "voice_models") => invoke<void>("open_dir", { which }),
+  openDir: (which: "logs" | "data" | "backups" | "images" | "image_models" | "voice_models") => invoke<void>("open_dir", { which }),
+  /** The chat backups: makes today's first if it is missing. `last` in Unix ms. */
+  backup: () => invoke<ChatBackup>("chat_backup"),
+  backups: () => invoke<BackupFile[]>("backup_list"),
+  pickBackup: () => invoke<string | null>("pick_backup"),
+  /** Hey then loads both windows again. */
+  restoreBackup: (path: string) => invoke<void>("backup_restore", { path }),
   pickFolder: () => invoke<string | null>("pick_folder"),
   pcInfo: () => invoke<{ cpu: string; threads: number; ram_total: number; ram_free: number; disk_free: number | null; models_dir: string }>("pc_info"),
 };

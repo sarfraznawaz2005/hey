@@ -4,6 +4,7 @@ import { DropdownMenu } from "radix-ui";
 import { Check, Download as DownloadIcon, FlaskConical, FolderOpen, Link, Loader2, MessageSquare, MoreHorizontal, Pause, Pencil, Play, Search, SlidersHorizontal, Trash2, TriangleAlert, X } from "lucide-react";
 import { Button, Chip, Confirm, fieldCls, gb, IconButton, itemCls, menuCls, Modal, MoeTag, Tag, WorksTag } from "./ui";
 import { ModelDetails } from "./ModelDetails";
+import { SavedModels } from "./SavedModels";
 import { engineStatus, images, models as api, prefs, type ImageModel } from "../lib/api";
 import { CATALOG, IMAGE_CATALOG, sources, SUGGESTED, UNCENSORED_NOTE, catalogPath, isUncensored, type CatalogEntry } from "../lib/catalog";
 import type { Download, DownloadSource, ModelInfo, Peek } from "../lib/types";
@@ -125,6 +126,8 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
   const [searching, setSearching] = useState(false);
   /** The found model whose details are open. */
   const [details, setDetails] = useState<string | null>(null);
+  /** Found models the user keeps for later: Hugging Face repos, in settings.json. */
+  const [saved, setSaved] = useState<string[]>([]);
   const asked = useRef("");
   const [url, setUrl] = useState("");
   const [folder, setFolder] = useState("");
@@ -134,6 +137,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
 
   useEffect(() => {
     engineStatus().then((s) => setRam(s.ram?.total_bytes ?? null), () => {});
+    prefs.get().then((p) => setSaved((p.saved_models as string[] | undefined) ?? []), () => {});
   }, []);
 
   const fail = (e: unknown) => toast(e instanceof Error ? e.message : String(e));
@@ -218,6 +222,12 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
     }
     setSearching(false);
   };
+
+  const keep = (repo: string, on: boolean) =>
+    prefs.set(`saved_model.${repo}`, on ? "true" : "none").then(() => {
+      setSaved((l) => [...l.filter((r) => r !== repo), ...(on ? [repo] : [])]);
+      toast(on ? "Added to Your list on the Models page." : "Removed from your list.");
+    }, fail);
 
   const saveName = (m: ModelInfo, name: string) => {
     setRenaming(null);
@@ -423,6 +433,8 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
 
         <ImageModels downloads={downloads} onDownload={ask} />
 
+        <SavedModels repos={saved} models={models} onOpen={setDetails} onRemove={(r) => keep(r, false)} />
+
         <section aria-label="Suggested models">
           <h2 className="text-base font-semibold">Suggested models</h2>
           <p className="mb-3 text-sm text-muted">MoE models are fast without a graphics card. Models that fit this PC come first, then small to big.</p>
@@ -487,6 +499,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
                   <button className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-panel" aria-haspopup="dialog" onClick={() => setDetails(r.id)}>
                     <span className="truncate font-medium">{r.id}</span>
                     <span className="flex shrink-0"><WorksTag known={r.known} tooBig={tooBig(r.params, ram)} /></span>
+                    {saved.includes(r.id) && <span className="flex shrink-0"><Chip>In your list</Chip></span>}
                     <span className="ml-auto shrink-0 text-xs text-muted">{r.created && `${month(r.created)} · `}{r.downloads.toLocaleString()} downloads</span>
                   </button>
                 </li>
@@ -519,7 +532,7 @@ export function ModelsPage({ models, onChanged, onChat, guard, toast, notice }: 
         </section>
       </div>
 
-      {details && <ModelDetails repo={details} ram={ram} onClose={() => setDetails(null)} onDownload={(title, sources) => { setDetails(null); ask(title, sources); }} />}
+      {details && <ModelDetails repo={details} ram={ram} saved={saved.includes(details)} onSave={(on) => keep(details, on)} onClose={() => setDetails(null)} onDownload={(title, sources) => { setDetails(null); ask(title, sources); }} />}
 
       <Modal open={!!pending} onOpenChange={(o) => !o && setPending(null)} title={`Download ${pending?.title ?? ""}?`} wide>
         {pending && !pending.peeks && !pending.error && <p className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" /> Checking the file…</p>}

@@ -1,4 +1,5 @@
 //! Chat storage in `%APPDATA%\Hey\hey.db` (PLAN 2, 8.3). Shared by the desktop app and, later, the CLI.
+use crate::settings::Settings;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -171,7 +172,9 @@ fn fts_query(q: &str) -> Option<String> {
 impl Db {
     /// For the CLI: repairs only a file that cannot be read at all, and says so on stderr.
     pub fn open_default() -> R<Db> {
-        let (db, note) = Db::open_or_restore(&default_path(), false)?;
+        let folder = Settings::load().ok().and_then(|s| s.backup_dir);
+        let (db, note) =
+            Db::open_or_restore(&default_path(), false, folder.as_deref().map(Path::new))?;
         if let Some(n) = note {
             eprintln!("{n}");
         }
@@ -180,11 +183,19 @@ impl Db {
 
     /// Opens the chat file. If it is damaged or lost, the newest good backup takes its place and the damaged
     /// file stays as `hey-damaged.db` (PLAN 38). The text tells the user what happened. `full` checks every page.
-    pub fn open_or_restore(path: &Path, full: bool) -> R<(Db, Option<String>)> {
+    /// `folder` = the user's own backup folder; the default one counts too.
+    pub fn open_or_restore(
+        path: &Path,
+        full: bool,
+        folder: Option<&Path>,
+    ) -> R<(Db, Option<String>)> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let saved = backups(path);
+        let mut saved = backups(&backup_dir(path));
+        saved.extend(folder.map(backups).unwrap_or_default());
+        // By day. Of the same day the user's folder is last, so it wins: it was chosen later.
+        saved.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         let Err(why) = check(path, full, !saved.is_empty()) else {
             return Ok((Db::open(path)?, None));
         };
@@ -195,6 +206,10 @@ impl Db {
         });
         let day =
             good.map(|b| b.file_stem().unwrap_or_default().to_string_lossy()[4..].to_string());
+        if day.is_some() {
+            // Only the chat file was damaged: the settings in use stay.
+            let _ = Connection::open(&tmp).and_then(|c| take_settings(&c));
+        }
         if day.is_none() {
             remove(&tmp);
             // No backup: a file that still opens shows more than an empty one.
@@ -502,9 +517,24 @@ fn check(path: &Path, full: bool, has_backup: bool) -> Result<(), String> {
     }
 }
 
-/// `backups\hey-2026-12-23.db` next to the chat file, oldest first.
-fn backups(path: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(path.with_file_name("backups"))
+/// The default backup folder: `backups` next to the chat file.
+pub fn backup_dir(path: &Path) -> PathBuf {
+    path.with_file_name("backups")
+}
+
+/// When the newest backup in a folder was made (Unix ms).
+pub fn last_backup(dir: &Path) -> Option<i64> {
+    let made = std::fs::metadata(backups(dir).last()?)
+        .ok()?
+        .modified()
+        .ok()?;
+    let ms = made.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    Some(ms as i64)
+}
+
+/// The files `hey-2026-12-23.db` in a backup folder, oldest first.
+fn backups(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -518,35 +548,230 @@ fn backups(path: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// One backup per day, the 2 newest stay (user choice, PLAN 38). A damaged file is never backed up, so it
-/// cannot push out a good backup. Ok(true) = made one now.
-pub fn backup_daily(path: &Path) -> Result<bool, String> {
+/// How many daily backups stay in a folder, and how many copies from before a restore (user choice, PLAN 96).
+pub const KEEP: usize = 5;
+/// Files `before-restore-<date>-<time>.db`, always in the default folder: the way back after a restore.
+const UNDO: &str = "before-restore-";
+
+/// A full, compact copy of the chats with the settings in it (table `hey_backup`). The app can read and write
+/// chats meanwhile.
+fn write_backup(c: &Connection, path: &Path, to: &Path) -> Result<(), String> {
+    let text = |e: rusqlite::Error| e.to_string();
+    let tmp = to.with_file_name("new.tmp");
+    remove(&tmp);
+    c.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])
+        .map_err(text)?;
+    // Broken settings must not stop the backup of the chats.
+    if let Ok(s) = Settings::load_from(&path.with_file_name("settings.json")) {
+        let json = serde_json::to_string(&s).map_err(|e| e.to_string())?;
+        let b = Connection::open(&tmp).map_err(text)?;
+        b.execute_batch(
+            "DROP TABLE IF EXISTS hey_backup; CREATE TABLE hey_backup(settings TEXT NOT NULL);",
+        )
+        .map_err(text)?;
+        b.execute("INSERT INTO hey_backup VALUES (?1)", [json])
+            .map_err(text)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.sync_all())
+        .and_then(|_| std::fs::rename(&tmp, to))
+        .map_err(|e| e.to_string())
+}
+
+fn has_settings(c: &Connection) -> R<bool> {
+    c.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'hey_backup'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Takes the settings out of a copy of a backup. None = a backup from before Hey saved them.
+fn take_settings(c: &Connection) -> R<Option<String>> {
+    if !has_settings(c)? {
+        return Ok(None);
+    }
+    let s = c
+        .query_row("SELECT settings FROM hey_backup", [], |r| r.get(0))
+        .optional()?;
+    c.execute_batch("DROP TABLE hey_backup")?;
+    Ok(s)
+}
+
+/// The copies from before a restore, oldest first.
+fn undo_files(path: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(backup_dir(path))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy();
+            n.starts_with(UNDO) && n.ends_with(".db")
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Pictures that only the copies from before a restore link. They must stay, or going back would lose them.
+pub fn undo_attachments(path: &Path) -> R<HashSet<String>> {
+    let mut out = HashSet::new();
+    for f in undo_files(path) {
+        let c = Connection::open_with_flags(f, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        out.extend(Db(c).attachments()?);
+    }
+    Ok(out)
+}
+
+/// One line of the Restore window.
+#[derive(Debug, Serialize)]
+pub struct BackupFile {
+    pub path: PathBuf,
+    /// Unix ms.
+    pub made: i64,
+    pub bytes: u64,
+    /// The settings are in it too.
+    pub settings: bool,
+    /// Made just before a restore.
+    pub undo: bool,
+}
+
+/// All backups, newest first: the default folder, the user's own one, and the copies from before a restore.
+pub fn list_backups(path: &Path, folder: Option<&Path>) -> Vec<BackupFile> {
+    let default = backup_dir(path);
+    let mut files = backups(&default);
+    if let Some(f) = folder.filter(|f| *f != default) {
+        files.extend(backups(f));
+    }
+    let daily = files.len();
+    files.extend(undo_files(path));
+    let mut v: Vec<BackupFile> = files
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let m = std::fs::metadata(&p).ok()?;
+            let made = m.modified().ok()?;
+            let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let settings =
+                Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .and_then(|c| has_settings(&c))
+                    .unwrap_or(false);
+            Some(BackupFile {
+                made: made.as_millis() as i64,
+                bytes: m.len(),
+                settings,
+                undo: i >= daily,
+                path: p,
+            })
+        })
+        .collect();
+    v.sort_by_key(|b| std::cmp::Reverse(b.made));
+    v
+}
+
+impl Db {
+    /// Puts the chats of a backup in place of the ones in this open file at `path`. The backup is checked first and
+    /// the present state is saved, so a bad file changes nothing. Returns the settings in the backup; the caller
+    /// saves them.
+    pub fn restore(&mut self, path: &Path, from: &Path) -> Result<Option<Settings>, String> {
+        let tmp = path.with_file_name("restore.tmp");
+        remove(&tmp);
+        let out = self.restore_from(path, from, &tmp);
+        remove(&tmp);
+        out
+    }
+
+    fn restore_from(
+        &mut self,
+        path: &Path,
+        from: &Path,
+        tmp: &Path,
+    ) -> Result<Option<Settings>, String> {
+        let text = |e: rusqlite::Error| e.to_string();
+        let bad = |why: &str| format!("This backup cannot be used: {why}.");
+        std::fs::copy(from, tmp).map_err(|e| format!("Cannot read {}: {e}", from.display()))?;
+        let _ = std::fs::copy(side(from, "-wal"), side(tmp, "-wal"));
+        check(tmp, true, true).map_err(|_| bad("it is damaged or not a Hey backup"))?;
+        // Before Db::open, which would make a chat file out of any database.
+        let c = Connection::open(tmp).map_err(text)?;
+        let version: usize = c
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .map_err(text)? as usize;
+        c.prepare("SELECT c.title, m.content FROM chats c, messages m, messages_fts LIMIT 1")
+            .map_err(|_| bad("it is not a Hey backup"))?;
+        if version > MIGRATIONS.len() {
+            return Err(bad("a newer Hey made it. Update Hey first"));
+        }
+        let settings = take_settings(&c)
+            .map_err(text)?
+            .map(|s| serde_json::from_str::<Settings>(&s))
+            .transpose()
+            .map_err(|_| bad("the settings in it are damaged"))?;
+        drop(c);
+        let new = Db::open(tmp).map_err(text)?;
+
+        let dir = backup_dir(path);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let now: String = self
+            .0
+            .query_row(
+                "SELECT strftime('%Y-%m-%d-%H%M%f', 'now', 'localtime')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(text)?;
+        write_backup(
+            &self.0,
+            path,
+            &dir.join(format!("{UNDO}{}.db", now.replace('.', ""))),
+        )
+        .map_err(|e| {
+            format!("Hey could not save your present chats first, so nothing changed: {e}")
+        })?;
+        prune(&undo_files(path));
+
+        // SQLite's own copy: one step, all or nothing, also while the CLI has the file open.
+        let copy = rusqlite::backup::Backup::new(&new.0, &mut self.0).map_err(text)?;
+        for _ in 0..50 {
+            if copy.step(-1).map_err(text)? == rusqlite::backup::StepResult::Done {
+                return Ok(settings);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err("Another program uses the chat file. Nothing changed. Try again.".into())
+    }
+}
+
+/// `files` oldest first: only the newest stay.
+fn prune(files: &[PathBuf]) {
+    for old in &files[..files.len().saturating_sub(KEEP)] {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// One backup per day, the 5 newest stay (`KEEP`), with the settings in it. A damaged file is never backed up, so it
+/// cannot push out a good backup. Ok(true) = made one now. `folder` = the user's own folder. It is never
+/// created: a drive that is not there must be an error, not a new folder somewhere else.
+pub fn backup_daily(path: &Path, folder: Option<&Path>) -> Result<bool, String> {
+    if let Some(f) = folder.filter(|f| !f.is_dir()) {
+        return Err(format!("The folder {} was not found.", f.display()));
+    }
     let c = Connection::open(path).map_err(|e| e.to_string())?;
     let day: String = c
         .query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    let dir = path.with_file_name("backups");
+    let dir = folder.map_or_else(|| backup_dir(path), PathBuf::from);
     let to = dir.join(format!("hey-{day}.db"));
     if to.exists() {
         return Ok(false);
     }
     check(path, true, true)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join("new.tmp");
-    remove(&tmp);
-    // A full, compact copy. The app can read and write chats meanwhile.
-    c.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])
-        .map_err(|e| e.to_string())?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&tmp)
-        .and_then(|f| f.sync_all())
-        .and_then(|_| std::fs::rename(&tmp, &to))
-        .map_err(|e| e.to_string())?;
-    let all = backups(path);
-    for old in &all[..all.len().saturating_sub(2)] {
-        let _ = std::fs::remove_file(old);
-    }
+    write_backup(&c, path, &to)?;
+    prune(&backups(&dir));
     Ok(true)
 }
 
@@ -677,20 +902,21 @@ mod tests {
     }
 
     #[test]
-    fn one_backup_per_day_and_two_stay() {
+    fn one_backup_per_day_and_five_stay() {
         let p = folder("daily");
         let dir = p.with_file_name("backups");
         std::fs::create_dir_all(&dir).unwrap();
-        for d in ["2020-01-01", "2020-01-02"] {
+        for d in 1..=6 {
+            let d = format!("2020-01-0{d}");
             std::fs::write(dir.join(format!("hey-{d}.db")), "x").unwrap();
         }
         let open = Db::open(&p).unwrap(); // the app keeps its file open
-        assert!(backup_daily(&p).unwrap());
-        assert!(!backup_daily(&p).unwrap());
-        let left = backups(&p);
-        assert_eq!(left.len(), 2);
-        assert!(left[0].ends_with("hey-2020-01-02.db"));
-        let b = Db::open(&left[1]).unwrap();
+        assert!(backup_daily(&p, None).unwrap());
+        assert!(!backup_daily(&p, None).unwrap());
+        let left = backups(&backup_dir(&p));
+        assert_eq!(left.len(), 5);
+        assert!(left[0].ends_with("hey-2020-01-03.db"));
+        let b = Db::open(&left[4]).unwrap();
         assert_eq!(titles(&b), ["old"]);
         assert_eq!(b.list_chats(Some("word299")).unwrap().len(), 1);
         drop((open, b));
@@ -698,11 +924,106 @@ mod tests {
     }
 
     #[test]
+    fn restore_brings_back_chats_and_settings_and_can_be_undone() {
+        let p = folder("manual");
+        let file = p.with_file_name("settings.json");
+        let mut s = Settings {
+            location: Some("Karachi".into()),
+            ..Settings::default()
+        };
+        s.save_to(&file).unwrap();
+        backup_daily(&p, None).unwrap();
+        let daily = backups(&backup_dir(&p)).remove(0);
+        let mut db = Db::open(&p).unwrap();
+        let c = db.create_chat(&chat("newer")).unwrap();
+        db.save_message(&msg(c.id, "user", "![a](hey-attachment:ab12.png)"))
+            .unwrap();
+        s.location = Some("Lahore".into());
+        s.save_to(&file).unwrap();
+        // Another program (the CLI) has the file open.
+        let cli = Db::open(&p).unwrap();
+
+        // Bad files change nothing and leave no copy.
+        let bad = p.with_file_name("bad.db");
+        std::fs::write(&bad, vec![b'z'; 9000]).unwrap();
+        assert!(db.restore(&p, &bad).is_err());
+        std::fs::remove_file(&bad).unwrap();
+        let other = Connection::open(&bad).unwrap();
+        other.execute_batch("CREATE TABLE x(y)").unwrap();
+        drop(other);
+        assert!(db.restore(&p, &bad).unwrap_err().contains("not a Hey"));
+        std::fs::copy(&daily, &bad).unwrap();
+        let newer = Connection::open(&bad).unwrap();
+        newer.pragma_update(None, "user_version", 999).unwrap();
+        drop(newer);
+        assert!(db.restore(&p, &bad).unwrap_err().contains("newer Hey"));
+        assert_eq!(titles(&db).len(), 2);
+        assert!(undo_files(&p).is_empty());
+
+        let got = db.restore(&p, &daily).unwrap().unwrap();
+        assert_eq!(got.location.as_deref(), Some("Karachi"));
+        assert_eq!(titles(&db), ["old"]);
+        assert_eq!(titles(&cli), ["old"]);
+        assert_eq!(db.list_chats(Some("word299")).unwrap().len(), 1);
+        assert!(!has_settings(&db.0).unwrap(), "only backups hold settings");
+        assert!(undo_attachments(&p).unwrap().contains("ab12.png"));
+        let list = list_backups(&p, None);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|b| b.settings));
+        let undo = list.iter().find(|b| b.undo).unwrap().path.clone();
+
+        let got = db.restore(&p, &undo).unwrap().unwrap();
+        assert_eq!(got.location.as_deref(), Some("Lahore"));
+        assert_eq!(titles(&db).len(), 2);
+
+        // A backup of an older Hey: chats only.
+        let old = p.with_file_name("old.db");
+        copy_to(&p, &old).unwrap();
+        for _ in 0..KEEP {
+            assert_eq!(db.restore(&p, &old).unwrap(), None);
+        }
+        assert_eq!(undo_files(&p).len(), KEEP);
+        drop((db, cli));
+        assert!(Db::open_or_restore(&p, true, None).unwrap().1.is_none());
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_chosen_folder_gets_the_backup_and_repairs_the_chat_file() {
+        let p = folder("chosen");
+        let own = p.with_file_name("cloud");
+        assert!(
+            backup_daily(&p, Some(&own))
+                .unwrap_err()
+                .contains("not found")
+        );
+        assert!(!own.exists(), "a missing folder is never created");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("mine.db"), "x").unwrap();
+        for d in ["2020-01-01", "2020-01-02"] {
+            std::fs::write(own.join(format!("hey-{d}.db")), "x").unwrap();
+        }
+        assert_eq!(last_backup(&backup_dir(&p)), None);
+        assert!(backup_daily(&p, Some(&own)).unwrap());
+        assert!(!backup_daily(&p, Some(&own)).unwrap());
+        assert_eq!(backups(&own).len(), 3);
+        assert!(own.join("mine.db").exists(), "other files stay");
+        assert!(!backup_dir(&p).exists());
+        assert!((now_ms() - last_backup(&own).unwrap()).abs() < 60_000);
+        remove(&p);
+        let (db, note) = Db::open_or_restore(&p, true, Some(&own)).unwrap();
+        assert!(note.unwrap().contains("put back the backup"));
+        assert_eq!(titles(&db), ["old"]);
+        drop(db);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_damaged_or_lost_file_comes_back_from_the_newest_good_backup() {
         let p = folder("restore");
-        backup_daily(&p).unwrap();
+        backup_daily(&p, None).unwrap();
         // The newest backup is itself damaged: the one before it is used.
-        let b = backups(&p).remove(0);
+        let b = backups(&backup_dir(&p)).remove(0);
         std::fs::rename(&b, b.with_file_name("hey-2020-01-02.db")).unwrap();
         std::fs::write(
             b.with_file_name("hey-2020-01-03.db"),
@@ -722,7 +1043,7 @@ mod tests {
             if let Some(b) = &bytes {
                 std::fs::write(&p, b).unwrap();
             }
-            let (db, note) = Db::open_or_restore(&p, full).unwrap();
+            let (db, note) = Db::open_or_restore(&p, full, None).unwrap();
             assert!(note.expect(what).contains("backup of 2020-01-02"), "{what}");
             assert_eq!(titles(&db), ["old"], "{what}");
             // Empty and missing files leave the older damaged copy ("holes") alone.
@@ -735,11 +1056,11 @@ mod tests {
             assert!(!p.with_file_name("hey-empty.db").exists());
         }
         // A good file is left alone, and a damaged one is never backed up.
-        assert!(Db::open_or_restore(&p, true).unwrap().1.is_none());
+        assert!(Db::open_or_restore(&p, true, None).unwrap().1.is_none());
         remove(&p);
         std::fs::write(&p, vec![b'z'; 9000]).unwrap();
-        assert!(backup_daily(&p).is_err());
-        assert_eq!(backups(&p).len(), 2);
+        assert!(backup_daily(&p, None).is_err());
+        assert_eq!(backups(&backup_dir(&p)).len(), 2);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 
@@ -747,10 +1068,10 @@ mod tests {
     fn damage_without_a_backup_starts_a_new_file_and_a_new_user_sees_no_note() {
         let p = folder("nobackup");
         remove(&p);
-        assert!(Db::open_or_restore(&p, true).unwrap().1.is_none());
+        assert!(Db::open_or_restore(&p, true, None).unwrap().1.is_none());
         remove(&p);
         std::fs::write(&p, vec![b'z'; 9000]).unwrap();
-        let (db, note) = Db::open_or_restore(&p, true).unwrap();
+        let (db, note) = Db::open_or_restore(&p, true, None).unwrap();
         assert!(note.unwrap().contains("no backup yet"));
         assert!(titles(&db).is_empty());
         drop(db);
@@ -760,13 +1081,13 @@ mod tests {
     #[test]
     fn a_wrong_search_index_is_built_again_without_the_backup() {
         let p = folder("fts");
-        backup_daily(&p).unwrap();
+        backup_daily(&p, None).unwrap();
         let db = Db::open(&p).unwrap();
         db.create_chat(&chat("newer than the backup")).unwrap();
         db.0.execute("DELETE FROM messages_fts_data WHERE id > 10", [])
             .unwrap();
         drop(db);
-        let (db, note) = Db::open_or_restore(&p, true).unwrap();
+        let (db, note) = Db::open_or_restore(&p, true, None).unwrap();
         assert_eq!(note, None);
         assert_eq!(titles(&db).len(), 2);
         assert_eq!(db.list_chats(Some("word299")).unwrap().len(), 1);
@@ -791,7 +1112,7 @@ mod tests {
         let t = std::time::Instant::now();
         check(&p, true, false).unwrap();
         let a = t.elapsed();
-        backup_daily(&p).unwrap();
+        backup_daily(&p, None).unwrap();
         println!("{mb} MB: check {a:?}, check + backup {:?}", t.elapsed() - a);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }

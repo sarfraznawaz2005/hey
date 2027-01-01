@@ -41,6 +41,12 @@ pub struct Settings {
     pub start_in_tray: bool,
     /// Desktop: ask GitHub once a day for a newer Hey (PLAN 43).
     pub update_check: bool,
+    /// Desktop: copy the chat file once a day (PLAN 38, 95).
+    pub chat_backup: bool,
+    /// Where the copies go. None = `backups` next to the chat file.
+    pub backup_dir: Option<String>,
+    /// Hugging Face repos the user keeps on the Models page to download later (PLAN 95).
+    pub saved_models: Vec<String>,
     /// Desktop: a key that opens the quick window from any app, for example "Alt+Space". None = off.
     pub global_hotkey: Option<String>,
     /// Desktop: takes the selected text of any app into the quick window (PLAN 39).
@@ -180,6 +186,9 @@ impl Default for Settings {
             close_to_tray: true,
             start_in_tray: false,
             update_check: true,
+            chat_backup: true,
+            backup_dir: None,
+            saved_models: Vec::new(),
             global_hotkey: None,
             selection_hotkey: Some("Ctrl+Alt+H".into()),
             auto_resume_downloads: true,
@@ -252,6 +261,26 @@ impl Settings {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+    }
+
+    /// These settings came out of a backup, maybe from another PC; `now` = the ones in use. A folder that is not
+    /// on this PC keeps its present value, and the chosen backup folder stays.
+    pub fn restored(self, now: &Settings) -> Result<Settings, String> {
+        let text = |e: serde_json::Error| e.to_string();
+        let mut new = serde_json::to_value(&self).map_err(text)?;
+        let old = serde_json::to_value(now).map_err(text)?;
+        for (key, _) in KEYS {
+            if matches!(find_key(key), Ok(Kind::Dir))
+                && new[*key].as_str().is_some_and(|d| !Path::new(d).is_dir())
+            {
+                new[*key] = old[*key].clone();
+            }
+        }
+        if now.backup_dir.is_some() {
+            new["backup_dir"] = old["backup_dir"].clone();
+        }
+        new["onboarded"] = true.into();
+        serde_json::from_value(new).map_err(text)
     }
 
     pub fn models_dir(&self) -> PathBuf {
@@ -377,6 +406,16 @@ impl Settings {
                 self.roles.remove(name);
             } else {
                 self.roles.insert(name.into(), text.into());
+            }
+            return Ok(());
+        }
+        if let Some(repo) = key.strip_prefix("saved_model.") {
+            self.saved_models.retain(|r| r != repo);
+            match value.trim().to_ascii_lowercase().as_str() {
+                "none" | "false" => {}
+                "true" if is_repo(repo) => self.saved_models.push(repo.into()),
+                "true" => return Err(format!("'{repo}' is not a Hugging Face model name.")),
+                v => return Err(format!("{key} must be true or none, got '{v}'.")),
             }
             return Ok(());
         }
@@ -511,6 +550,17 @@ impl Settings {
     }
 }
 
+/// "owner/name", as Hugging Face writes it.
+fn is_repo(repo: &str) -> bool {
+    repo.len() <= 200
+        && repo.split('/').count() == 2
+        && repo.split('/').all(|p| {
+            p.contains(|c: char| c.is_ascii_alphanumeric())
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        })
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Bool,
@@ -557,6 +607,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ("close_to_tray", "true/false"),
     ("start_in_tray", "true/false"),
     ("update_check", "true/false"),
+    (
+        "chat_backup",
+        "true/false (the app copies the chats once a day)",
+    ),
+    ("backup_dir", "folder for the chat backups, or none"),
     ("auto_resume_downloads", "true/false"),
     (
         "global_hotkey",
@@ -685,7 +740,7 @@ fn find_key(key: &str) -> Result<Kind, String> {
             zero_word: None,
         },
         "models_dir" | "more_models_dir" | "llama_dir" | "sd_dir" | "image_models_dir"
-        | "images_dir" | "whisper_dir" | "voice_models_dir" => Kind::Dir,
+        | "images_dir" | "whisper_dir" | "voice_models_dir" | "backup_dir" => Kind::Dir,
         "voice_model" | "voice_device" | "location" => Kind::Text,
         "voice_max_secs" => Kind::Int {
             min: 10,
@@ -740,6 +795,7 @@ fn find_key(key: &str) -> Result<Kind, String> {
         | "close_to_tray"
         | "start_in_tray"
         | "update_check"
+        | "chat_backup"
         | "auto_resume_downloads"
         | "cli_tools"
         | "app_tools"
@@ -1082,6 +1138,51 @@ mod tests {
         s.set_key("cli_default_model", "none").unwrap();
         assert_eq!(s.cli_default_model, None);
         assert!(s.set_key("models_dir", r"Z:\does\not\exist").is_err());
+    }
+
+    #[test]
+    fn restored_settings_keep_folders_that_exist_here() {
+        let here = std::env::temp_dir().to_string_lossy().into_owned();
+        let gone = Some("Q:\\not\\here".to_string());
+        let old = Settings {
+            models_dir: gone.clone(),
+            images_dir: Some(here.clone()),
+            backup_dir: gone.clone(),
+            location: Some("Karachi".into()),
+            ..Settings::default()
+        };
+        let now = Settings {
+            models_dir: Some("C:\\mine".into()),
+            ..Settings::default()
+        };
+        let s = old.clone().restored(&now).unwrap();
+        assert_eq!(s.models_dir.as_deref(), Some("C:\\mine"));
+        assert_eq!(s.images_dir, Some(here.clone()));
+        assert_eq!(s.backup_dir, None);
+        assert_eq!(s.location.as_deref(), Some("Karachi"));
+        assert!(s.onboarded);
+        let now = Settings {
+            backup_dir: Some(here.clone()),
+            ..Settings::default()
+        };
+        assert_eq!(old.restored(&now).unwrap().backup_dir, Some(here));
+    }
+
+    #[test]
+    fn saved_models_are_added_once_and_removed() {
+        let mut s = Settings::default();
+        s.set_key("saved_model.org/a-GGUF", "true").unwrap();
+        s.set_key("saved_model.org/b.v2_GGUF", "true").unwrap();
+        s.set_key("saved_model.org/a-GGUF", "true").unwrap();
+        assert_eq!(s.saved_models, ["org/b.v2_GGUF", "org/a-GGUF"]);
+        for bad in ["", "a", "a/b/c", "../x", "a/b?c", "a/"] {
+            assert!(
+                s.set_key(&format!("saved_model.{bad}"), "true").is_err(),
+                "{bad}"
+            );
+        }
+        s.set_key("saved_model.org/b.v2_GGUF", "none").unwrap();
+        assert_eq!(s.saved_models, ["org/a-GGUF"]);
     }
 
     #[test]

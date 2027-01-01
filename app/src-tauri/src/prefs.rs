@@ -129,6 +129,14 @@ pub async fn restart_engine() -> Res<()> {
     super::spawn_engine()
 }
 
+/// Where the chat backups go.
+pub fn backup_dir(s: &Settings) -> std::path::PathBuf {
+    s.backup_dir.as_ref().map_or_else(
+        || hey_core::db::backup_dir(&hey_core::db::default_path()),
+        std::path::PathBuf::from,
+    )
+}
+
 /// Opens the logs or data folder in Explorer.
 #[tauri::command]
 pub fn open_dir(which: String) -> Res<()> {
@@ -138,6 +146,15 @@ pub fn open_dir(which: String) -> Res<()> {
         "images" => Settings::load()?.images_dir(),
         "image_models" => Settings::load()?.image_models_dir(),
         "voice_models" => Settings::load()?.voice_models_dir(),
+        "backups" => {
+            let s = Settings::load()?;
+            let dir = backup_dir(&s);
+            // The user's own folder is never created: its drive may be missing.
+            if s.backup_dir.is_some() && !dir.is_dir() {
+                return Err(format!("The folder {} was not found.", dir.display()));
+            }
+            dir
+        }
         _ => return Err(format!("Unknown folder '{which}'.")),
     };
     let _ = std::fs::create_dir_all(&p);
@@ -180,6 +197,19 @@ pub async fn pick_folder(app: tauri::AppHandle) -> Res<Option<String>> {
         .dialog()
         .file()
         .blocking_pick_folder()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// A backup file from any folder, for example from another PC. None = cancelled.
+#[tauri::command]
+pub async fn pick_backup(app: tauri::AppHandle) -> Res<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    Ok(app
+        .dialog()
+        .file()
+        .add_filter("Hey backup", &["db"])
+        .blocking_pick_file()
         .and_then(|p| p.into_path().ok())
         .map(|p| p.to_string_lossy().into_owned()))
 }

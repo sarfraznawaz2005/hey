@@ -1,11 +1,12 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ApiError, engineStatus, FORMULA_FILES, formulasReady, searchReady, images, models as modelApi, prefs, voice, type ImageModel, type Prefs, type VoiceInfo } from "../lib/api";
+import { ApiError, engineStatus, FORMULA_FILES, formulasReady, searchReady, images, models as modelApi, prefs, voice, type ChatBackup, type ImageModel, type Prefs, type VoiceInfo } from "../lib/api";
 import { VOICE_MODELS, VOICE_REPO } from "../lib/voice";
 import type { Download } from "../lib/types";
 import type { ModelInfo } from "../lib/types";
 import { Button, Confirm, fieldCls, gb, Switch } from "./ui";
 import { CopyButton } from "./Markdown";
 import { AppUpdate } from "./AppUpdate";
+import { RestoreBackup, when } from "./RestoreBackup";
 import { EngineBuilds } from "./EngineBuilds";
 import { EngineCompare } from "./EngineCompare";
 import { cn } from "../lib/cn";
@@ -64,6 +65,17 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
     return prefs.get().then(setP).catch((e) => setErr(String(e)));
   };
   useEffect(() => { load(); images.models().then(setImgModels).catch(() => {}); }, []);
+  // About page: the chat backups. Asked again after a change, so a new folder gets its first backup at once.
+  const [restoring, setRestoring] = useState(false);
+  const [backup, setBackup] = useState<ChatBackup | null>(null);
+  const loaded = !!p;
+  useEffect(() => {
+    if (page !== "About" || !loaded) return;
+    let live = true;
+    setBackup(null);
+    prefs.backup().then((x) => live && setBackup(x), (e) => live && setErr(String(e)));
+    return () => { live = false; };
+  }, [page, loaded, p?.chat_backup, p?.backup_dir]);
   // Voice page: live sizes from Hugging Face, and download progress while one runs.
   useEffect(() => {
     if (page !== "Voice") return;
@@ -363,6 +375,21 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
             <Row label="Look for a new version once a day" hint="Asks GitHub and shows a Windows notification. Hey sends nothing about you, and installs only when you click Update."><Switch label="Look for a new version" on={b("update_check")} onChange={(on) => set("update_check", on)} /></Row>
             <Row label="Licenses" hint="llama.cpp (MIT), stable-diffusion.cpp (MIT), whisper.cpp (MIT), ONNX Runtime (MIT), PP-OCRv6 (Apache-2.0), Pix2Text 1.5 (reader MIT, finder AGPL-3.0; an extra download, not part of Hey), cpal (Apache-2.0), Tauri (MIT/Apache-2.0), React (MIT), pdf-extract (MIT), and others in the LICENSES folder next to Hey.exe."><span /></Row>
             <Row label="Chats and settings" hint={p.paths.data}><Button onClick={() => prefs.openDir("data")}>Open folder</Button></Row>
+            <Row label="Automatic backups" hint="Hey copies your chats and settings once a day and keeps the last 5 copies. If the chat file is damaged, the chats of the newest copy come back by themselves. Pictures, models and the Hugging Face token are not in it."><Switch label="Automatic backups" on={b("chat_backup")} onChange={(on) => set("chat_backup", on)} /></Row>
+            {b("chat_backup") && (
+              <Row label="Backup folder" hint={<>
+                <span className="block [overflow-wrap:anywhere]">{backup?.dir ?? t("backup_dir")}</span>
+                <span className="block">{!backup ? "Checking…" : backup.last ? `Last backup: ${when(backup.last)}` : "No backup yet."}</span>
+                {backup?.error && <span role="alert" className="block text-danger">The backup failed: {backup.error}</span>}
+                <span className="mt-1 block">It can be in OneDrive or another cloud folder. The copies are not encrypted and hold your API keys, so pick a private folder, and a different one for each PC.</span>
+              </>}>
+                <Button onClick={() => prefs.openDir("backups").catch((e) => setErr(String(e)))}>Open folder</Button>
+                {t("backup_dir") && <Button onClick={() => set("backup_dir", null)}>Use default</Button>}
+                <Button onClick={() => prefs.pickFolder().then((d) => { if (d) set("backup_dir", d); })}>Choose folder</Button>
+              </Row>
+            )}
+            <Row label="Restore a backup" hint="Brings back the chats and settings of a backup. Hey saves the present ones first."><Button onClick={() => setRestoring(true)}>Restore…</Button></Row>
+            {restoring && <RestoreBackup onClose={() => setRestoring(false)} />}
             {texts && (
               <Row label="Temporary files" hint="Texts that models have read, logs, and the cache of the window (it goes when Hey starts again). Your chats, pictures and models stay. The next message with each model takes longer, once.">
                 <span className="text-sm text-muted">{gb(texts.bytes)}</span>
@@ -383,6 +410,7 @@ export function SettingsPage({ models, toast, start = "General" }: { models: Mod
               text="Hey leaves PATH and login, and quits. Your models stay in the Hey folder."
               onConfirm={() => prefs.cleanup(wipe).catch((e) => setErr(String(e)))}>
               <label className="mt-3 flex items-center gap-2 text-sm"><input type="checkbox" checked={wipe} onChange={(e) => setWipe(e.target.checked)} />Also delete my chats, settings and saved pictures for good</label>
+              {t("backup_dir") && <p className="mt-2 text-xs text-muted">The backups in {t("backup_dir")} stay. Delete them yourself if you do not want them.</p>}
             </Confirm>
           </>
         )}

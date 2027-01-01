@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import { Download as DownloadIcon, ExternalLink, Loader2, TriangleAlert } from "lucide-react";
+import { BookmarkMinus, BookmarkPlus, Check, Download as DownloadIcon, ExternalLink, Loader2, TriangleAlert } from "lucide-react";
 import { models as api, win } from "../lib/api";
-import { bestFile, groupFiles, quantHint, saneTotal } from "../lib/hf";
+import { bestFile, groupFiles, quantHint, repoTags, saneTotal } from "../lib/hf";
+import { SUGGESTED } from "../lib/catalog";
 import type { DownloadSource, HfFile, HfInfo, Peek } from "../lib/types";
 import { count, fit, newerForm, tooBig, unknownType } from "./ModelsPage";
-import { Button, gb, Modal, Tag, WorksTag } from "./ui";
+import { Button, gb, Modal, sizeRange, Tag, WorksTag } from "./ui";
 
 /** What Hugging Face knows about a found model, and its files. Only facts that are there show; all of it is plain text. */
-export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string; ram: number | null; onClose: () => void; onDownload: (title: string, sources: DownloadSource[]) => void }) {
+export function ModelDetails({ repo, ram, saved, onSave, onClose, onDownload }: { repo: string; ram: number | null; /** In the user's own list. */ saved: boolean; onSave: (on: boolean) => void; onClose: () => void; onDownload: (title: string, sources: DownloadSource[]) => void }) {
   const [got, setGot] = useState<{ files: HfFile[]; info: HfInfo } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
@@ -37,7 +38,7 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
     ["Made by", repo.split("/")[0]],
     ["Based on", i.base_model],
     ["Parameters", total ? count(total) : null],
-    ["Download size", !sizes.length ? null : sizes.length === 1 ? gb(sizes[0]) : `${gb(sizes[0])} to ${gb(sizes.at(-1)!)}. You choose one of ${sizes.length} below.`],
+    ["Download size", !sizes.length ? null : sizes.length === 1 ? gb(sizes[0]) : `${sizeRange(groups)}. You choose one of ${sizes.length} below.`],
     ["Type", moe === undefined ? "Checking…" : moe ? "MoE: fast without a graphics card" : moe === false ? "Not MoE: files over 3 GB are slow without a graphics card" : "Not known. Hey checks it after the download."],
     ["Architecture", i.arch],
     ["Works with Hey", !head ? "Checking…" : head.known ? "Yes, the engine can load this type" : head.known === false || head.unsure ? null : "Not known. Hey checks it after the download."],
@@ -48,13 +49,14 @@ export function ModelDetails({ repo, ram, onClose, onDownload }: { repo: string;
     ["Downloads", i.downloads.toLocaleString("en-US")],
     ["Likes", i.likes.toLocaleString("en-US")],
   ] : [];
-  const tags = i ? [
-    moe && "MoE",
-    i.thinking && "Thinking", i.tools && "Tools", groups.some((g) => g.reader) && "Vision",
-    /abliterated|uncensored/i.test(repo) && "Uncensored", /(^|[^a-z])(code|coder|coding)([^a-z]|$)/i.test(repo) && "Coding",
-  ].filter((t) => typeof t === "string") : [];
+  const tags = i ? repoTags(repo, { ...i, moe: !!moe }, groups) : [];
   return (
     <Modal open onOpenChange={(o) => !o && onClose()} title={repo} wide>
+      <div className="mb-3">
+        {saved ? <Button onClick={() => onSave(false)}><BookmarkMinus size={14} /> Remove from my list</Button>
+          : SUGGESTED.some((c) => c.repo === repo) ? <span className="inline-flex items-center gap-1 text-sm text-muted"><Check size={14} /> In the suggested models</span>
+          : <Button onClick={() => onSave(true)}><BookmarkPlus size={14} /> Add to my list</Button>}
+      </div>
       {!got && !err && <p role="status" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" /> Reading the details…</p>}
       {err && <p role="alert" className="text-sm text-danger">{err}</p>}
       {i && (

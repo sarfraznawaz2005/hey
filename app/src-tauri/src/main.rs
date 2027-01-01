@@ -327,22 +327,113 @@ fn chat_file_note(app: &AppHandle, text: &str) {
     let _ = n.body(text).show();
 }
 
+/// Backups and restores run one at a time: the hourly look and the About page can ask together.
+static ONE: Mutex<()> = Mutex::new(());
+
+/// Today's backup, if it is on and not there yet.
+fn backup_now(s: &Settings) -> Res<()> {
+    if !s.chat_backup {
+        return Ok(());
+    }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = s.backup_dir.as_deref().map(std::path::Path::new);
+    hey_core::db::backup_daily(&hey_core::db::default_path(), folder).map(|_| ())
+}
+
+/// Settings > About: the folder and the last backup. Makes today's backup first if it is missing.
+#[tauri::command(async)]
+fn chat_backup() -> Res<serde_json::Value> {
+    let s = Settings::load()?;
+    let error = backup_now(&s).err();
+    let dir = prefs::backup_dir(&s);
+    Ok(serde_json::json!({"dir": dir, "last": hey_core::db::last_backup(&dir), "error": error}))
+}
+
+/// The backups to choose from, newest first.
+#[tauri::command(async)]
+fn backup_list() -> Res<Vec<hey_core::db::BackupFile>> {
+    let s = Settings::load()?;
+    Ok(hey_core::db::list_backups(
+        &hey_core::db::default_path(),
+        s.backup_dir.as_deref().map(std::path::Path::new),
+    ))
+}
+
+/// Ok(true) = the settings came back too.
+fn put_backup(app: &AppHandle, path: &str) -> Res<bool> {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // Broken settings are no reason to refuse: the backup may be the cure.
+    let now = Settings::load().unwrap_or_default();
+    let state = app.state::<State>();
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    let Some(old) = db.restore(&hey_core::db::default_path(), std::path::Path::new(path))? else {
+        return Ok(false);
+    };
+    old.restored(&now)
+        .and_then(|s| s.save())
+        .map(|_| true)
+        .map_err(|e| format!("The chats are restored, but the settings are not: {e}"))
+}
+
+/// Chats and settings of a backup take the place of the present ones, which are saved first (PLAN 96).
+/// Then the engine starts again and both windows load again.
+#[tauri::command]
+async fn backup_restore(app: AppHandle, path: String) -> Res<()> {
+    let app2 = app.clone();
+    let with_settings = tauri::async_runtime::spawn_blocking(move || put_backup(&app2, &path))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Err(e) = prefs::restart_engine().await {
+        hey::engine::log(&format!("Engine start after a restore failed: {e}"));
+    }
+    for l in ["quick", "main"] {
+        if let Some(w) = win(&app, l) {
+            let _ = w.eval("location.reload()");
+        }
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2)); // the window loads first
+        toast(
+            &app,
+            if with_settings {
+                "Your chats and settings are restored."
+            } else {
+                "Your chats are restored. This older backup has no settings in it."
+            }
+            .into(),
+        );
+    });
+    Ok(())
+}
+
 /// Hey can run for weeks in the tray, so it looks every hour if today's backup is there (PLAN 38).
 fn backups(app: &AppHandle) {
-    let path = hey_core::db::default_path();
-    let mut told = false;
+    let mut failures = 0;
     loop {
-        if let Err(e) = hey_core::db::backup_daily(&path) {
+        let s = Settings::load().unwrap_or_default();
+        let mut wait = 3600;
+        if let Err(e) = backup_now(&s) {
             hey::engine::log(&format!("Chat backup failed: {e}"));
-            if !told {
-                chat_file_note(
+            failures += 1;
+            match (&s.backup_dir, failures) {
+                // A cloud or network folder may not be ready right after sign-in.
+                (Some(_), 1) => wait = 120,
+                (Some(_), 2) => chat_file_note(
+                    app,
+                    &format!(
+                        "Hey could not back up your chats. {e} Hey tries again every hour. See Settings > About."
+                    ),
+                ),
+                (None, 1) => chat_file_note(
                     app,
                     "Hey could not back up your chats. Quit Hey and open it again: it then checks the chat file.",
-                );
+                ),
+                _ => {}
             }
-            told = true;
+        } else {
+            failures = 0;
         }
-        std::thread::sleep(Duration::from_secs(3600));
+        std::thread::sleep(Duration::from_secs(wait));
     }
 }
 
@@ -941,7 +1032,12 @@ fn main() {
         return;
     }
     hey::setup::remember(&hey::setup::Keys::real(), &hey::setup::cli_dir());
-    let (db, db_note) = match Db::open_or_restore(&hey_core::db::default_path(), true) {
+    let folder = Settings::load().ok().and_then(|s| s.backup_dir);
+    let (db, db_note) = match Db::open_or_restore(
+        &hey_core::db::default_path(),
+        true,
+        folder.as_deref().map(std::path::Path::new),
+    ) {
         Ok(d) => d,
         Err(e) => {
             let msg = format!(
@@ -955,8 +1051,10 @@ fn main() {
     // No sweep after a repair: the damaged file can still link pictures.
     if db_note.is_none()
         && !hey_core::paths::data_dir().join("hey-damaged.db").exists()
-        && let Ok(used) = db.attachments()
+        && let Ok(mut used) = db.attachments()
+        && let Ok(undo) = hey_core::db::undo_attachments(&hey_core::db::default_path())
     {
+        used.extend(undo);
         hey::attach::sweep(&used);
     }
     clear_marked_cache(&webview_dir(), &cache_mark());
@@ -1011,6 +1109,10 @@ fn main() {
             delete_chats,
             preview_set,
             window_cache,
+            chat_backup,
+            backup_list,
+            backup_restore,
+            prefs::pick_backup,
             open_link,
             save_message,
             delete_message,
