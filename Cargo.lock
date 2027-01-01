@@ -1692,7 +1692,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hey"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "axum",
  "flate2",
@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "hey-core"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1719,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "hey-desktop"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "cpal",
  "hey",
