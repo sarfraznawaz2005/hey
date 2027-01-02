@@ -12,9 +12,18 @@ index dc1a349..70fb917 100644
          }
  
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index eccb836..328e7f2 100644
+index eccb836..2de2848 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9512,7 +9512,7 @@ static void ggml_flash_attn_ext_reduce_partials(
+ 
+     const int64_t DK        = k->ne[0];
+     const int64_t DV        = v->ne[0];
+-    const int64_t nek1      = k->ne[1];
++    const int64_t nek1      = dst->src[5] ? dst->src[5]->ne[0] : k->ne[1];
+     const int64_t n_q_heads = q->ne[2];
+ 
+     const int ith = params->ith;
 @@ -9570,6 +9570,8 @@ static void ggml_flash_attn_ext_reduce_partials(
      }
  }
@@ -24,14 +33,32 @@ index eccb836..328e7f2 100644
  static void ggml_compute_forward_flash_attn_ext_f16(
          const ggml_compute_params * params,
          ggml_tensor * dst) {
-@@ -9640,7 +9642,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -9625,22 +9627,24 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
++    const bool use_split_kv_path = !use_ref && (!kv_rows || hey_attn_ok(dst)) && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && n_kv_cols >= 512;
+ 
+     if (use_split_kv_path) {
+-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
++        const int64_t chunk_size = (n_kv_cols + nth - 1) / nth;
+ 
+         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
+         const int64_t partial_size  = 2 + DV;
+         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+ 
+         const int64_t ic_start = ith * chunk_size;
+-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
++        const int64_t ic_end   = std::min(ic_start + chunk_size, n_kv_cols);
+ 
          const int64_t partial_stride = nth * partial_size;
          float *       chunk_partials = partials_base + ith * partial_size;
  
 -        if (ic_start < nek1) {
-+        if (ic_start < nek1 && hey_attn(dst, ic_start, ic_end, chunk_partials, partial_stride)) {
++        if (ic_start < n_kv_cols && hey_attn(dst, ic_start, ic_end, chunk_partials, partial_stride)) {
 +            // done for all heads
-+        } else if (ic_start < nek1) {
++        } else if (ic_start < n_kv_cols) {
              for (int64_t q_head = 0; q_head < neq2; q_head++) {
                  ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                      params, dst, q_head, q_head + 1, ic_start, ic_end,
