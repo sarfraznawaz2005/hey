@@ -11,6 +11,30 @@ index dc1a349..70fb917 100644
              continue;
          }
  
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index eccb836..328e7f2 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9570,6 +9570,8 @@ static void ggml_flash_attn_ext_reduce_partials(
+     }
+ }
+ 
++#include "tiled/hey-attn.h"
++
+ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -9640,7 +9642,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         const int64_t partial_stride = nth * partial_size;
+         float *       chunk_partials = partials_base + ith * partial_size;
+ 
+-        if (ic_start < nek1) {
++        if (ic_start < nek1 && hey_attn(dst, ic_start, ic_end, chunk_partials, partial_stride)) {
++            // done for all heads
++        } else if (ic_start < nek1) {
+             for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                     params, dst, q_head, q_head + 1, ic_start, ic_end,
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
 index 16465ac..f85f6ae 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
